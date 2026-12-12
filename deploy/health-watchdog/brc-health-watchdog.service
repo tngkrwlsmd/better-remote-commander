@@ -1,0 +1,11 @@
+[Unit]
+Description=BRC and ARC bounded unhealthy-container recovery
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/brc-health-watchdog
+TimeoutStartSec=130
+UMask=0077
+NoNewPrivileges=true

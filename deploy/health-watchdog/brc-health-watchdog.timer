@@ -1,0 +1,11 @@
+[Unit]
+Description=Check BRC and ARC container health every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Unit=brc-health-watchdog.service
+
+[Install]
+WantedBy=timers.target
