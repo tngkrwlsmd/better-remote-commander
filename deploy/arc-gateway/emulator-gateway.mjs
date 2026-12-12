@@ -113,6 +113,6 @@ export function createEmulatorGateway({ dbPath, ownerId, tokenPath, publicBase =
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const server = createEmulatorGateway({dbPath:'/data/relay.sqlite',resolveBackend:createRegistryResolver('/gateway/routes')});
+  const server = createEmulatorGateway({dbPath:'/data/relay.sqlite',resolveBackend:createRegistryResolver('/routes')});
   server.listen(8890,'127.0.0.1',()=>console.log('ARC emulator OAuth gateway listening on loopback:8890'));
 }

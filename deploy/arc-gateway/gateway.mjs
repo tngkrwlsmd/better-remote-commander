@@ -77,5 +77,5 @@ export function createGateway({dbPath,ownerId,arcToken,publicBase,upstreamHost='
 }
 if (import.meta.url===pathToFileURL(process.argv[1]??'').href) {
   const dbPath='/data/relay.sqlite';
-  createGateway({dbPath,publicBase:'https://relay.example.invalid',resolveBackend:createRegistryResolver('/gateway/routes')}).listen(8889,'127.0.0.1',()=>console.log('ARC OAuth gateway listening on loopback'));
+  createGateway({dbPath,publicBase:'https://relay.example.invalid',resolveBackend:createRegistryResolver('/routes')}).listen(8889,'127.0.0.1',()=>console.log('ARC OAuth gateway listening on loopback'));
 }
