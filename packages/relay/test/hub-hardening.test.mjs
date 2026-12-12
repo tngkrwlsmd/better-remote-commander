@@ -29,7 +29,11 @@ test('plugin-style tool names with dots/colons are accepted',()=>{
 });
 test('frames from a replaced socket cannot complete calls on the new connection',async()=>{
   const hub=new DeviceHub('t',()=>{});
-  const old=online(hub);const fresh=online(hub);
+  const old=online(hub);
+  // Simulate a transport that is already closed but whose close event has not arrived yet.
+  // A second live socket is intentionally rejected by the duplicate-session guard.
+  old.readyState=3;
+  const fresh=online(hub);
   const p=hub.call('d1','echo',{},{timeoutMs:2000});
   const id=fresh.last('call').id;
   old.frame({type:'result',id,result:{content:[{type:'text',text:'forged'}]}});

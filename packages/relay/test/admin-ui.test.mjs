@@ -15,8 +15,10 @@ const now = Date.now();
 
 function commonChecks(name, html) {
   assert.match(html, /<meta name="viewport" content="width=device-width,initial-scale=1">/, name + ' viewport');
-  assert.match(html, /<html lang="en">/, name + ' lang');
-  assert.ok(!html.includes('<script'), name + ' must not contain any script element');
+  assert.match(html, /<html lang="ko">/, name + ' lang');
+  const scripts = [...html.matchAll(/<script\b[^>]*>/gi)].map(match => match[0]);
+  assert.ok(scripts.every(tag => ['<script src="/assets/activity.js" defer>','<script src="/assets/ui.js" defer>'].includes(tag)), name + ' unexpected script element');
+  assert.ok(!/<script\b(?![^>]*\bsrc=)[^>]*>/i.test(html), name + ' must not contain inline script');
   assert.ok(!/https?:\/\/(fonts|cdn|unpkg|cdnjs)\b/i.test(html), name + ' external asset');
   assert.ok(!/<(link|img|iframe|script)\b[^>]*(src|href)="https?:/i.test(html), name + ' external resource');
   assert.ok(!/@import|url\(\s*['"]?https?:/i.test(html), name + ' css import');
@@ -25,7 +27,7 @@ function commonChecks(name, html) {
 
 test('shell has sidebar navigation, active item, skip link and responsive CSS', () => {
   const html = layout('API keys', '<span id="needle">x</span>');
-  assert.match(html, /<nav class="nav" aria-label="Admin navigation">/);
+  assert.match(html, /<nav class="nav" aria-label="관리 메뉴">/);
   assert.match(html, /href="\/auth\/apikeys" aria-current="page"/);
   assert.match(html, /class="skip"/);
   assert.match(html, /@media\(max-width:640px\)/);
@@ -66,7 +68,7 @@ test('auth pages keep fields and escape hostile values', () => {
   assert.ok(msg.includes(ESCAPED) && !msg.includes(XSS));
   const rec = oauthClientRecoveryPage(XSS, 'https://evil.example/cb?x=<b>', '/auth/clients?authorization_url=a&b', true);
   assert.ok(!rec.includes(XSS) && !rec.includes('<b>'));
-  assert.match(rec, /Callback host: <strong>evil\.example<\/strong>/);
+  assert.match(rec, /콜백 호스트: <strong>evil\.example<\/strong>/);
   for (const [n, h] of Object.entries({ login, consent, verify, approve, msg, rec })) commonChecks(n, h);
 });
 
@@ -79,12 +81,12 @@ test('home, admin, clients, links, keys render forms, keep names, escape hostile
 
   const admin = adminPage('https://relay.example', devices, [{ ts: now, device: XSS, client: XSS, tool: XSS, ok: 0, ms: 3, error: XSS }], { total: 1, failed: 1, last24h: 1 });
   assert.ok(admin.includes(ESCAPED) && !admin.includes(XSS));
-  for (const s of ['action="/admin/device"', 'name="device_id" value="d1&quot;x"', 'name="action" value="rename"', 'name="action" value="resume"', 'name="action" value="delete"', 'id="devices"', 'id="activity"', 'Recent MCP calls']) assert.ok(admin.includes(s), s);
+  for (const s of ['action="/admin/device"', 'name="device_id" value="d1&quot;x"', 'name="action" value="rename"', 'name="action" value="resume"', 'name="action" value="delete"', 'id="devices"', 'id="activity"', '최근 MCP 호출']) assert.ok(admin.includes(s), s);
 
   const clients = clientsPage([{ client_id: 'c"1', name: XSS, redirect_uris: [XSS], hasSecret: false, created_at: now }],
     { authorizeUrl: 'https://r/authorize?a=1&b="2"', clientId: XSS, redirectUri: 'https://cb.example/x' }, { ok: false, message: XSS });
   assert.ok(!clients.includes(XSS));
-  for (const s of ['action="/auth/clients/import"', 'name="authorization_url"', 'name="password" type="password"', 'name="trust" value="yes"', 'name="client_name"', 'action="/auth/clients/delete"', 'name="client_id" value="c&quot;1"', 'Callback host: <strong>cb.example</strong>']) assert.ok(clients.includes(s), s);
+  for (const s of ['action="/auth/clients/import"', 'name="authorization_url"', 'name="password" type="password"', 'name="trust" value="yes"', 'name="client_name"', 'action="/auth/clients/delete"', 'name="client_id" value="c&quot;1"', '콜백 호스트: <strong>cb.example</strong>']) assert.ok(clients.includes(s), s);
 
   const links = connectionLinksPage([{ id: 'l1', name: XSS, mode: 'read', created_at: now, expires_at: now + 1e6 }], 'tok"en', { name: XSS, url: 'https://r/c/k"/mcp', expiresAt: now + 1e6 });
   assert.ok(!links.includes(XSS));

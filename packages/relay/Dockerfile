@@ -9,6 +9,7 @@ RUN pnpm install --frozen-lockfile --filter brc-relay... --config.confirmModules
 COPY packages/shared/src packages/shared/src
 COPY packages/relay/src packages/relay/src
 RUN pnpm --filter brc-shared build && pnpm --filter brc-relay build
+RUN mkdir -p packages/relay/dist/release && cp -a packages/relay/src/release/. packages/relay/dist/release/
 RUN pnpm --filter brc-relay --prod deploy --legacy /out
 
 FROM node:24-alpine

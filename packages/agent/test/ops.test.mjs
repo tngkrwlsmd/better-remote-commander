@@ -309,3 +309,33 @@ test('remote debug log includes structured call metadata and argument names only
     else process.env.BRC_DEBUG = previousDebug;
   }
 });
+
+const { runExclusiveMutation, isMutatingTool, isMutatingStep } = await import('../dist/runtime/mutations.js');
+test('mutating operations run FIFO and queued mutations can be cancelled', async () => {
+  const order = [];
+  let releaseFirst;
+  const first = runExclusiveMutation(async () => { order.push('first:start'); await new Promise(resolve => { releaseFirst = resolve; }); order.push('first:end'); });
+  await new Promise(setImmediate);
+  const second = runExclusiveMutation(async () => { order.push('second:start'); });
+  assert.deepEqual(order, ['first:start']);
+  releaseFirst();
+  await Promise.all([first, second]);
+  assert.deepEqual(order, ['first:start', 'first:end', 'second:start']);
+
+  let releaseBlocker;
+  const blocker = runExclusiveMutation(() => new Promise(resolve => { releaseBlocker = resolve; }));
+  await new Promise(setImmediate);
+  const controller = new AbortController();
+  let ran = false;
+  const cancelled = runExclusiveMutation(() => { ran = true; }, controller.signal);
+  controller.abort(new Error('cancelled while waiting'));
+  await assert.rejects(cancelled, /cancelled while waiting/);
+  releaseBlocker();
+  await blocker;
+  assert.equal(ran, false);
+  assert.equal(isMutatingTool('run_command'), true);
+  assert.equal(isMutatingTool('edit_files', { dryRun: false }), true);
+  assert.equal(isMutatingTool('edit_files', { dryRun: true }), false);
+  assert.equal(isMutatingTool('read_files'), false);
+  assert.equal(isMutatingStep({ command: 'touch a-file' }), true);
+});

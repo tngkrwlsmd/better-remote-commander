@@ -23,6 +23,7 @@ import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import { runCommandCore } from './brc-tools.js';
 import { homeDir } from '../transport/pairing.js';
+import { isMutatingStep, runExclusiveMutation } from '../runtime/mutations.js';
 import { getCallContext, withCallContext, type CallContext } from '../context.js';
 import type { ServerResult } from '../core/types.js';
 import type { ToolDefinition } from '../core/tool-definitions.js';
@@ -238,27 +239,33 @@ async function runJob(job: Job): Promise<void> {
   const timer = setTimeout(() => { job.timedOut = true; job.abort!.abort(); }, job.timeoutMs);
   let anyFailed = false;
   try {
-    for (let i = 0; i < job.steps.length; i++) {
-      if (signal.aborted) break;
-      job.currentStep = i;
-      const step = job.steps[i];
-      const t0 = Date.now();
-      let res: ServerResult;
-      try {
-        const deadline = job.startedAt + job.timeoutMs;
-        const { client, remote } = job.context ?? { client: null, remote: false };
-        res = await withCallContext({ id: job.id + ':' + i, client, remote, signal, deadline, depth: 1 },
-          () => execStep(step, signal, Math.max(1, deadline - t0)));
-      } catch (e) {
-        res = text(`Error: ${e instanceof Error ? e.message : String(e)}`, true);
+    const execute = async () => {
+      for (let i = 0; i < job.steps.length; i++) {
+        if (signal.aborted) break;
+        job.currentStep = i;
+        const step = job.steps[i];
+        const t0 = Date.now();
+        let res: ServerResult;
+        try {
+          const deadline = job.startedAt + job.timeoutMs;
+          const { client, remote } = job.context ?? { client: null, remote: false };
+          res = await withCallContext({ id: job.id + ':' + i, client, remote, signal, deadline, depth: 1 },
+            () => execStep(step, signal, Math.max(1, deadline - t0)));
+        } catch (e) {
+          res = text(`Error: ${e instanceof Error ? e.message : String(e)}`, true);
+        }
+        const ok = !res.isError;
+        job.results.push({ index: i, name: stepName(step), ok, ms: Date.now() - t0, output: resultText(res) });
+        if (!ok) {
+          anyFailed = true;
+          if (!job.continueOnError) break;
+        }
       }
-      const ok = !res.isError;
-      job.results.push({ index: i, name: stepName(step), ok, ms: Date.now() - t0, output: resultText(res) });
-      if (!ok) {
-        anyFailed = true;
-        if (!job.continueOnError) break;
-      }
-    }
+    };
+    if (job.steps.some(isMutatingStep)) {
+      try { await runExclusiveMutation(execute, signal); }
+      catch (error) { if (!signal.aborted) throw error; }
+    } else await execute();
   } finally {
     clearTimeout(timer);
     job.status = job.cancelRequested ? 'cancelled' : job.timedOut ? 'timed_out' : anyFailed ? 'failed' : 'succeeded';

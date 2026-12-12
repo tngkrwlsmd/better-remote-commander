@@ -92,6 +92,16 @@ export class DeviceHub {
         }
         deviceId = msg.device.deviceId;
         const prev = this.devices.get(deviceId);
+        if (prev && prev.ownerId !== ownerId) {
+          this.sendTo(socket, { type: 'error', code: 'DEVICE_OWNER_MISMATCH', message: 'device ID is already connected under another owner', fatal: true });
+          return socket.close(4403, 'device owner mismatch');
+        }
+        // Do not let a second process with the same device identity evict a live socket.
+        // A genuinely stale socket is replaced only after its close/heartbeat timeout.
+        if (prev && prev.socket !== socket && prev.socket.readyState === 1) {
+          this.sendTo(socket, { type: 'error', code: 'DEVICE_ALREADY_CONNECTED', message: 'device already has an active connection', fatal: true });
+          return socket.close(4409, 'device already connected');
+        }
         if (prev && prev.socket !== socket) {
           this.log('info', `device ${deviceId} reconnected; closing stale socket`);
           prev.socket.terminate();

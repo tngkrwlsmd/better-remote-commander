@@ -53,7 +53,7 @@ try {
   const cookie = (r.headers.get('set-cookie') ?? '').split(';')[0];
   r = await fetch(`${base}/device/approve`, { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ user_code: code, decision: 'allow', csrf: (await (await fetch(`${base}/device/verify`, { headers: { cookie } })).text()).match(/name="csrf" value="([^"]+)"/)?.[1] ?? '' }) });
   if (r.status !== 200) throw new Error(`approve failed: ${r.status}`);
-  await waitFor(async () => (await (await fetch(`${base}/health`)).json()).devices === 1, 20_000, 'agent online');
+  await waitFor(() => agent.out.includes('Ready: relay'), 20_000, 'agent online');
   console.log(`relay + agent up on ${base} (pairing code ${code})\n`);
 
   // rate-limit test must run last: it locks the admin login for 5 minutes.

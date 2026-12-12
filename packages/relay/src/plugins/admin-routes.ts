@@ -45,9 +45,9 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /** Friendly text for DeviceHub errors. */
 export function adminErrorText(e: unknown): string {
   const m = errMsg(e);
-  if (m.startsWith('DEVICE_OFFLINE')) return 'device is offline';
-  if (m.startsWith('PLUGINS_UNSUPPORTED')) return 'this agent version does not support plugins; update brc-agent';
-  if (m.startsWith('ADMIN_TIMEOUT')) return 'still running on the device; the status in /admin will update';
+  if (m.startsWith('DEVICE_OFFLINE')) return '기기가 오프라인입니다.';
+  if (m.startsWith('PLUGINS_UNSUPPORTED')) return '현재 에이전트는 플러그인을 지원하지 않습니다. brc-agent를 업데이트하세요.';
+  if (m.startsWith('ADMIN_TIMEOUT')) return '기기에서 실행 중입니다. 관리 화면에서 상태를 확인하세요.';
   return m;
 }
 
@@ -82,7 +82,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
   const requireCsrf = (req: Request, res: Response, next: NextFunction) => {
     if (req.get('sec-fetch-site') === 'cross-site' || !sessions.verifyCsrf(req, (req.body as Body | undefined)?.csrf)) {
       log('warn', `admin: CSRF check failed for ${req.path} from ${req.ip}`);
-      res.status(403).type('html').send(pages.messagePage('Forbidden', 'The form has expired or did not come from this relay. Reload the page and try again.', false));
+      res.status(403).type('html').send(pages.messagePage('접근 거부', '양식이 만료되었거나 다른 사이트에서 전송되었습니다. 새로고침 후 다시 시도하세요.', false));
       return;
     }
     next();
@@ -99,9 +99,9 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
 
   const ownedOnline = (userId: string, deviceId: string) => {
     const dev = store.getDevice(deviceId);
-    if (!dev || dev.user_id !== userId) return { error: 'Unknown device.' } as const;
+    if (!dev || dev.user_id !== userId) return { error: '등록되지 않은 기기입니다.' } as const;
     const live = hub.get(deviceId);
-    if (!live || live.ownerId !== userId) return { error: `${dev.name} is offline.` } as const;
+    if (!live || live.ownerId !== userId) return { error: `${dev.name} 기기가 오프라인입니다.` } as const;
     return { dev } as const;
   };
 
@@ -143,7 +143,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
       entries = r.entries;
       nextCursor = r.nextCursor;
     } catch (e) {
-      error = `Registry search failed: ${errMsg(e)}`;
+      error = `레지스트리 검색 실패: ${errMsg(e)}`;
     }
     res.type('html').send(pp.marketplacePage({ q, entries, nextCursor, error, registrySource: registry.source, devices: targetDevices(userId), selectedDevice: device, csrf: sessions.csrfToken(req) }));
   });
@@ -154,8 +154,8 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
     const device = typeof req.query.device === 'string' ? req.query.device.slice(0, 200) : undefined;
     let entry: RegistryEntry | null = null;
     let error: string | undefined;
-    try { entry = await registry.get(name); } catch (e) { error = `Registry lookup failed: ${errMsg(e)}`; }
-    if (!entry && !error) error = 'Server not found in the MCP Registry.';
+    try { entry = await registry.get(name); } catch (e) { error = `레지스트리 조회 실패: ${errMsg(e)}`; }
+    if (!entry && !error) error = 'MCP 레지스트리에 해당 서버가 없습니다.';
     res.status(entry ? 200 : 404).type('html').send(pp.installPage({ csrf: sessions.csrfToken(req), devices: targetDevices(userId), selectedDevice: device, entry: entry ?? undefined, error }));
   });
 
@@ -163,13 +163,13 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
   app.get('/admin/plugins/request', requireLogin, async (req, res) => {
     const userId = userOf(req);
     const r = store.getPluginRequest(typeof req.query.id === 'string' ? req.query.id : '');
-    if (!r || r.user_id !== userId) return res.status(404).type('html').send(pages.messagePage('Not found', 'Unknown plugin request.', false));
-    if (r.status !== 'pending') return res.status(409).type('html').send(pages.messagePage('Already decided', `This request is ${r.status}.`, false));
+    if (!r || r.user_id !== userId) return res.status(404).type('html').send(pages.messagePage('요청 없음', '알 수 없는 플러그인 요청입니다.', false));
+    if (r.status !== 'pending') return res.status(409).type('html').send(pages.messagePage('처리된 요청', `요청 상태: ${r.status}.`, false));
     const base = { csrf: sessions.csrfToken(req), devices: targetDevices(userId), selectedDevice: r.device_id ?? undefined, request: r };
     if (r.registry_name) {
       let entry: RegistryEntry | null = null;
       let error: string | undefined;
-      try { entry = await registry.get(r.registry_name); } catch (e) { error = `Registry lookup failed: ${errMsg(e)}`; }
+      try { entry = await registry.get(r.registry_name); } catch (e) { error = `레지스트리 조회 실패: ${errMsg(e)}`; }
       if (!entry && !error) error = `${r.registry_name} is no longer in the MCP Registry.`;
       return res.type('html').send(pp.installPage({ ...base, entry: entry ?? undefined, error }));
     }
@@ -180,35 +180,35 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
     const userId = userOf(req);
     const id = one(req.body as Body, 'id');
     const r = store.getPluginRequest(id);
-    if (!r || r.user_id !== userId) return res.status(404).type('html').send(pages.messagePage('Not found', 'Unknown plugin request.', false));
+    if (!r || r.user_id !== userId) return res.status(404).type('html').send(pages.messagePage('요청 없음', '알 수 없는 플러그인 요청입니다.', false));
     const ok = store.setPluginRequestStatus(id, 'rejected', 'rejected by owner', ['pending']);
     if (ok) {
       audit(userId, r.device_id, `plugin.reject(${(r.plugin_id ?? r.registry_name ?? r.custom_type ?? '?').slice(0, 60)})`, true, 0, null, id);
       log('info', `admin: rejected plugin request ${id}`);
     }
-    back(res, null, ok ? 'Plugin request rejected.' : `Request is already ${r.status}.`, ok);
+    back(res, null, ok ? '플러그인 요청을 거부했습니다.' : `이미 처리된 요청입니다: ${r.status}.`, ok);
   });
 
   /* ---------- install ---------- */
   app.post('/admin/plugins/install', requireLogin, requireCsrf, async (req, res) => {
     const userId = userOf(req);
     const b = req.body as Body;
-    const fail = (status: number, msg: string) => res.status(status).type('html').send(pp.installResultPage('Not installed', [], `${msg} Go back to correct it.`));
+    const fail = (status: number, msg: string) => res.status(status).type('html').send(pp.installResultPage('설치 실패', [], `${msg} 이전 화면에서 수정하세요.`));
 
     let request: PluginRequestRow | undefined;
     const requestId = one(b, 'request_id');
     if (requestId) {
       request = store.getPluginRequest(requestId);
-      if (!request || request.user_id !== userId) return fail(404, 'Unknown plugin request.');
-      if (request.status !== 'pending') return fail(409, `This request is already ${request.status}.`);
+      if (!request || request.user_id !== userId) return fail(404, '알 수 없는 플러그인 요청입니다.');
+      if (request.status !== 'pending') return fail(409, `이미 처리된 요청입니다: ${request.status}.`);
     }
 
     const deviceIds = [...new Set(many(b, 'device_id'))].slice(0, 20);
-    if (!deviceIds.length) return fail(400, 'Select at least one online device.');
+    if (!deviceIds.length) return fail(400, '온라인 기기를 한 대 이상 선택하세요.');
     const targets: { id: string; name: string }[] = [];
     for (const id of deviceIds) {
       const t = ownedOnline(userId, id);
-      if ('error' in t) return fail(400, t.error ?? 'Unknown device.');
+      if ('error' in t) return fail(400, t.error ?? '등록되지 않은 기기입니다.');
       targets.push({ id, name: t.dev.name });
     }
 
@@ -218,7 +218,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
       const source = one(b, 'source');
       if (source === 'registry') {
         const entry = await registry.get(one(b, 'registry_name'));
-        if (!entry) throw new Error('Server not found in the MCP Registry.');
+        if (!entry) throw new Error('MCP 레지스트리에 해당 서버가 없습니다.');
         const v = registryValues(b);
         ({ definition, env } = buildDefinition(entry, { pluginId: one(b, 'plugin_id').trim(), name: one(b, 'name').trim(), env: v.env, headers: v.header, vars: v.var, args: v.arg }));
       } else if (source === 'custom') {
@@ -227,7 +227,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
         definition = { id, name: one(b, 'name').trim() || id, source: src, origin: 'user', enabled: true };
         env = {};
       } else {
-        throw new Error('Unknown plugin source.');
+        throw new Error('알 수 없는 플러그인 출처입니다.');
       }
       if (!PLUGIN_ID_RE.test(definition.id)) throw new Error('Plugin id must be 1-64 chars of a-z, 0-9 and "-".');
       env = { ...env, ...extraEnv(b) };
@@ -238,7 +238,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
     }
 
     if (request) {
-      if (!store.setPluginRequestStatus(request.id, 'approved', null, ['pending'])) return fail(409, 'This request was decided meanwhile.');
+      if (!store.setPluginRequestStatus(request.id, 'approved', null, ['pending'])) return fail(409, '요청이 이미 처리되었습니다.');
       audit(userId, request.device_id, `plugin.approve(${definition.id})`, true, 0, null, request.id);
     }
     log('info', `admin: install plugin ${definition.id} (${definition.source.type}) on ${targets.map((t) => t.id).join(', ')}${request ? ` for request ${request.id}` : ''}`);
@@ -260,8 +260,8 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
       });
     }
     const waited = await Promise.all(runs.map(({ t, p }) => Promise.race([
-      p.then((o) => ({ device: t.name, ok: o.ok, message: o.ok ? `installed${o.plugin?.status && o.plugin.status !== 'installed' ? ` (${o.plugin.status})` : ''}` : o.error ?? 'failed' })),
-      new Promise<pp.InstallOutcomeView>((r) => { const tm = setTimeout(() => r({ device: t.name, ok: true, message: 'install is still running on the device; its status in /admin will update' }), INSTALL_PAGE_WAIT_MS); tm.unref?.(); }),
+      p.then((o) => ({ device: t.name, ok: o.ok, message: o.ok ? `설치됨${o.plugin?.status && o.plugin.status !== 'installed' ? ` (${o.plugin.status})` : ''}` : o.error ?? 'failed' })),
+      new Promise<pp.InstallOutcomeView>((r) => { const tm = setTimeout(() => r({ device: t.name, ok: true, message: '기기에서 설치 중입니다. 관리 화면에서 상태를 확인하세요.' }), INSTALL_PAGE_WAIT_MS); tm.unref?.(); }),
     ])));
     res.type('html').send(pp.installResultPage(`${definition.name} (${definition.id})`, waited));
   });
@@ -273,16 +273,16 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
     const deviceId = one(b, 'device_id');
     const pluginId = one(b, 'plugin_id');
     const action = one(b, 'action') as PluginAdminAction;
-    if (!['enable', 'disable', 'remove', 'refresh'].includes(action)) return back(res, deviceId, 'Unknown action.', false);
-    if (!PLUGIN_ID_RE.test(pluginId)) return back(res, deviceId, 'Invalid plugin id.', false);
+    if (!['enable', 'disable', 'remove', 'refresh'].includes(action)) return back(res, deviceId, '지원하지 않는 작업입니다.', false);
+    if (!PLUGIN_ID_RE.test(pluginId)) return back(res, deviceId, '플러그인 ID가 올바르지 않습니다.', false);
     const t = ownedOnline(userId, deviceId);
-    if ('error' in t) return back(res, null, t.error ?? 'Unknown device.', false);
+    if ('error' in t) return back(res, null, t.error ?? '등록되지 않은 기기입니다.', false);
     const t0 = Date.now();
     try {
       const r = await hub.pluginAdmin(deviceId, { action, pluginId }, action === 'refresh' ? 90_000 : ACTION_WAIT_MS);
       audit(userId, deviceId, `plugin.${action}(${pluginId})`, r.ok, Date.now() - t0, r.ok ? null : r.error ?? 'failed');
       log('info', `admin: ${action} plugin ${pluginId} on ${deviceId}: ${r.ok ? 'ok' : 'failed'}`);
-      back(res, deviceId, r.ok ? `${pluginId}: ${action} done${action === 'refresh' && r.plugin?.toolCount !== undefined ? ` (${r.plugin.toolCount} tools)` : ''}.` : `${pluginId}: ${r.error ?? 'failed'}`, r.ok);
+      back(res, deviceId, r.ok ? `${pluginId}: ${({enable:'활성화',disable:'비활성화',remove:'삭제',refresh:'도구 새로고침'} as Record<string,string>)[action]} 완료${action === 'refresh' && r.plugin?.toolCount !== undefined ? ` (도구 ${r.plugin.toolCount}개)` : ''}.` : `${pluginId}: ${r.error ?? 'failed'}`, r.ok);
     } catch (e) {
       audit(userId, deviceId, `plugin.${action}(${pluginId})`, false, Date.now() - t0, adminErrorText(e));
       back(res, deviceId, `${pluginId}: ${adminErrorText(e)}`, false);
@@ -295,9 +295,9 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
     const b = req.body as Body;
     const deviceId = one(b, 'device_id');
     const pluginId = one(b, 'plugin_id');
-    if (!PLUGIN_ID_RE.test(pluginId)) return back(res, deviceId, 'Invalid plugin id.', false);
+    if (!PLUGIN_ID_RE.test(pluginId)) return back(res, deviceId, '플러그인 ID가 올바르지 않습니다.', false);
     const t = ownedOnline(userId, deviceId);
-    if ('error' in t) return back(res, null, t.error ?? 'Unknown device.', false);
+    if ('error' in t) return back(res, null, t.error ?? '등록되지 않은 기기입니다.', false);
     let env: Record<string, string>;
     const unsetEnv: string[] = [];
     try {
@@ -314,14 +314,14 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
     } catch (e) {
       return back(res, deviceId, errMsg(e), false);
     }
-    if (!Object.keys(env).length && !unsetEnv.length) return back(res, deviceId, 'Nothing to change.', true);
+    if (!Object.keys(env).length && !unsetEnv.length) return back(res, deviceId, '변경할 내용이 없습니다.', true);
     const t0 = Date.now();
     try {
       const r = await hub.pluginAdmin(deviceId, { action: 'set_env', pluginId, env, unsetEnv }, ACTION_WAIT_MS);
       // Audit only the variable names, never values.
       audit(userId, deviceId, `plugin.set_env(${pluginId})`, r.ok, Date.now() - t0, r.ok ? null : r.error ?? 'failed');
       log('info', `admin: set_env plugin ${pluginId} on ${deviceId} keys=[${Object.keys(env).join(',')}] unset=[${unsetEnv.join(',')}]`);
-      back(res, deviceId, r.ok ? `${pluginId}: environment updated (${Object.keys(env).length} set, ${unsetEnv.length} removed).` : `${pluginId}: ${r.error ?? 'failed'}`, r.ok);
+      back(res, deviceId, r.ok ? `${pluginId}: 환경 변수 변경 완료 (설정 ${Object.keys(env).length}개, 삭제 ${unsetEnv.length}개).` : `${pluginId}: ${r.error ?? 'failed'}`, r.ok);
     } catch (e) {
       audit(userId, deviceId, `plugin.set_env(${pluginId})`, false, Date.now() - t0, adminErrorText(e));
       back(res, deviceId, `${pluginId}: ${adminErrorText(e)}`, false);

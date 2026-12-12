@@ -2,6 +2,8 @@
 import { randomBytes } from 'node:crypto';
 import { applyLegacyEnv } from 'brc-shared';
 applyLegacyEnv();
+// Keep database files, WAL and any newly generated credentials private.
+if (process.platform !== 'win32') process.umask(0o077);
 import { buildRelay, loadConfig } from './app.js';
 
 const cfg = loadConfig();

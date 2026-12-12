@@ -5,14 +5,14 @@
  */
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { CORE_AGENT_TOOL_NAMES } from 'brc-shared';
+import { CORE_AGENT_TOOL_NAMES, REMOTE_PLUGIN_TOOL_NAMES, isRemotePluginTool } from 'brc-shared';
 import type { DeviceHub } from '../device-hub.js';
 import type { SqliteStore } from '../store/sqlite.js';
 import { invokeTool, listUserDevices, type InvokeContext } from './invoke.js';
 import type { McpTrafficEstimator } from '../features/mcp-estimates.js';
 
 export type McpContext = InvokeContext;
-export interface McpFeatures { estimator?: McpTrafficEstimator; modelHint?: string }
+export interface McpFeatures { estimator?: McpTrafficEstimator; modelHint?: string; allowedDeviceIds?: readonly string[] | null }
 
 export const DEVICE_ID_PROP = {
   deviceId: { type: 'string', description: 'Target device id (from list_devices). Required when more than one device is online; may be omitted when only one device is connected.' },
@@ -26,7 +26,7 @@ export function withDeviceId(schema: unknown): Record<string, unknown> {
   return s;
 }
 
-const AGENT_TOOL_NAMES = new Set<string>(CORE_AGENT_TOOL_NAMES);
+const AGENT_TOOL_NAMES = new Set<string>([...CORE_AGENT_TOOL_NAMES, ...REMOTE_PLUGIN_TOOL_NAMES]);
 const READ_ONLY_TOOLS = new Set(['list_devices', 'project_context', 'read_files']);
 const READ_ONLY_ACTIONS = new Map<string, readonly string[]>([
   ['search', ['text', 'files', 'symbols']],
@@ -54,12 +54,13 @@ export const LIST_DEVICES_TOOL = {
   annotations: { title: 'List devices', readOnlyHint: true },
 };
 
-/** Core tools provided by online, non-paused devices, with a device selector. */
-export function liveTools(hub: DeviceHub, store: SqliteStore, userId?: string) {
-  const online = hub.list(userId).filter((device) => !store.getDevice(device.deviceId)?.paused);
+/** Core and explicitly opted-in gateway tools on online, non-paused devices. */
+export function liveTools(hub: DeviceHub, store: SqliteStore, userId?: string, allowedDeviceIds?: readonly string[] | null) {
+  const online = hub.list(userId).filter((device) => !store.getDevice(device.deviceId)?.paused && (allowedDeviceIds == null || allowedDeviceIds.includes(device.deviceId)));
   const merged = new Map<string, { name: string; description: string; inputSchema: unknown; annotations?: Record<string, unknown> }>();
   for (const device of online) {
     for (const tool of hub.get(device.deviceId)?.tools ?? []) {
+      if (isRemotePluginTool(tool.name) && tool.annotations?.brcRemotePluginOptIn !== true) continue;
       if (AGENT_TOOL_NAMES.has(tool.name) && !merged.has(tool.name)) {
         merged.set(tool.name, { ...tool, inputSchema: withDeviceId(tool.inputSchema) });
       }
@@ -75,7 +76,7 @@ export function createMcpServer(
   const server = new Server({ name: 'brc', version: relayVersion }, { capabilities: { tools: {} } });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const { online, tools } = liveTools(hub, store, ctx.userId);
+    const { online: scopedOnline, tools } = liveTools(hub, store, ctx.userId, features.allowedDeviceIds);
     const visible = access === 'full' ? tools : tools.filter((tool) => readOnlyToolListed(tool.name)).map((tool) => {
       const actions = READ_ONLY_ACTIONS.get(tool.name);
       return {
@@ -85,7 +86,7 @@ export function createMcpServer(
       };
     });
     const note = access === 'read' ? ' This connection only allows read-only operations.' : '';
-    return { tools: [{ ...LIST_DEVICES_TOOL, description: LIST_DEVICES_TOOL.description + ' ' + online + ' device(s) currently online.' + note }, ...visible] };
+    return { tools: [{ ...LIST_DEVICES_TOOL, description: LIST_DEVICES_TOOL.description + ' ' + scopedOnline + ' device(s) currently online.' + note }, ...visible] };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
@@ -94,12 +95,23 @@ export function createMcpServer(
       return { content: [{ type: 'text', text: 'UNKNOWN_TOOL: ' + name }], isError: true };
     }
     if (access === 'read' && !readOnlyToolAllowed(name, args)) {
+      store.audit({ts:Date.now(),user_id:ctx.userId,device_id:null,client:ctx.clientId,tool:name,args_hash:null,ok:0,ms:0,error:'READ_ONLY_CONNECTION'});
       return { content: [{ type: 'text', text: 'READ_ONLY_CONNECTION: ' + name + ' does not allow this operation on a read-only connection.' }], isError: true };
     }
     if (name === 'list_devices') {
-      return { content: [{ type: 'text', text: JSON.stringify({ devices: listUserDevices(hub, store, ctx.userId) }, null, 2) }] };
+      return { content: [{ type: 'text', text: JSON.stringify({ devices: listUserDevices(hub, store, ctx.userId).filter(d => features.allowedDeviceIds == null || features.allowedDeviceIds.includes(d.deviceId)) }, null, 2) }] };
     }
-    const out = await invokeTool(hub, store, ctx, name, args as Record<string, unknown> | undefined, { signal: extra.signal, modelHint: features.modelHint });
+    const scopedArgs = { ...(args ?? {}) };
+    if (features.allowedDeviceIds != null) {
+      const permitted = listUserDevices(hub,store,ctx.userId).filter(d => features.allowedDeviceIds!.includes(d.deviceId) && d.online && !d.paused);
+      const id = typeof scopedArgs.deviceId === 'string' && scopedArgs.deviceId ? scopedArgs.deviceId : permitted.length===1 ? permitted[0].deviceId : undefined;
+      if (!id || !features.allowedDeviceIds.includes(id)) {
+        store.audit({ts:Date.now(),user_id:ctx.userId,device_id:null,client:ctx.clientId,tool:name,args_hash:null,ok:0,ms:0,error:'DEVICE_SCOPE_DENIED'});
+        return {content:[{type:'text',text:'DEVICE_SCOPE_DENIED: Select an allowed device using list_devices.'}],isError:true};
+      }
+      scopedArgs.deviceId=id;
+    }
+    const out = await invokeTool(hub, store, ctx, name, scopedArgs, { signal: extra.signal, modelHint: features.modelHint });
     if (!out.ok) return { content: [{ type: 'text', text: out.message }], isError: true };
     features.estimator?.track(ctx.userId, name, args, out.result, features.modelHint);
     // structuredContent carries machine-readable error codes / continuation hints from the agent.

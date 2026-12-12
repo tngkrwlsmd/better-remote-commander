@@ -2,9 +2,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { SqliteStore, verifyPassword, hashPassword } from '../dist/store/sqlite.js';
+import { SqliteStore, verifyPassword, hashPassword, DeviceOwnershipError, AUDIT_LOG_RETENTION_DAYS, SECURITY_EVENT_RETENTION_DAYS } from '../dist/store/sqlite.js';
 import { LoginLimiter } from '../dist/auth/rate-limit.js';
 import { DeviceHub } from '../dist/device-hub.js';
+import { RelayOAuthProvider } from '../dist/auth/provider.js';
+import { buildRelay } from '../dist/app.js';
+import WebSocket from 'ws';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 test('password hashing round-trips and rejects wrong password', () => {
   const h = hashPassword('s3cret');
@@ -22,6 +28,9 @@ test('store: device token issue / lookup / revoke, pairing codes, audit', () => 
   const raw2 = s.issueDeviceToken('dev1', u.id, 'PC', 'win32');
   assert.equal(s.getDeviceByToken(raw), undefined, 're-issue invalidates old token');
   assert.equal(s.getDeviceByToken(raw2)?.device_id, 'dev1');
+  const other = s.upsertUser('other', 'pw');
+  assert.throws(() => s.issueDeviceToken('dev1', other.id, 'Impostor', 'win32'), DeviceOwnershipError);
+  assert.equal(s.getDeviceByToken(raw2)?.user_id, u.id, 'cross-account re-pair cannot replace the owner token');
   s.deleteDevice('dev1');
   assert.equal(s.getDeviceByToken(raw2), undefined);
 
@@ -34,6 +43,53 @@ test('store: device token issue / lookup / revoke, pairing codes, audit', () => 
   s.audit({ ts: Date.now(), user_id: u.id, device_id: 'dev1', client: 'c', tool: 'read_file', args_hash: 'ab', ok: 1, ms: 5, error: null });
   s.audit({ ts: Date.now(), user_id: u.id, device_id: 'dev1', client: 'c', tool: 'read_file', args_hash: 'ab', ok: 0, ms: 5, error: 'x' });
   assert.deepEqual(s.auditStats(u.id), { total: 2, failed: 1, last24h: 2 });
+  s.close();
+});
+
+test('store: audit and security event retention windows are enforced', () => {
+  const s = new SqliteStore(':memory:');
+  const now = Date.now();
+  const day = 86_400_000;
+
+  // The optional security table may not exist on every installation.
+  assert.doesNotThrow(() => s.vacuumExpired());
+
+  s.audit({ ts: now - (AUDIT_LOG_RETENTION_DAYS + 1) * day, user_id: 'u', device_id: null, client: null, tool: 'old_audit', args_hash: null, ok: 1, ms: 1, error: null });
+  s.audit({ ts: now - (AUDIT_LOG_RETENTION_DAYS - 1) * day, user_id: 'u', device_id: null, client: null, tool: 'recent_audit', args_hash: null, ok: 1, ms: 1, error: null });
+
+  s.db.exec("CREATE TABLE security_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, event TEXT NOT NULL, ip TEXT NOT NULL, ok INTEGER NOT NULL, review TEXT NOT NULL DEFAULT 'unreviewed')");
+  const addSecurityEvent = s.db.prepare('INSERT INTO security_events (ts,event,ip,ok) VALUES (?,?,?,?)');
+  addSecurityEvent.run(now - (SECURITY_EVENT_RETENTION_DAYS + 1) * day, 'old_event', '127.0.0.1', 0);
+  addSecurityEvent.run(now - (SECURITY_EVENT_RETENTION_DAYS - 1) * day, 'recent_event', '127.0.0.1', 1);
+
+  s.vacuumExpired();
+
+  assert.deepEqual(s.db.prepare('SELECT tool FROM audit ORDER BY tool').all().map((row) => row.tool), ['recent_audit']);
+  assert.deepEqual(s.db.prepare('SELECT event FROM security_events ORDER BY event').all().map((row) => row.event), ['recent_event']);
+  assert.ok(s.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_security_events_ts_retention'").get());
+  s.close();
+});
+
+test('store: per-user device, audit and API-key reads stay isolated', () => {
+  const s = new SqliteStore(':memory:');
+  const a = s.upsertUser('owner-a', 'pw');
+  const b = s.upsertUser('owner-b', 'pw');
+
+  s.issueDeviceToken('device-a', a.id, 'A', 'win32');
+  s.issueDeviceToken('device-b', b.id, 'B', 'linux');
+  assert.deepEqual(s.listDevices(a.id).map((row) => row.device_id), ['device-a']);
+  assert.deepEqual(s.listDevices(b.id).map((row) => row.device_id), ['device-b']);
+
+  const now = Date.now();
+  s.audit({ ts: now, user_id: a.id, device_id: 'device-a', client: 'a', tool: 'read_file', args_hash: null, ok: 1, ms: 1, error: null });
+  s.audit({ ts: now, user_id: b.id, device_id: 'device-b', client: 'b', tool: 'read_file', args_hash: null, ok: 1, ms: 1, error: null });
+  assert.equal(s.recentAudit(a.id).length, 1);
+  assert.equal(s.recentAudit(a.id)[0].user_id, a.id);
+  assert.equal(s.auditStats(a.id).total, 1);
+
+  const keyA = s.createApiKey(a.id, 'A key');
+  s.createApiKey(b.id, 'B key');
+  assert.deepEqual(s.listApiKeys(a.id).map((row) => row.prefix), [keyA.prefix]);
   s.close();
 });
 
@@ -87,6 +143,15 @@ test('device hub: hello/welcome, call/result matching, protocol + id checks, def
   assert.equal(b.sent[0]?.type, 'welcome');
   assert.equal(hub.resolveDefault('u1'), 'devA');
   assert.equal(hub.resolveDefault('u2'), null, 'other user sees nothing');
+  const impostor = new FakeSocket();
+  hub.attach(impostor, 'u2', 'devA');
+  impostor.recv(hello('devA'));
+  assert.equal(impostor.closed?.code, 4403, 'a different owner cannot replace an active device socket');
+  assert.equal(hub.get('devA')?.ownerId, 'u1');
+  const duplicate = new FakeSocket();
+  hub.attach(duplicate, 'u1', 'devA');
+  duplicate.recv(hello('devA'));
+  assert.equal(duplicate.closed?.code, 4409, 'a second process cannot evict the first live socket for the same device');
 
   const p = hub.call('devA', 'echo', { x: 1 }, { timeoutMs: 2000 });
   const callMsg = b.sent.find((m) => m.type === 'call');
@@ -109,4 +174,72 @@ test('device hub: hello/welcome, call/result matching, protocol + id checks, def
   old.recv({ ...hello('devA'), protocol: 99 });
   assert.equal(old.closed?.code, 1002, 'protocol mismatch rejected');
   hub.close();
+});
+
+test('OAuth audience is required, allowlisted at issuance, and exact at BRC verification', async () => {
+  const store = new SqliteStore(':memory:');
+  const user = store.upsertUser('audience-owner', 'pw');
+  const issuer = 'https://relay.example';
+  const brc = issuer + '/mcp';
+  const phone = issuer + '/arc/mcp';
+  const emulator = issuer + '/arc-emulator/mcp';
+  const provider = new RelayOAuthProvider({
+    store, issuer, resource: brc, allowedResources: [brc, phone, emulator],
+    currentUserId: () => user.id, renderLogin: () => {}, renderConsent: () => {},
+  });
+  const mintForTest = (resource, id) => {
+    const raw = 'brc_at_test_' + id;
+    store.insertToken({ token_hash: createHash('sha256').update(raw).digest('hex'), kind: 'access', client_id: 'test-client', user_id: user.id, scopes: 'mcp:tools', resource, expires_at: Date.now() + 60_000, created_at: Date.now(), revoked: 0 });
+    return raw;
+  };
+  const valid = mintForTest(brc, 'brc');
+  assert.equal((await provider.verifyAccessToken(valid)).resource.href, brc);
+  for (const [resource, id] of [[phone, 'phone'], [emulator, 'emulator'], [issuer + '/other', 'other'], [null, 'missing']]) {
+    await assert.rejects(provider.verifyAccessToken(mintForTest(resource, id)), /invalid resource audience/);
+  }
+  const client = { client_id: 'emulator-client' };
+  const params = { resource: new URL(emulator), redirectUri: 'https://client.example/callback', codeChallenge: 'pkce-challenge', scopes: ['mcp:tools'], state: 's' };
+  await provider.authorize(client, params, {});
+  const pendingId = [...provider.pending.keys()][0];
+  const redirect = provider.issueCode(pendingId, user.id);
+  const code = new URL(redirect).searchParams.get('code');
+  const tokens = await provider.exchangeAuthorizationCode(client, code, 'verifier', params.redirectUri, new URL(emulator));
+  assert.equal(store.getToken(tokens.access_token, 'access')?.resource, emulator);
+  await assert.rejects(provider.verifyAccessToken(tokens.access_token), /invalid resource audience/);
+  await assert.rejects(provider.authorize(client, { ...params, resource: new URL(issuer + '/unknown') }, {}), /resource audience/);
+  store.close();
+});
+
+test('WebSocket requires Authorization header; query-string tokens are rejected; public health is minimal', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'brc-security-hardening-'));
+  const relay = buildRelay({ port: 0, host: '127.0.0.1', publicUrl: 'http://127.0.0.1:3299', trustProxy: false, dbFile: join(dir, 'relay.sqlite'), sessionSecret: 'test-session', adminUser: 'admin', adminPassword: 'pw', relayVersion: 'test' }, () => {});
+  let agent;
+  try {
+    await new Promise(resolve => relay.http.listen(0, '127.0.0.1', resolve));
+    const address = relay.http.address();
+    const base = `http://127.0.0.1:${address.port}`;
+    const user = relay.store.getUserByName('admin');
+    const token = relay.store.issueDeviceToken('ws-test', user.id, 'WS test', 'win32');
+    const queryStatus = await new Promise(resolve => {
+      const socket = new WebSocket(base.replace('http', 'ws') + '/ws?token=' + encodeURIComponent(token));
+      socket.on('unexpected-response', (_request, response) => { resolve(response.statusCode); socket.terminate(); });
+      socket.on('error', () => {});
+    });
+    assert.equal(queryStatus, 400);
+    agent = new WebSocket(base.replace('http', 'ws') + '/ws', { headers: { Authorization: 'Bearer ' + token } });
+    await new Promise((resolve, reject) => { agent.once('open', resolve); agent.once('error', reject); });
+    const welcome = new Promise((resolve, reject) => {
+      agent.once('message', data => resolve(JSON.parse(data.toString())));
+      agent.once('error', reject);
+    });
+    agent.send(JSON.stringify(hello('ws-test')));
+    assert.equal((await welcome).type, 'welcome');
+    const health = await (await fetch(base + '/health')).json();
+    assert.deepEqual(health, { ok: true });
+  } finally {
+    if (agent) { const closed = new Promise(resolve => agent.once('close', resolve)); agent.close(); await closed; }
+    relay.http.closeAllConnections();
+    await relay.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

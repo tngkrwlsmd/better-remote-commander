@@ -39,12 +39,12 @@ export function registerUsageRoutes(app: Express, store: SqliteStore, log: (leve
 const totalsRow = (label: string, t: UsageTotals) => `<tr><td>${label}</td><td>${formatTokens(t.input)}</td><td>${formatTokens(t.output)}</td><td>${formatTokens(t.total)}</td><td>${t.reports}</td></tr>`;
 const table = (title: string, note: string, days: UsageDay[], countLabel: string) => {
   const t = usageTotals(days);
-  return `<div class="section"><div class="section-head"><div><h2>${title}</h2><p>${note}</p></div></div><div class="panel table-wrap" style="padding:0"><table><thead><tr><th>Period (UTC)</th><th>Input</th><th>Output</th><th>Total</th><th>${countLabel}</th></tr></thead><tbody>${totalsRow('Today', t.day)}${totalsRow('Last 7 days', t.week)}${totalsRow('Last 30 days', t.month)}</tbody></table></div></div>`;
+  return `<div class="section"><div class="section-head"><div><h2>${title}</h2><p>${note}</p></div></div><div class="panel table-wrap" style="padding:0"><table><thead><tr><th>기간 (UTC)</th><th>입력</th><th>출력</th><th>합계</th><th>${countLabel}</th></tr></thead><tbody>${totalsRow('오늘', t.day)}${totalsRow('최근 7일', t.week)}${totalsRow('최근 30일', t.month)}</tbody></table></div></div>`;
 };
 /** Read-only usage tables for the admin page; empty string when there is no data. */
 export function usageSection(store: SqliteStore, userId: string): string {
   const since = utcDay(Date.now() - 29 * 86_400_000);
   const reported = store.usageDays(userId, since), est = store.mcpEstimateDays(userId, since);
-  return (reported.length ? table('Model usage', 'Provider-reported token counts submitted with your API key.', reported, 'Reports') : '')
-    + (est.length ? table('MCP token estimates', 'Approximate tokens in MCP tool text only (not model usage or billing). Aggregated counts; no content is stored.', est, 'Calls') : '');
+  return (reported.length ? table('모델 사용량', 'API 키로 제출된 서비스 제공자의 토큰 사용량입니다.', reported, '보고 건수') : '')
+    + (est.length ? table('MCP 토큰 추정량', 'MCP 도구 텍스트의 토큰 추정치이며 모델 사용량이나 과금과는 다릅니다. 집계 수치만 저장합니다.', est, '호출 수') : '');
 }

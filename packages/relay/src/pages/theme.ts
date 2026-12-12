@@ -4,7 +4,7 @@ export const CSS = `
 :root{color-scheme:light dark;--bg:#f4f7f8;--panel:#fff;--panel2:#f6f9f9;--text:#17323d;--muted:#566b75;--line:#dde7e9;--brand:#0a6f6a;--brand2:#085b57;--onbrand:#fff;--ok:#117155;--err:#b42f3a;--input:#fff;--shadow:0 6px 24px rgba(24,55,64,.06);--side:#12303f;--sidetext:#b7ccd3;--sideact:#1f4a57}
 @media(prefers-color-scheme:dark){:root{--bg:#0c1519;--panel:#131f25;--panel2:#18272e;--text:#e6f0f2;--muted:#9fb3ba;--line:#26373f;--brand:#4fd1c0;--brand2:#7be0d3;--onbrand:#06201d;--ok:#5fd3a6;--err:#ff8c93;--input:#0f1b20;--shadow:0 6px 24px rgba(0,0,0,.35);--side:#0a1216;--sideact:#17323a}}
 *{box-sizing:border-box}html{scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+[hidden]{display:none!important}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
 a{color:var(--brand);text-decoration:none}a:hover{text-decoration:underline}
 :focus-visible{outline:3px solid var(--brand);outline-offset:2px}
 .skip{position:absolute;left:-999px;top:8px;background:var(--panel);padding:8px 12px;border-radius:8px;z-index:50}.skip:focus{left:8px}
@@ -19,7 +19,7 @@ input,textarea,select{width:100%;min-height:40px;padding:9px 12px;border:1px sol
 input:focus,textarea:focus,select:focus{outline:none;border-color:var(--brand);box-shadow:0 0 0 3px color-mix(in srgb,var(--brand) 30%,transparent)}
 input[type=checkbox]{width:16px;min-height:0;height:16px;vertical-align:middle;accent-color:var(--brand)}
 textarea{resize:vertical}input.code{font:22px/1 ui-monospace,Consolas,monospace;letter-spacing:.2em;text-align:center;text-transform:uppercase}
-button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:38px;padding:8px 14px;border-radius:10px;border:1px solid transparent;font:600 13px/1.2 inherit;cursor:pointer;text-decoration:none;color:var(--text);background:transparent}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:38px;padding:8px 14px;border-radius:10px;border:1px solid transparent;font-family:inherit;font-size:13px;font-weight:600;line-height:1.2;cursor:pointer;text-decoration:none;color:var(--text);background:transparent}
 .primary{background:var(--brand);color:var(--onbrand)}.primary:hover{background:var(--brand2);text-decoration:none}
 .secondary{background:var(--panel);border-color:var(--line);color:var(--text)}.secondary:hover{background:var(--panel2);border-color:var(--brand);text-decoration:none}
 button.danger,.btn.danger{border-color:color-mix(in srgb,var(--err) 40%,var(--line));color:var(--err)}
@@ -58,7 +58,7 @@ th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06
 .crumb{color:var(--muted);font-size:13px}.crumb strong{color:var(--text)}.top-right{display:flex;gap:8px;align-items:center}.top-right .btn{min-height:34px;padding:5px 12px}
 .content{width:100%;margin:0 auto;padding:clamp(18px,3vw,34px) clamp(14px,3vw,36px) 60px}.content.narrow{max-width:860px}.content.wide{max-width:1240px}
 @media(max-width:900px){.shell{display:block}.sidebar{width:100%;height:auto;position:static;padding:12px}.logo{padding-bottom:10px;margin-bottom:8px}.nav{display:flex;overflow-x:auto;gap:4px;padding-bottom:4px}.nav-head{display:none}.nav-link{flex:0 0 auto;margin:0}.device-grid{grid-template-columns:1fr}.topbar{position:static}}
-@media(max-width:640px){.grid{grid-template-columns:1fr}.panel,.device{padding:14px}.auth-card{padding:20px}.section-head{align-items:flex-start;flex-direction:column}.top-right .optional{display:none}}
+@media(max-width:640px){button,.btn,.actions button,.top-right .btn,.nav-link{min-height:44px}input:not([type=checkbox]),select,textarea{min-height:44px;font-size:16px}.topbar{flex-wrap:wrap}.top-right{flex-wrap:wrap}.grid{grid-template-columns:1fr}.panel,.device{padding:14px}.auth-card{padding:20px}.section-head{align-items:flex-start;flex-direction:column}.top-right .optional{display:none}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 `.replace(/\n\s*/g, '\n');
 
@@ -79,7 +79,7 @@ const svg = (n: IconName) => `<svg viewBox="0 0 24 24" aria-hidden="true" focusa
 /** Static navigation (no user data). `titles` are the page titles that highlight an entry. */
 const NAV: { heading: string; items: { href: string; label: string; icon: IconName; titles: string[]; skills?: boolean }[] }[] = [
   { heading: 'WORKSPACE', items: [
-    { href: '/admin', label: 'Overview', icon: 'overview', titles: ['Admin', 'Relay'] },
+    { href: '/admin', label: 'Overview', icon: 'overview', titles: ['Admin', 'Relay', '관리자', '릴레이'] },
     { href: '/admin#devices', label: 'Devices', icon: 'devices', titles: [] },
     { href: '/admin#activity', label: 'Recent activity', icon: 'activity', titles: [] },
     { href: '/device/verify', label: 'Pair a device', icon: 'pair', titles: [] },
@@ -92,14 +92,17 @@ const NAV: { heading: string; items: { href: string; label: string; icon: IconNa
     { href: '/auth/links', label: 'Private links', icon: 'link', titles: ['Private MCP links'] },
     { href: '/auth/clients', label: 'OAuth clients', icon: 'oauth', titles: ['OAuth clients'] },
     { href: '/auth/apikeys', label: 'API keys', icon: 'keys', titles: ['API keys'] },
+    { href: '/auth/security', label: 'Security', icon: 'oauth', titles: ['보안','보안 알림 설정','클라이언트 접근 권한','로그인 세션 관리'] },
   ] },
 ];
 
-export function sidebar(title: string): string {
+export function sidebar(title: string, lang:'en'|'ko'='en'): string {
+  const ko:Record<string,string>={'WORKSPACE':'작업 공간','INTEGRATIONS':'연동','ACCESS':'접근 관리','Overview':'개요','Devices':'기기','Recent activity':'최근 활동','Pair a device':'기기 등록','Plugin marketplace':'플러그인 마켓','Skill library':'스킬 라이브러리','Private links':'비공개 링크','OAuth clients':'OAuth 클라이언트','API keys':'API 키','Admin navigation':'관리 메뉴','Security':'보안'};
+  const tr=(value:string)=>lang==='ko'?(ko[value]??value):value;
   const skillsOn = process.env.BRC_SKILLS === '1';
-  const menu = NAV.map((g) => `<div class="nav-head">${g.heading}</div>` + g.items.filter((i) => !i.skills || skillsOn).map((i) => {
+  const menu = NAV.map((g) => `<div class="nav-head">${tr(g.heading)}</div>` + g.items.filter((i) => !i.skills || skillsOn).map((i) => {
     const on = i.titles.includes(title);
-    return `<a class="nav-link${on ? ' active' : ''}" href="${i.href}"${on ? ' aria-current="page"' : ''}>${svg(i.icon)}${i.label}</a>`;
+    return `<a class="nav-link${on ? ' active' : ''}" href="${i.href}"${on ? ' aria-current="page"' : ''}>${svg(i.icon)}${tr(i.label)}</a>`;
   }).join('')).join('');
-  return `<aside class="sidebar"><div class="logo"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4" width="8" height="8" rx="2"/><rect x="13" y="4" width="7.5" height="7.5" rx="2"/><rect x="3.5" y="13" width="8" height="7.5" rx="2"/><path d="m14 17 2 2 4-5"/></svg></span><div><strong>Better Remote Commander</strong><small>BRC RELAY</small></div></div><nav class="nav" aria-label="Admin navigation">${menu}</nav></aside>`;
+  return `<aside class="sidebar"><div class="logo"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4" width="8" height="8" rx="2"/><rect x="13" y="4" width="7.5" height="7.5" rx="2"/><rect x="3.5" y="13" width="8" height="7.5" rx="2"/><path d="m14 17 2 2 4-5"/></svg></span><div><strong>Better Remote Commander</strong><small>BRC 릴레이</small></div></div><nav class="nav" aria-label="${tr('Admin navigation')}">${menu}</nav></aside>`;
 }

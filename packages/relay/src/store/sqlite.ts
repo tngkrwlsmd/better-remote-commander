@@ -9,6 +9,10 @@ import path from 'node:path';
 import type { UsageRecord, UsageDay, McpEstimateDelta, McpEstimateExtra } from '../features/usage.js';
 import type { SkillRow, SkillRequest } from '../features/skills.js';
 
+export const AUDIT_LOG_RETENTION_DAYS = 7;
+export const SECURITY_EVENT_RETENTION_DAYS = 14;
+const DAY_MS = 86_400_000;
+
 /** Allowed lifetimes (days) of a private connection link. Capped at 90: a URL is a bearer credential. */
 export const CONNECTION_LINK_DAYS = [1, 7, 30, 90];
 export interface ConnectionLinkRow { id: string; user_id: string; name: string; mode: 'read' | 'full'; key_hash: string; created_at: number; expires_at: number }
@@ -31,8 +35,18 @@ export interface ClientRow { client_id: string; client_secret: string | null; me
 export interface AuthCodeRow { code: string; client_id: string; user_id: string; code_challenge: string; redirect_uri: string; scopes: string; resource: string | null; expires_at: number }
 export interface TokenRow { token_hash: string; kind: 'access' | 'refresh'; client_id: string; user_id: string; scopes: string; resource: string | null; expires_at: number | null; created_at: number; revoked: number }
 export interface DeviceRow { device_id: string; user_id: string; name: string; token_hash: string; platform: string | null; created_at: number; last_seen: number | null; paused: number }
+
+export class DeviceOwnershipError extends Error {
+  constructor() { super('DEVICE_ALREADY_PAIRED'); this.name = 'DeviceOwnershipError'; }
+}
 export interface DeviceCodeRow { device_code: string; user_code: string; client_name: string; user_id: string | null; approved: number; denied: number; device_id: string | null; expires_at: number; created_at: number }
 export interface AuditRow { id: number; ts: number; user_id: string | null; device_id: string | null; client: string | null; tool: string; args_hash: string | null; ok: number; ms: number | null; error: string | null }
+
+export type ActivityKind = 'mcp_call' | 'security_event';
+export type ActivityPayload =
+  | { ts: number; device: string; tool: string; ok: boolean; ms: number | null }
+  | { ts: number; event: string; ip: string; ok: boolean };
+export interface ActivityEvent { id: number; user_id: string; kind: ActivityKind; ts: number; payload: ActivityPayload }
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -43,6 +57,18 @@ CREATE TABLE IF NOT EXISTS devices (device_id TEXT PRIMARY KEY, user_id TEXT NOT
 CREATE TABLE IF NOT EXISTS device_codes (device_code TEXT PRIMARY KEY, user_code TEXT UNIQUE NOT NULL, client_name TEXT NOT NULL, user_id TEXT, approved INTEGER NOT NULL DEFAULT 0, denied INTEGER NOT NULL DEFAULT 0, device_id TEXT, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, user_id TEXT, device_id TEXT, client TEXT, tool TEXT NOT NULL, args_hash TEXT, ok INTEGER NOT NULL, ms INTEGER, error TEXT);
 CREATE INDEX IF NOT EXISTS audit_ts ON audit(ts);
+CREATE TABLE IF NOT EXISTS activity_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ user_id TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('mcp_call','security_event')),
+ ts INTEGER NOT NULL,
+ payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS activity_events_user_id ON activity_events(user_id,id);
+CREATE TABLE IF NOT EXISTS activity_state (
+ user_id TEXT PRIMARY KEY,
+ pruned_through INTEGER NOT NULL DEFAULT 0
+);
 `;
 
 /* Plugins: AI install requests awaiting owner approval, and last-known plugin lists per device.
@@ -63,6 +89,7 @@ export const MAX_PENDING_PLUGIN_REQUESTS = 20;
 
 export class SqliteStore {
   readonly db: DatabaseSync;
+  private readonly activityListeners = new Set<(event: ActivityEvent) => void>();
 
   constructor(file: string) {
     if (file !== ':memory:') mkdirSync(path.dirname(file), { recursive: true });
@@ -148,7 +175,8 @@ export class SqliteStore {
     const raw = `brc_dev_${randomToken(32)}`;
     const existing = this.getDevice(deviceId);
     if (existing) {
-      this.db.prepare('UPDATE devices SET token_hash = ?, name = ?, platform = ?, user_id = ? WHERE device_id = ?').run(sha256(raw), name, platform, userId, deviceId);
+      if (existing.user_id !== userId) throw new DeviceOwnershipError();
+      this.db.prepare('UPDATE devices SET token_hash = ?, name = ?, platform = ? WHERE device_id = ? AND user_id = ?').run(sha256(raw), name, platform, deviceId, userId);
     } else {
       this.db.prepare('INSERT INTO devices (device_id, user_id, name, token_hash, platform, created_at) VALUES (?,?,?,?,?,?)')
         .run(deviceId, userId, name, sha256(raw), platform, Date.now());
@@ -198,13 +226,57 @@ export class SqliteStore {
     return `${s.slice(0, 4)}-${s.slice(4)}`;
   }
 
-  /* ---------- audit ---------- */
+  /* ---------- audit + sanitized live activity ---------- */
   audit(row: Omit<AuditRow, 'id'>): void {
     this.db.prepare('INSERT INTO audit (ts,user_id,device_id,client,tool,args_hash,ok,ms,error) VALUES (?,?,?,?,?,?,?,?,?)')
       .run(row.ts, row.user_id, row.device_id, row.client, row.tool, row.args_hash, row.ok, row.ms, row.error);
+    if (row.user_id) {
+      const device = row.device_id
+        ? (this.db.prepare('SELECT name FROM devices WHERE device_id=? AND user_id=?').get(row.device_id, row.user_id) as {name:string}|undefined)?.name
+        : '관리자';
+      try {
+        this.recordActivity(row.user_id, 'mcp_call', {
+          ts: row.ts, device: device ?? '등록 기기', tool: row.tool, ok: row.ok === 1, ms: row.ms,
+        });
+      } catch { /* live activity is secondary; preserve the primary audit write */ }
+    }
   }
   recentAudit(userId: string, limit = 100): AuditRow[] {
     return this.db.prepare('SELECT * FROM audit WHERE user_id = ? ORDER BY id DESC LIMIT ?').all(userId, limit) as unknown as AuditRow[];
+  }
+  onActivity(listener: (event: ActivityEvent) => void): () => void {
+    this.activityListeners.add(listener);
+    return () => this.activityListeners.delete(listener);
+  }
+  recordActivity(userId: string, kind: ActivityKind, input: Record<string, unknown>): ActivityEvent {
+    if (!userId || userId.length > 128) throw new Error('Invalid activity owner');
+    const ts = Number.isSafeInteger(input.ts) && Number(input.ts) >= 0 ? Number(input.ts) : Date.now();
+    const text = (v: unknown, max: number, fallback = '') => typeof v === 'string' ? v.replace(/[\r\n\0]/g, ' ').slice(0,max) : fallback;
+    const payload: ActivityPayload = kind === 'mcp_call'
+      ? { ts, device: text(input.device,80,'등록 기기'), tool: text(input.tool,120,'unknown'), ok: input.ok === true || input.ok === 1, ms: Number.isSafeInteger(input.ms) && Number(input.ms) >= 0 ? Math.min(Number(input.ms),3_600_000) : null }
+      : { ts, event: text(input.event,80,'unknown'), ip: text(input.ip,64,'unknown'), ok: input.ok === true || input.ok === 1 };
+    const inserted = this.db.prepare('INSERT INTO activity_events(user_id,kind,ts,payload) VALUES(?,?,?,?)')
+      .run(userId,kind,ts,JSON.stringify(payload));
+    const id = Number(inserted.lastInsertRowid);
+    this.db.prepare('INSERT INTO activity_state(user_id,pruned_through) VALUES(?,0) ON CONFLICT(user_id) DO NOTHING').run(userId);
+    const cutoff = this.db.prepare('SELECT id FROM activity_events WHERE user_id=? ORDER BY id DESC LIMIT 1 OFFSET 500').get(userId) as {id:number}|undefined;
+    if (cutoff) {
+      this.db.prepare('DELETE FROM activity_events WHERE user_id=? AND id<=?').run(userId,cutoff.id);
+      this.db.prepare('UPDATE activity_state SET pruned_through=MAX(pruned_through,?) WHERE user_id=?').run(cutoff.id,userId);
+    }
+    const event: ActivityEvent = { id, user_id:userId, kind, ts, payload };
+    for (const listener of this.activityListeners) { try { listener(event); } catch { /* a disconnected browser must not affect audit writes */ } }
+    return event;
+  }
+  activityState(userId: string): { prunedThrough: number; latestId: number } {
+    const state = this.db.prepare('SELECT pruned_through FROM activity_state WHERE user_id=?').get(userId) as {pruned_through:number}|undefined;
+    const latest = this.db.prepare('SELECT COALESCE(MAX(id),0) AS id FROM activity_events WHERE user_id=?').get(userId) as {id:number};
+    return { prunedThrough:state?.pruned_through ?? 0, latestId:Number(latest.id) };
+  }
+  activityAfter(userId: string, afterId: number, limit = 101): ActivityEvent[] {
+    const rows = this.db.prepare('SELECT id,user_id,kind,ts,payload FROM activity_events WHERE user_id=? AND id>? ORDER BY id ASC LIMIT ?')
+      .all(userId,afterId,limit) as unknown as {id:number;user_id:string;kind:ActivityKind;ts:number;payload:string}[];
+    return rows.map(row => ({id:row.id,user_id:row.user_id,kind:row.kind,ts:row.ts,payload:JSON.parse(row.payload) as ActivityPayload}));
   }
 
   /** Housekeeping: drop expired codes/tokens/links. */
@@ -214,7 +286,23 @@ export class SqliteStore {
     this.db.prepare('DELETE FROM connection_links WHERE expires_at <= ?').run(now);
     this.db.prepare('DELETE FROM auth_codes WHERE expires_at < ?').run(now);
     this.db.prepare('DELETE FROM device_codes WHERE expires_at < ?').run(now);
-    this.db.prepare('DELETE FROM tokens WHERE expires_at IS NOT NULL AND expires_at < ?').run(now - 7 * 86_400_000);
+    this.db.prepare('DELETE FROM tokens WHERE expires_at IS NOT NULL AND expires_at < ?').run(now - 7 * DAY_MS);
+
+    // Operational audit records: 7 days. The ts column stores Unix milliseconds.
+    this.db.prepare('DELETE FROM audit WHERE ts < ?').run(now - AUDIT_LOG_RETENTION_DAYS * DAY_MS);
+
+    // Some existing deployments also have a security_events table. It is optional
+    // in the core schema, so only prune it when the expected timestamp column exists.
+    const hasSecurityEvents = this.db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'security_events'"
+    ).get();
+    if (hasSecurityEvents) {
+      const columns = this.db.prepare('PRAGMA table_info(security_events)').all() as { name: string }[];
+      if (columns.some((column) => column.name === 'ts')) {
+        this.db.exec('CREATE INDEX IF NOT EXISTS idx_security_events_ts_retention ON security_events(ts)');
+        this.db.prepare('DELETE FROM security_events WHERE ts < ?').run(now - SECURITY_EVENT_RETENTION_DAYS * DAY_MS);
+      }
+    }
   }
 
   /* ---------- OAuth clients (management) ---------- */

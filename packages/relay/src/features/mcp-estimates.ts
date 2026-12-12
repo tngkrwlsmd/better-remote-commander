@@ -166,7 +166,7 @@ export class McpTrafficEstimator {
     if (!this.enabled) return;
     this.stopping = true;
     if (this.interval) clearInterval(this.interval);
-    const deadline = Date.now() + 2000;
+    const deadline = Date.now() + 5000;
     while (this.outstanding.size && Date.now() < deadline) await new Promise<void>((r) => setTimeout(r, 15));
     for (const j of this.outstanding.values()) this.missed(j);
     this.outstanding.clear();

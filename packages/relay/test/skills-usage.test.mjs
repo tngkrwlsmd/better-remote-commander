@@ -132,8 +132,8 @@ test('usage endpoint accepts only an owner API key, is idempotent, and feeds the
   assert.equal((await report(key,{...body,event_id:'evt_bad_00001',input_tokens:-5})).status,400);
   assert.equal(relay.store.usageDays(user.id,'2000-01-01')[0].input_tokens,1234,'duplicate not double counted');
   const admin=await (await fetch(base+'/admin',{headers:{cookie:s.cookie}})).text();
-  assert.match(admin,/Model usage/);assert.match(admin,/1\.2K/);
-  assert.ok(!(await (await fetch(offBase+'/admin',{headers:{cookie:(await session(offBase)).cookie}})).text()).includes('Model usage'),'no data, no section');
+  assert.match(admin,/모델 사용량/);assert.match(admin,/1\.2K/);
+  assert.ok(!(await (await fetch(offBase+'/admin',{headers:{cookie:(await session(offBase)).cookie}})).text()).includes('모델 사용량'),'no data, no section');
 });
 
 test('usage endpoint is rate limited per key and revocation applies immediately',async()=>{

@@ -7,100 +7,137 @@ import { CSS, sidebar } from './theme.js';
 
 export const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 
+// Localize relay-generated messages without modifying user/plugin-supplied data.
+export function uiMessage(message: string): string {
+  const ko: Record<string,string> = {
+    'Invalid authorization request':'인증 요청이 올바르지 않습니다.',
+    'Could not approve callback':'콜백 주소를 승인하지 못했습니다.',
+    'Invalid connection access mode':'접근 권한을 확인하세요.',
+    'Invalid connection lifetime':'유효 기간을 확인하세요.',
+    'Connection name is required':'연결 이름을 입력하세요.',
+    'Maximum 20 active connection URLs. Revoke an unused URL first.':'활성 연결 URL은 최대 20개입니다. 사용하지 않는 URL을 먼저 폐기하세요.',
+    'Callback URL must be absolute':'전체 콜백 URL을 입력하세요.',
+    'Callback URLs cannot include credentials or fragments':'콜백 URL에는 인증정보나 프래그먼트를 포함할 수 없습니다.',
+    'Callback must be HTTPS (or HTTP on localhost for native apps)':'콜백에는 HTTPS가 필요합니다. 로컬 앱의 localhost HTTP는 허용됩니다.',
+    'Authorization link is too long':'인증 링크가 너무 깁니다.',
+    'Paste a complete authorization URL':'전체 인증 URL을 붙여넣으세요.',
+    'This is not an authorization URL for your BRC relay':'이 BRC 릴레이의 인증 URL이 아닙니다.',
+    'Only OAuth authorization code requests are supported':'OAuth 인증 코드 요청만 지원합니다.',
+    'OAuth PKCE S256 is required':'OAuth PKCE S256이 필요합니다.',
+    'A valid PKCE code challenge is required':'유효한 PKCE 코드 챌린지가 필요합니다.',
+    'The OAuth resource does not match this relay':'OAuth 리소스가 이 릴레이와 일치하지 않습니다.',
+    'This client uses a secret. Re-register it through its original client flow.':'비밀키를 사용하는 클라이언트입니다. 기존 클라이언트 연결 절차로 다시 등록하세요.',
+    'Registered callback metadata is invalid':'등록된 콜백 정보가 올바르지 않습니다.',
+    'Maximum 16 callbacks per OAuth client':'OAuth 클라이언트당 콜백은 최대 16개입니다.',
+    'Skill ID must look like owner/repo/skill or local/name':'스킬 ID는 owner/repo/skill 또는 local/name 형식이어야 합니다.',
+    'Invalid skill name, description or source':'스킬 이름, 설명 또는 출처를 확인하세요.',
+    'Invalid skill path or content':'스킬 경로 또는 내용을 확인하세요.',
+    'Duplicate skill path':'중복된 스킬 경로입니다.',
+    'Skill content exceeds 128 KiB':'스킬 내용이 128KiB를 초과합니다.',
+    'SKILL.md is required':'SKILL.md가 필요합니다.',
+    'failed':'실패'
+  };
+  return Object.prototype.hasOwnProperty.call(ko,message)?ko[message]:message;
+}
+
 /** 'auth' = centred card (sign-in, consent, pairing, messages); 'narrow'/'wide' = admin shell with sidebar. */
 export type PageKind = 'auth' | 'narrow' | 'wide';
 
-export function layout(title: string, body: string, kind: PageKind = 'narrow'): string {
-  const head = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="light dark"><title>${esc(title)} · Better Remote Commander (BRC)</title><style>${CSS}</style></head><body><a class="skip" href="#main">Skip to content</a>`;
+export function layout(title: string, body: string, kind: PageKind = 'narrow', lang: 'en'|'ko' = 'ko'): string {
+  const titleKo: Record<string,string> = {'Authorize':'OAuth 승인','Pair device':'기기 등록','Approve device':'기기 등록 승인','Relay':'릴레이','Admin':'관리자','Approve OAuth callback':'OAuth 콜백 승인','OAuth clients':'OAuth 클라이언트','Private MCP links':'비공개 MCP 링크','API keys':'API 키','Marketplace':'플러그인 마켓','Install plugin':'플러그인 설치','Plugin install':'플러그인 설치 결과','Skills':'스킬 라이브러리'};
+  const displayTitle = lang==='ko'?(titleKo[title]??title):title;
+  const head = `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>${esc(displayTitle)} · Better Remote Commander (BRC)</title><style>${CSS}</style></head><body><a class="skip" href="#main">${lang==='ko'?'본문으로 이동':'Skip to content'}</a>`;
   if (kind === 'auth') {
-    return `${head}<main class="auth" id="main"><div class="auth-card"><div class="brand">Better Remote Commander (BRC)</div>${body}</div></main></body></html>`;
+    return `${head}<main class="auth" id="main"><div class="auth-card"><div class="brand">Better Remote Commander (BRC)</div>${body}</div></main><script src="/assets/ui.js" defer></script></body></html>`;
   }
-  return `${head}<div class="shell">${sidebar(title)}<div class="main"><header class="topbar"><div class="crumb">Workspace / <strong>${esc(title)}</strong></div>
-<div class="top-right"><a class="btn secondary optional" href="/device/verify">Pair device</a><a class="btn secondary" href="/auth/logout">Sign out</a></div></header>
-<main class="content ${kind}" id="main">${body}</main></div></div></body></html>`;
+  return `${head}<div class="shell">${sidebar(title,lang)}<div class="main"><header class="topbar"><div class="crumb">${lang==='ko'?'작업 공간':'Workspace'} / <strong>${esc(displayTitle)}</strong></div>
+<div class="top-right"><a class="btn secondary optional" href="/device/verify">${lang==='ko'?'기기 등록':'Pair device'}</a><a class="btn secondary" href="/auth/security">${lang==='ko'?'보안':'Security'}</a><a class="btn secondary" href="/auth/logout">${lang==='ko'?'로그아웃':'Sign out'}</a></div></header>
+<main class="content ${kind}" id="main"><p class="err" role="status" data-session-warning hidden></p>${body}</main></div></div><script src="/assets/ui.js" defer></script></body></html>`;
 }
 
-export function loginPage(returnTo: string, error?: string): string {
-  return layout('Sign in', `<h1>Sign in</h1><p>Sign in to your BRC relay.</p>
+export function loginPage(returnTo: string, error?: string, mfa = false): string {
+  return layout('로그인', `<h1>로그인</h1><p>등록된 기기와 연결을 관리하려면 로그인하세요.</p><p class="muted">계정이나 인증 앱에 접근할 수 없다면 릴레이 관리자에게 문의하세요.</p>
 ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
 <form method="post" action="/auth/login"><input type="hidden" name="returnTo" value="${esc(returnTo)}">
-<label for="login-user">Username</label><input id="login-user" name="username" autocomplete="username" required autofocus>
-<label for="login-pass">Password</label><input id="login-pass" name="password" type="password" autocomplete="current-password" required>
-<div class="row"><button class="primary" type="submit">Sign in</button></div></form>`, 'auth');
+<label for="login-user">사용자 이름</label><input id="login-user" name="username" autocomplete="username" required autofocus>
+<label for="login-pass">비밀번호</label><input id="login-pass" name="password" type="password" autocomplete="current-password" required>
+${mfa ? '<label for="login-factor">인증번호 또는 복구 코드</label><input id="login-factor" name="factor" autocomplete="one-time-code" maxlength="32" required>' : ''}
+<div class="row"><button class="primary" type="submit">로그인</button></div></form>`, 'auth', 'ko');
 }
 
-export function consentPage(pendingId: string, clientName: string, redirectUri: string, scopes: string[]): string {
-  return layout('Authorize', `<h1>Authorize ${esc(clientName)}</h1>
-<p><strong>${esc(clientName)}</strong> wants to control your paired devices through this relay.</p>
-<p>Redirect: <code>${esc(redirectUri)}</code></p><p>Scopes: ${scopes.map((s) => `<code>${esc(s)}</code>`).join(' ')}</p>
-<form method="post" action="/auth/consent"><input type="hidden" name="pending" value="${esc(pendingId)}">
-<div class="row"><button class="secondary" name="decision" value="deny">Deny</button><button class="primary" name="decision" value="allow">Allow</button></div></form>`, 'auth');
+export function consentPage(pendingId: string, clientName: string, redirectUri: string, scopes: string[], csrf = ''): string {
+  return layout('Authorize', `<h1>연결 승인: ${esc(clientName)}</h1>
+<p><strong>${esc(clientName)}</strong>에서 이 릴레이를 통해 등록된 기기를 제어하려고 합니다.</p>
+<p>승인 후 돌아갈 주소: <code>${esc(redirectUri)}</code></p><h2>허용되는 기능</h2><ul>${scopes.map(s=>s==='mcp:tools'?'<li>허용된 기기의 파일 조회 및 원격 도구 사용 (접근 정책에 따라 파일 변경과 명령 실행도 가능)</li>':'<li>'+esc(s)+'</li>').join('')}</ul><p>신뢰하는 애플리케이션의 요청만 승인하세요. 실제 허용 기기와 읽기 전용 여부는 보안의 접근 권한 설정을 따릅니다.</p>
+<form method="post" action="/auth/consent"><input type="hidden" name="pending" value="${esc(pendingId)}"><input type="hidden" name="csrf" value="${esc(csrf)}">
+<div class="row"><button class="secondary" name="decision" value="deny">거부</button><button class="primary" name="decision" value="allow">허용</button></div></form>`, 'auth');
 }
 
-export function deviceVerifyPage(prefill: string, error?: string): string {
-  return layout('Pair device', `<h1>Pair a device</h1><p>Enter the code shown by <code>brc-agent</code>.</p>
+export function deviceVerifyPage(prefill: string, error?: string, securityAgentAvailable = false, relayUrl = "https://mai-rdc.duckdns.org"): string {
+  return layout('Pair device', `<h1>기기 등록</h1><p>연결할 컴퓨터에서 에이전트를 실행하고 표시된 등록 코드를 입력하세요. 등록 코드는 15분 동안 유효합니다.</p>
+${securityAgentAvailable ? '<div class="panel"><h2>새 기기 연결</h2><p>Node.js 22.13 이상을 설치한 컴퓨터에서 진행하세요.</p><a class="btn secondary" href="/device/download-security-agent">보안 에이전트 다운로드</a><details><summary>Windows (PowerShell)</summary><p>다운로드 폴더에서 PowerShell을 열고 순서대로 실행하세요.</p><pre id="win-install">npm install -g ./brc-agent-2.0.18-security.20261211.2.tgz</pre><button class="secondary" type="button" data-copy="win-install">설치 명령 복사</button><pre id="win-start">brc-agent --relay '+esc(relayUrl)+' --name &quot;Windows-PC&quot;</pre><button class="secondary" type="button" data-copy="win-start">실행 명령 복사</button></details><details><summary>Linux (터미널)</summary><p>설치 파일을 저장한 폴더에서 다음 명령을 실행하세요.</p><pre id="linux-install">npm install -g ./brc-agent-2.0.18-security.20261211.2.tgz</pre><button class="secondary" type="button" data-copy="linux-install">설치 명령 복사</button><pre id="linux-start">brc-agent --relay '+esc(relayUrl)+' --name &quot;Linux-PC&quot;</pre><button class="secondary" type="button" data-copy="linux-start">실행 명령 복사</button></details><p>터미널에 표시되는 등록 코드를 아래에 입력하고 승인한 뒤 관리 화면에서 온라인 상태를 확인하세요.</p></div>' : ''}
 ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
-<form method="post" action="/device/verify"><label for="pair-code">Pairing code</label>
+<form method="post" action="/device/verify"><label for="pair-code">등록 코드</label>
 <input id="pair-code" class="code" name="user_code" value="${esc(prefill)}" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" required autofocus>
-<div class="row"><button class="primary" type="submit">Continue</button><a class="btn secondary" href="/admin">Back to admin</a></div></form>`, 'auth');
+<div class="row"><button class="primary" type="submit">계속</button><a class="btn secondary" href="/admin">관리 화면으로</a></div></form>`, 'auth');
 }
 
 export function deviceApprovePage(userCode: string, clientName: string): string {
-  return layout('Approve device', `<h1>Approve device</h1>
-<p>Device <strong>${esc(clientName)}</strong> asks to join your relay with code <code>${esc(userCode)}</code>.</p>
-<p>Once approved it can run tools on that machine on your behalf.</p>
+  return layout('Approve device', `<h1>기기 등록 승인</h1>
+<p>기기 <strong>${esc(clientName)}</strong>에서 다음 코드로 릴레이 등록을 요청했습니다. <code>${esc(userCode)}</code>.</p>
+<p>본인이 실행한 에이전트의 기기 이름과 등록 코드가 일치할 때만 승인하세요. 승인하면 허용된 AI 클라이언트에서 해당 기기의 파일과 원격 도구에 접근할 수 있습니다.</p>
 <form method="post" action="/device/approve"><input type="hidden" name="user_code" value="${esc(userCode)}">
-<div class="row"><button class="secondary" name="decision" value="deny">Deny</button><button class="primary" name="decision" value="allow">Approve</button></div></form>`, 'auth');
+<div class="row"><button class="secondary" name="decision" value="deny">거부</button><button class="primary" name="decision" value="allow">승인</button></div></form>`, 'auth');
 }
 
 export function messagePage(title: string, text: string, ok = true): string {
-  return layout(title, `<h1>${esc(title)}</h1><p class="${ok ? 'ok' : 'err'}" role="status">${esc(text)}</p><p>You can close this window.</p>`, 'auth');
+  return layout(title, `<h1>${esc(title)}</h1><p class="${ok ? 'ok' : 'err'}" role="status">${esc(text)}</p><p>이 창을 닫아도 됩니다.</p>`, 'auth');
 }
 
 export function homePage(publicUrl: string, loggedIn: boolean, devices: { device_id: string; name: string; platform: string | null; online: boolean; paused: number }[]): string {
   if (!loggedIn) {
-    return layout('Relay', `<h1>BRC relay</h1><p>MCP: <code>${esc(publicUrl)}/mcp</code></p>
-<div class="row"><a class="btn primary" href="/auth/login?returnTo=/">Sign in</a></div>`, 'auth');
+    return layout('Relay', `<h1>BRC 릴레이</h1><p>등록한 Windows 및 Linux 컴퓨터를 AI 클라이언트에서 원격으로 관리하는 비공개 연결 서비스입니다.</p><h2>처음 사용하는 경우</h2><ol><li>관리자 계정으로 로그인합니다.</li><li>기기 등록에서 설치 파일과 운영체제별 안내를 확인합니다.</li><li>AI 클라이언트에서 MCP 연결을 추가하고 권한을 승인합니다.</li></ol><p>MCP 연결 주소: <code id="public-mcp">${esc(publicUrl)}/mcp</code></p><button type="button" class="secondary" data-copy="public-mcp">주소 복사</button>
+<div class="row"><a class="btn primary" href="/auth/login?returnTo=/">로그인</a></div>`, 'auth');
   }
   const cards = devices.length
-    ? `<div class="device-grid">${devices.map((d) => `<div class="device"><div class="device-top"><div><h3><code>${esc(d.name)}</code></h3><p>${esc(d.platform ?? 'Unknown platform')}</p></div>${d.online ? '<span class="pill ok"><span class="dot"></span>online</span>' : '<span class="pill muted"><span class="dot"></span>offline</span>'}</div>${d.paused ? '<p><span class="pill err">paused</span></p>' : ''}</div>`).join('')}</div>`
-    : '<div class="empty">No devices paired yet.</div>';
-  return layout('Relay', `<h1>BRC relay</h1>
-<div class="panel"><p class="muted" style="margin-top:0">MCP endpoint</p><p><code>${esc(publicUrl)}/mcp</code></p></div>
-<div class="section"><div class="section-head"><div><h2>Devices</h2><p>${devices.length} paired device${devices.length === 1 ? '' : 's'}</p></div></div>${cards}</div>
-<div class="row"><a class="btn primary" href="/admin">Admin</a><a class="btn secondary" href="/device/verify">Pair a device</a><a class="btn secondary" href="/auth/clients">OAuth clients</a><a class="btn secondary" href="/auth/logout">Sign out</a></div>`);
+    ? `<div class="device-grid">${devices.map((d) => `<div class="device"><div class="device-top"><div><h3><code>${esc(d.name)}</code></h3><p>${esc(d.platform ?? '알 수 없는 플랫폼')}</p></div>${d.online ? '<span class="pill ok"><span class="dot"></span>온라인</span>' : '<span class="pill muted"><span class="dot"></span>오프라인</span>'}</div>${d.paused ? '<p><span class="pill err">일시 중지</span></p>' : ''}</div>`).join('')}</div>`
+    : '<div class="empty">등록된 기기가 없습니다.</div>';
+  return layout('Relay', `<h1>BRC 릴레이</h1>
+<div class="panel"><p class="muted" style="margin-top:0">MCP 연결 주소</p><p><code>${esc(publicUrl)}/mcp</code></p></div>
+<div class="section"><div class="section-head"><div><h2>기기</h2><p>등록된 기기 ${devices.length}대</p></div></div>${cards}</div>
+<div class="row"><a class="btn primary" href="/admin">관리자</a><a class="btn secondary" href="/device/verify">기기 등록</a><a class="btn secondary" href="/auth/clients">OAuth 클라이언트</a><a class="btn secondary" href="/auth/logout">로그아웃</a></div>`);
 }
 
 /** Shown to an unauthenticated visitor whose OAuth client or callback is not registered. Nothing is registered here. */
 export function oauthClientRecoveryPage(clientId: string, redirectUri: string, recoveryPath: string, missing: boolean): string {
   let host = redirectUri;
   try { host = new URL(redirectUri).host; } catch { /* shown raw */ }
-  return layout('Approve OAuth callback', `<h1>${missing ? 'Unregistered OAuth client' : 'Callback not approved'}</h1>
-<p>An application asked to connect to your relay, but this client or callback address is not registered. Nothing has been approved.</p>
-<p>Callback host: <strong>${esc(host)}</strong></p><p>Client ID: <code>${esc(clientId)}</code><br>Full callback: <code>${esc(redirectUri)}</code></p>
-<p class="err">Only approve a website you trust to receive authorization codes for your devices.</p>
-<div class="row"><a class="btn primary" href="${esc(recoveryPath)}">Review request as admin</a></div>`, 'auth');
+  return layout('Approve OAuth callback', `<h1>${missing ? '등록되지 않은 OAuth 클라이언트' : '승인되지 않은 콜백 주소'}</h1>
+<p>앱이 릴레이 연결을 요청했으나 클라이언트 또는 콜백 주소가 등록되지 않았습니다. 아직 승인되지 않았습니다.</p>
+<p>콜백 호스트: <strong>${esc(host)}</strong></p><p>클라이언트 ID: <code>${esc(clientId)}</code><br>전체 콜백 주소: <code>${esc(redirectUri)}</code></p>
+<p class="err">기기의 인증 코드를 전달해도 되는 신뢰할 수 있는 웹사이트만 승인하세요.</p>
+<div class="row"><a class="btn primary" href="${esc(recoveryPath)}">관리자로 요청 검토</a></div>`, 'auth');
 }
 
 export function clientsPage(clients: { client_id: string; name: string; redirect_uris: string[]; hasSecret: boolean; created_at: number }[], recovery?: { authorizeUrl: string; clientId: string; redirectUri: string }, feedback?: { ok: boolean; message: string }): string {
   let recoveryHost = '';
   if (recovery) { try { recoveryHost = new URL(recovery.redirectUri).host; } catch { recoveryHost = recovery.redirectUri; } }
-  const review = recovery ? `<div class="panel" role="status"><h2>Approve this callback?</h2>
-<p>Callback host: <strong>${esc(recoveryHost)}</strong></p><p>Client ID: <code>${esc(recovery.clientId)}</code><br>Full callback: <code>${esc(recovery.redirectUri)}</code></p>
-<p class="err">Only approve if you trust this address to receive authorization codes. Consent is still required afterwards.</p>
+  const review = recovery ? `<div class="panel" role="status"><h2>이 콜백 주소를 승인하시겠습니까?</h2>
+<p>콜백 호스트: <strong>${esc(recoveryHost)}</strong></p><p>클라이언트 ID: <code>${esc(recovery.clientId)}</code><br>전체 콜백 주소: <code>${esc(recovery.redirectUri)}</code></p>
+<p class="err">인증 코드를 전달해도 되는 신뢰할 수 있는 주소만 승인하세요. 승인 후 별도의 OAuth 동의가 필요합니다.</p>
 <form method="post" action="/auth/clients/import"><input type="hidden" name="authorization_url" value="${esc(recovery.authorizeUrl)}">
-<label for="rc-name">Display name (optional)</label><input id="rc-name" name="client_name" maxlength="80" placeholder="ChatGPT">
-<label for="rc-pw">Confirm your admin password</label><input id="rc-pw" name="password" type="password" autocomplete="current-password" required>
-<label for="rc-trust"><input id="rc-trust" type="checkbox" name="trust" value="yes" required> I recognize and trust <strong>${esc(recoveryHost)}</strong></label>
-<div class="row"><button class="primary" type="submit">Approve callback</button></div></form></div>` : '';
-  const note = feedback ? `<div class="panel" role="status"><p class="${feedback.ok ? 'ok' : 'err'}" style="margin:0">${esc(feedback.message)}</p></div>` : '';
+<label for="rc-name">표시 이름 (선택)</label><input id="rc-name" name="client_name" maxlength="80" placeholder="ChatGPT">
+<label for="rc-pw">관리자 비밀번호 확인</label><input id="rc-pw" name="password" type="password" autocomplete="current-password" required>
+<label for="rc-trust"><input id="rc-trust" type="checkbox" name="trust" value="yes" required> 다음 주소를 확인했고 신뢰합니다: <strong>${esc(recoveryHost)}</strong></label>
+<div class="row"><button class="primary" type="submit">콜백 승인</button></div></form></div>` : '';
+  const note = feedback ? `<div class="panel" role="status"><p class="${feedback.ok ? 'ok' : 'err'}" style="margin:0">${esc(uiMessage(feedback.message))}</p></div>` : '';
   const rows = clients.length
-    ? `<div class="device-grid">${clients.map((c) => `<div class="device"><div class="device-top"><div><h3>${esc(c.name)}</h3><p><code>${esc(c.client_id)}</code></p></div><span class="pill">${c.hasSecret ? 'Confidential' : 'Public (PKCE)'}</span></div>
+    ? `<div class="device-grid">${clients.map((c) => `<div class="device"><div class="device-top"><div><h3>${esc(c.name)}</h3><p><code>${esc(c.client_id)}</code></p></div><span class="pill">${c.hasSecret ? '비밀키 사용' : '공개 클라이언트 (PKCE)'}</span></div>
 <p><small>${c.redirect_uris.map(esc).join('<br>')}</small></p>
-<form method="post" action="/auth/clients/delete"><input type="hidden" name="client_id" value="${esc(c.client_id)}"><div class="actions"><button class="secondary danger" onclick="return confirm('Delete client and revoke its tokens?')">Delete</button></div></form></div>`).join('')}</div>`
-    : '<div class="empty">No OAuth clients yet. ChatGPT and Claude register automatically when you connect the MCP endpoint.</div>';
-  return layout('OAuth clients', `<div class="section-head"><div><h1>OAuth clients</h1>
-<p>These clients are created automatically through OAuth Dynamic Client Registration. No custom callback URL is required here.</p></div><a class="btn secondary" href="/admin">Back</a></div>
+<form method="post" action="/auth/clients/delete"><input type="hidden" name="client_id" value="${esc(c.client_id)}"><div class="actions"><button class="secondary danger" onclick="return confirm('클라이언트를 삭제하고 토큰을 폐기하시겠습니까?')">삭제</button></div></form></div>`).join('')}</div>`
+    : '<div class="empty">등록된 OAuth 클라이언트가 없습니다. ChatGPT와 Claude는 MCP 연결 시 자동 등록됩니다.</div>';
+  return layout('OAuth clients', `<div class="section-head"><div><h1>OAuth 클라이언트</h1>
+<p>클라이언트는 OAuth 동적 등록으로 자동 생성됩니다. 별도 콜백 URL 입력은 필요하지 않습니다.</p></div><a class="btn secondary" href="/admin">돌아가기</a></div>
 ${note}${review}${rows}`);
 }

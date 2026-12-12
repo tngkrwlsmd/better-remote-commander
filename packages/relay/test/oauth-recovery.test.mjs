@@ -26,12 +26,12 @@ const get=u=>fetch(base+u.pathname+u.search,{redirect:'manual'});
 test('unknown client gets a recovery page and nothing is registered',async()=>{
   const r=await get(authUrl('lost-client','https://chat.example.com/cb'));
   assert.equal(r.status,400);const html=await r.text();
-  assert.match(html,/Unregistered OAuth client/);assert.match(html,/chat\.example\.com/);
+  assert.match(html,/등록되지 않은 OAuth 클라이언트/);assert.match(html,/chat\.example\.com/);
   assert.equal(relay.store.getClient('lost-client'),undefined);
 });
 test('malformed or non-S256 requests fall through to the standard OAuth errors',async()=>{
   const r=await get(authUrl('lost-client','https://chat.example.com/cb',{code_challenge_method:'plain'}));
-  assert.ok(!(await r.text()).includes('Unregistered OAuth client'));
+  assert.ok(!(await r.text()).includes('등록되지 않은 OAuth 클라이언트'));
 });
 test('approval needs csrf, trust, and the admin password',async()=>{
   const url=authUrl('lost-client','https://chat.example.com/cb').toString();
@@ -46,11 +46,11 @@ test('approval needs csrf, trust, and the admin password',async()=>{
   assert.deepEqual(JSON.parse(row.metadata).redirect_uris,['https://chat.example.com/cb']);
   // now the standard flow takes over (login/consent redirect), not the recovery page
   const again=await get(authUrl('lost-client','https://chat.example.com/cb'));
-  assert.ok(!(await again.text()).includes('Unregistered OAuth client'));
+  assert.ok(!(await again.text()).includes('등록되지 않은 OAuth 클라이언트'));
 });
 test('a different callback for a known client is still held for approval',async()=>{
   const r=await get(authUrl('lost-client','https://evil.example.net/cb'));
-  assert.equal(r.status,400);assert.match(await r.text(),/Callback not approved/);
+  assert.equal(r.status,400);assert.match(await r.text(),/승인되지 않은 콜백 주소/);
   assert.deepEqual(JSON.parse(relay.store.getClient('lost-client').metadata).redirect_uris,['https://chat.example.com/cb']);
 });
 test('unsafe callbacks and confidential clients are refused',async()=>{

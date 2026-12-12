@@ -49,7 +49,7 @@ test('every former profile exposes the same ten names and rejects legacy tools b
     const url=await r.mint('full');
     assert.deepEqual((await r.names(url)).sort(),['list_devices',...CORE].sort());
     const h=await (await fetch(r.base+'/health')).json();
-    assert.equal(h.mcpTools,CORE.length);
+    assert.deepEqual(h,{ok:true});
     for(const name of LEGACY){
       const out=await r.rpc(url,'tools/call',{name,arguments:{}});
       assert.equal(out.result.isError,true,name);

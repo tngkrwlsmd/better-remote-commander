@@ -12,6 +12,7 @@ import {
 import { withCallContext } from '../context.js';
 import { AgentError, failure } from '../runtime/errors.js';
 import { OperationScheduler, cancelOperation } from '../runtime/operations.js';
+import { isMutatingTool, runExclusiveMutation } from '../runtime/mutations.js';
 
 import { PluginAdmin } from './plugin-admin.js';
 import { boundedAgentFrame } from './result-budget.js';
@@ -233,9 +234,12 @@ export class WsClient {
         started = performance.now();
         return withCallContext({ id: msg.id, client: msg.client ?? null, remote: true, signal, deadline }, () => this.opts.callTool(msg.tool, msg.args ?? {}));
       };
+      const execute = (signal: AbortSignal) => isMutatingTool(msg.tool, msg.args ?? {})
+        ? runExclusiveMutation(() => run(signal), signal)
+        : run(signal);
       let result = (msg.tool === 'jobs' && msg.args?.action === 'cancel')
         ? await run(controller.signal)
-        : await this.scheduler.run(msg.id, msg.tool, timeout, run);
+        : await this.scheduler.run(msg.id, msg.tool, timeout, execute);
       if (result && typeof result === 'object') result = { ...(result as object), _meta: { ...((result as { _meta?: object })._meta), agentQueueMs: Math.max(0, Math.round((started ?? received) - received)) } };
       reply(result as ToolResult);
     } catch (err) {

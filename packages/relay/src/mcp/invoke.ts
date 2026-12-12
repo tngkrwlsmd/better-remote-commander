@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto';
 import type { DeviceHub } from '../device-hub.js';
 import type { SqliteStore } from '../store/sqlite.js';
-import type { ToolResult } from 'brc-shared';
+import { isRemotePluginTool, type ToolResult } from 'brc-shared';
 
 export interface InvokeContext { userId: string; clientId: string }
 export type InvokeOutcome =
@@ -53,6 +53,9 @@ export async function invokeTool(
   const dev = hub.get(deviceId);
   if (!dev || dev.ownerId !== ctx.userId) return { ok: false, status: 404, message: `Device ${deviceId} is not online or not yours.` };
   if (store.getDevice(deviceId)?.paused) return { ok: false, status: 423, message: `Device ${dev.info.name} is paused by its owner.` };
+  if (isRemotePluginTool(tool) && !dev.tools.some(t => t.name === tool && t.annotations?.brcRemotePluginOptIn === true)) {
+    return { ok: false, status: 404, message: 'UNKNOWN_TOOL: Plugin gateway not opted in on this device.' };
+  }
 
   const started = Date.now();
   try {

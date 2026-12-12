@@ -46,6 +46,10 @@ export interface ProviderDeps {
   renderConsent: (res: Response, pendingId: string, client: OAuthClientInformationFull, scopes: string[]) => void;
   /** Canonical OAuth issuer. Returned in every authorization response (RFC 9207). */
   issuer: string;
+  /** Exact resource served by this verifier (BRC /mcp). */
+  resource?: string;
+  /** Explicit resources that may receive tokens from this shared authorization server. */
+  allowedResources?: string[];
 }
 
 /** Authorization request parked between login/consent and code issuance (in memory; short-lived). */
@@ -54,8 +58,13 @@ export interface PendingAuth { client: OAuthClientInformationFull; params: Autho
 export class RelayOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: RelayClientsStore;
   readonly pending = new Map<string, PendingAuth>();
+  private readonly resource: string;
+  private readonly allowedResources: Set<string>;
 
   constructor(private readonly deps: ProviderDeps) {
+    this.resource = deps.resource ?? new URL('/mcp', deps.issuer).toString();
+    this.allowedResources = new Set((deps.allowedResources ?? [this.resource]).map((value) => new URL(value).toString()));
+    if (!this.allowedResources.has(this.resource)) throw new Error('BRC resource must be included in allowed OAuth resources');
     this.clientsStore = new RelayClientsStore(deps.store);
     setInterval(() => {
       const cutoff = Date.now() - AUTH_CODE_TTL_MS;
@@ -64,6 +73,7 @@ export class RelayOAuthProvider implements OAuthServerProvider {
   }
 
   async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
+    this.requireAllowedResource(params.resource);
     const pendingId = randomToken(16);
     this.pending.set(pendingId, { client, params, createdAt: Date.now() });
     const userId = this.deps.currentUserId(res);
@@ -75,12 +85,13 @@ export class RelayOAuthProvider implements OAuthServerProvider {
   issueCode(pendingId: string, userId: string): string {
     const p = this.pending.get(pendingId);
     if (!p) throw new InvalidRequestError('authorization request expired');
+    const resource = this.requireAllowedResource(p.params.resource);
     this.pending.delete(pendingId);
     const code = randomToken(32);
     this.deps.store.insertAuthCode({
       code, client_id: p.client.client_id, user_id: userId, code_challenge: p.params.codeChallenge,
       redirect_uri: p.params.redirectUri, scopes: (p.params.scopes ?? SCOPES).join(' '),
-      resource: p.params.resource?.toString() ?? null, expires_at: Date.now() + AUTH_CODE_TTL_MS,
+      resource, expires_at: Date.now() + AUTH_CODE_TTL_MS,
     });
     const url = new URL(p.params.redirectUri);
     url.searchParams.set('code', code);
@@ -111,19 +122,21 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     if (!row || row.client_id !== client.client_id) throw new InvalidGrantError('invalid authorization code');
     if (redirectUri && redirectUri !== row.redirect_uri) throw new InvalidGrantError('redirect_uri mismatch');
     const requestedResource = resource?.toString() ?? null;
-    if (row.resource && requestedResource && requestedResource !== row.resource) throw new InvalidGrantError('resource mismatch');
-    return this.mint(client.client_id, row.user_id, row.scopes.split(' '), requestedResource ?? row.resource);
+    if (!row.resource || !this.allowedResources.has(row.resource)) throw new InvalidGrantError('invalid resource audience');
+    if (requestedResource && requestedResource !== row.resource) throw new InvalidGrantError('resource mismatch');
+    return this.mint(client.client_id, row.user_id, row.scopes.split(' '), row.resource);
   }
 
   async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string, scopes?: string[], resource?: URL): Promise<OAuthTokens> {
     const row = this.deps.store.getToken(refreshToken, 'refresh');
     if (!row || row.client_id !== client.client_id) throw new InvalidGrantError('invalid refresh token');
     const requestedResource = resource?.toString() ?? null;
-    if (row.resource && requestedResource && requestedResource !== row.resource) throw new InvalidGrantError('resource mismatch');
+    if (!row.resource || !this.allowedResources.has(row.resource)) throw new InvalidGrantError('invalid refresh token audience');
+    if (requestedResource && requestedResource !== row.resource) throw new InvalidGrantError('resource mismatch');
     this.deps.store.revokeToken(refreshToken);
     const granted = row.scopes.split(' ');
     const wanted = scopes?.length ? scopes.filter((s) => granted.includes(s)) : granted;
-    return this.mint(client.client_id, row.user_id, wanted, requestedResource ?? row.resource);
+    return this.mint(client.client_id, row.user_id, wanted, row.resource);
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
@@ -134,6 +147,7 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     }
     const row = this.deps.store.getToken(token, 'access');
     if (!row) throw new InvalidTokenError('invalid or expired access token');
+    if (row.resource !== this.resource) throw new InvalidTokenError('invalid resource audience');
     return {
       token, clientId: row.client_id, scopes: row.scopes.split(' '),
       expiresAt: row.expires_at ? Math.floor(row.expires_at / 1000) : undefined,
@@ -145,6 +159,12 @@ export class RelayOAuthProvider implements OAuthServerProvider {
   async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
     const row = this.deps.store.getToken(request.token, 'access') ?? this.deps.store.getToken(request.token, 'refresh');
     if (row && row.client_id === client.client_id) this.deps.store.revokeToken(request.token);
+  }
+
+  private requireAllowedResource(resource?: URL): string {
+    const value = resource?.toString();
+    if (!value || !this.allowedResources.has(value)) throw new InvalidRequestError('missing or unsupported resource audience');
+    return value;
   }
 
   private mint(clientId: string, userId: string, scopes: string[], resource: string | null): OAuthTokens {
