@@ -37,6 +37,16 @@ export function manage(dbPath,key,args,readToken){
    const sealed=sealToken(key,row,token),now=Date.now();
    db.prepare('INSERT INTO arc_devices VALUES(?,?,?,?,?,?,1,?,?)').run(row.device_id,userId,name,host,port,sealed,now,now);
    grant(db,row,path,flag==='--default');result={device_id:row.device_id,registered:true};
+  }else if(action==='update'&&a.length===4){
+   const [id,name,host,portText]=a,port=Number(portText),row=device(db,id);
+   if(!name||name.length>128||/[\x00-\x1f\x7f]/.test(name)||!validHost(host)||!Number.isInteger(port)||port<1||port>65535)throw Error('invalid device information');
+   const sealed=sealToken(key,{...row,host,port},openToken(key,row));
+   db.prepare('UPDATE arc_devices SET name=?,host=?,port=?,encrypted_token=?,updated_at=? WHERE device_id=?').run(name,host,port,sealed,Date.now(),id);
+   result={device_id:id,updated:true};
+  }else if(action==='delete'&&a.length===1){
+   const row=device(db,a[0]);
+   db.prepare('DELETE FROM arc_devices WHERE device_id=?').run(row.device_id);
+   result={device_id:row.device_id,deleted:true};
   }else if(action==='grant'&&(a.length===2||a.length===3)){
    const [id,path,flag]=a;if(flag!==undefined&&flag!=='--default')throw Error('invalid flag');
    const row=device(db,id);grant(db,row,path,flag==='--default');result={device_id:id,granted:true};

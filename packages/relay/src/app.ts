@@ -35,6 +35,7 @@ import { Sessions } from './auth/sessions.js';
 import { createMcpServer } from './mcp/server.js';
 import * as pages from './pages/html.js';
 import * as adminPages from './pages/admin.js';
+import { arcAdminSummary,registerArcAdminRoutes } from './features/arc-admin.js';
 import { LoginLimiter } from './auth/rate-limit.js';
 import { RegistryClient } from './plugins/registry.js';
 import { registerPluginRoutes } from './plugins/admin-routes.js';
@@ -514,7 +515,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const devices = store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id) }));
     const names = new Map(devices.map((d) => [d.device_id, d.name]));
     const audit = store.recentAudit(userId, 100).map((a) => ({ ts: a.ts, device: names.get(a.device_id ?? '') ?? (a.device_id ?? '?').slice(0, 8), client: a.client, tool: a.tool, ok: a.ok, ms: a.ms, error: a.error }));
-    res.type('html').send(adminPages.adminPage(cfg.publicUrl, devices, audit, store.auditStats(userId), pluginUi.adminSections(req, userId), pluginUi.flash(req), usageSection(store, userId), store.activityState(userId).latestId));
+    res.type('html').send(adminPages.adminPage(cfg.publicUrl, devices, audit, store.auditStats(userId), pluginUi.adminSections(req, userId), pluginUi.flash(req), usageSection(store, userId) + (process.env.BRC_ARC_ADMIN === '1' && userId === admin.id ? arcAdminSummary(store.db) : ''), store.activityState(userId).latestId));
   });
   app.post('/admin/device', requireLogin, requireCsrf, (req, res) => {
     const userId = currentUser(req)!;
@@ -534,6 +535,13 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   /* ---------- Administrator security ---------- */
   const requireSecurityAdmin = (req: Request, res: Response, next: NextFunction) =>
     currentUser(req) === admin.id ? next() : res.status(403).type('html').send(pages.messagePage('접근 거부', '관리자 로그인이 필요합니다.', false));
+  if (process.env.BRC_ARC_ADMIN === '1') registerArcAdminRoutes({
+    app,db:store.db,dbPath:cfg.dbFile,requireLogin,requireAdmin:requireSecurityAdmin,requireCsrf,
+    rateLimit:limit('arc_admin',20,100),crossSite,csrf:req=>sessions.csrfToken(req),
+    mfaEnabled:()=>security.enabled(admin.id),
+    reauth:(password,factor)=>{const user=store.getUser(admin.id);return !!user&&verifyPassword(password,user.password_hash)&&(!security.enabled(admin.id)||security.verify(admin.id,factor));},
+    audit:event
+  });
   const renderSecurity = (req: Request, res: Response, notice = '', status = 200) =>
     res.status(status).type('html').send(securityPage(security.enabled(admin.id), security.recoveryRemaining(admin.id), security.failures(), security.recent(eventFilter(req.query)), sessions.csrfToken(req), notice, eventFilter(req.query), notificationPanel(discord.view()), store.activityState(admin.id).latestId));
   app.get('/auth/security', requireLogin, requireSecurityAdmin, (req,res) => renderSecurity(req,res));
