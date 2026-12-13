@@ -4,6 +4,7 @@
  * app.ts can add the session `csrf` hidden field.
  */
 import { CSS, sidebar } from './theme.js';
+import { workspace } from './workspace.js';
 
 export const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 
@@ -51,8 +52,16 @@ export function layout(title: string, body: string, kind: PageKind = 'narrow', l
   if (kind === 'auth') {
     return `${head}<main class="auth" id="main"><div class="auth-card"><div class="brand">Better Remote Commander (BRC)</div>${body}</div></main><script src="/assets/ui.js" defer></script></body></html>`;
   }
-  return `${head}<div class="shell">${sidebar(title,lang)}<div class="main"><header class="topbar"><div class="crumb">${lang==='ko'?'작업 공간':'Workspace'} / <strong>${esc(displayTitle)}</strong></div>
-<div class="top-right"><a class="btn secondary optional" href="/device/verify">${lang==='ko'?'기기 등록':'Pair device'}</a><a class="btn secondary" href="/auth/security">${lang==='ko'?'보안':'Security'}</a><a class="btn secondary" href="/auth/logout">${lang==='ko'?'로그아웃':'Sign out'}</a></div></header>
+  const ctx=workspace.getStore();
+  const operatorMode=!!ctx?.console;
+  const root=operatorMode?'관리자 콘솔':lang==='ko'?'작업 공간':'Workspace';
+  const publicOrigin=ctx?.publicOrigin??'';
+  const account=ctx?'<details class="account-menu"><summary class="btn secondary">'+esc(ctx.username)+(operatorMode?' <span class="pill ok">관리자</span>':'')+'</summary><div class="account-popover">'+
+    (ctx.operator?(operatorMode?'<a href="'+esc(publicOrigin+'/brc')+'">사용자 작업 공간</a>':'<a href="'+esc(ctx.privateOrigin+'/admin')+'">관리자 콘솔</a>'):'')+
+    '<a href="/auth/logout">로그아웃</a></div></details>':'<a class="btn secondary" href="/auth/logout">로그아웃</a>';
+  const nav=operatorMode?['/admin/brc','/admin/arc']:['/brc','/arc/manage'];
+  return `${head}<div class="shell" data-workspace="${operatorMode?'operator':'user'}">${sidebar(title,lang,ctx)}<div class="main"><header class="topbar"><div class="crumb">${root} / <strong>${esc(displayTitle)}</strong></div>
+<div class="top-right"><a class="btn secondary" href="${nav[0]}">BRC</a><a class="btn secondary" href="${nav[1]}">ARC</a>${operatorMode?'<a class="btn secondary" href="/auth/security">'+(lang==='ko'?'보안':'Security')+'</a>':''}${account}</div></header>
 <main class="content ${kind}" id="main"><p class="err" role="status" data-session-warning hidden></p>${body}</main></div></div><script src="/assets/ui.js" defer></script></body></html>`;
 }
 
@@ -63,7 +72,7 @@ ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
 <label for="login-user">사용자 이름</label><input id="login-user" name="username" autocomplete="username" required autofocus>
 <label for="login-pass">비밀번호</label><input id="login-pass" name="password" type="password" autocomplete="current-password" required>
 ${mfa ? '<label for="login-factor">인증번호 또는 복구 코드</label><input id="login-factor" name="factor" autocomplete="one-time-code" maxlength="32" required>' : ''}
-<div class="row"><button class="primary" type="submit">로그인</button></div></form>`, 'auth', 'ko');
+<div class="row auth-actions"><button class="primary" type="submit">로그인</button>${process.env.BRC_INVITES_ENABLED==='1' ? '<a class="btn secondary" href="/signup?returnTo='+esc(encodeURIComponent(returnTo))+'">회원가입</a>' : ''}</div></form>`, 'auth', 'ko');
 }
 
 export function consentPage(pendingId: string, clientName: string, redirectUri: string, scopes: string[], csrf = ''): string {
@@ -75,16 +84,16 @@ export function consentPage(pendingId: string, clientName: string, redirectUri: 
 }
 
 export function deviceVerifyPage(prefill: string, error?: string, securityAgentAvailable = false, relayUrl = "https://mai-rdc.duckdns.org"): string {
-  return layout('Pair device', `<h1>기기 등록</h1><p>연결할 컴퓨터에서 에이전트를 실행하고 표시된 등록 코드를 입력하세요. 등록 코드는 15분 동안 유효합니다.</p>
+  return layout('Pair device', `<h1>컴퓨터 등록</h1><p>연결할 컴퓨터에서 에이전트를 실행하고 표시된 등록 코드를 입력하세요. 등록 코드는 15분 동안 유효합니다.</p>
 ${securityAgentAvailable ? '<div class="panel"><h2>새 기기 연결</h2><p>Node.js 22.13 이상을 설치한 컴퓨터에서 진행하세요.</p><a class="btn secondary" href="/device/download-security-agent">보안 에이전트 다운로드</a><details><summary>Windows (PowerShell)</summary><p>다운로드 폴더에서 PowerShell을 열고 순서대로 실행하세요.</p><pre id="win-install">npm install -g ./brc-agent-2.0.18-security.20261211.2.tgz</pre><button class="secondary" type="button" data-copy="win-install">설치 명령 복사</button><pre id="win-start">brc-agent --relay '+esc(relayUrl)+' --name &quot;Windows-PC&quot;</pre><button class="secondary" type="button" data-copy="win-start">실행 명령 복사</button></details><details><summary>Linux (터미널)</summary><p>설치 파일을 저장한 폴더에서 다음 명령을 실행하세요.</p><pre id="linux-install">npm install -g ./brc-agent-2.0.18-security.20261211.2.tgz</pre><button class="secondary" type="button" data-copy="linux-install">설치 명령 복사</button><pre id="linux-start">brc-agent --relay '+esc(relayUrl)+' --name &quot;Linux-PC&quot;</pre><button class="secondary" type="button" data-copy="linux-start">실행 명령 복사</button></details><p>터미널에 표시되는 등록 코드를 아래에 입력하고 승인한 뒤 관리 화면에서 온라인 상태를 확인하세요.</p></div>' : ''}
 ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
 <form method="post" action="/device/verify"><label for="pair-code">등록 코드</label>
 <input id="pair-code" class="code" name="user_code" value="${esc(prefill)}" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" required autofocus>
-<div class="row"><button class="primary" type="submit">계속</button><a class="btn secondary" href="/admin">관리 화면으로</a></div></form>`, 'auth');
+<div class="row"><button class="primary" type="submit">계속</button><a class="btn secondary" href="/brc">관리 화면으로</a></div></form>`, 'auth');
 }
 
 export function deviceApprovePage(userCode: string, clientName: string): string {
-  return layout('Approve device', `<h1>기기 등록 승인</h1>
+  return layout('Approve device', `<h1>컴퓨터 등록 승인</h1>
 <p>기기 <strong>${esc(clientName)}</strong>에서 다음 코드로 릴레이 등록을 요청했습니다. <code>${esc(userCode)}</code>.</p>
 <p>본인이 실행한 에이전트의 기기 이름과 등록 코드가 일치할 때만 승인하세요. 승인하면 허용된 AI 클라이언트에서 해당 기기의 파일과 원격 도구에 접근할 수 있습니다.</p>
 <form method="post" action="/device/approve"><input type="hidden" name="user_code" value="${esc(userCode)}">
@@ -95,9 +104,9 @@ export function messagePage(title: string, text: string, ok = true): string {
   return layout(title, `<h1>${esc(title)}</h1><p class="${ok ? 'ok' : 'err'}" role="status">${esc(text)}</p><p>이 창을 닫아도 됩니다.</p>`, 'auth');
 }
 
-export function homePage(publicUrl: string, loggedIn: boolean, devices: { device_id: string; name: string; platform: string | null; online: boolean; paused: number }[]): string {
+export function homePage(publicUrl: string, loggedIn: boolean, devices: { device_id: string; name: string; platform: string | null; online: boolean; paused: number }[], signup = false): string {
   if (!loggedIn) {
-    return layout('Relay', `<div class="row"><a class="btn primary" href="/auth/login?returnTo=/admin">로그인</a></div>`, 'auth');
+    return layout('Relay', '<h1>원격 기기 관리</h1><div class="row auth-actions"><a class="btn primary" href="/auth/login?returnTo=/brc">로그인</a>' + (signup ? '<a class="btn secondary" href="/signup">회원가입</a>' : '') + '</div>', 'auth');
   }
   const cards = devices.length
     ? `<div class="device-grid">${devices.map((d) => `<div class="device"><div class="device-top"><div><h3><code>${esc(d.name)}</code></h3><p>${esc(d.platform ?? '알 수 없는 플랫폼')}</p></div>${d.online ? '<span class="pill ok"><span class="dot"></span>온라인</span>' : '<span class="pill muted"><span class="dot"></span>오프라인</span>'}</div>${d.paused ? '<p><span class="pill err">일시 중지</span></p>' : ''}</div>`).join('')}</div>`
@@ -105,7 +114,7 @@ export function homePage(publicUrl: string, loggedIn: boolean, devices: { device
   return layout('Relay', `<h1>BRC 릴레이</h1>
 <div class="panel"><p class="muted" style="margin-top:0">MCP 연결 주소</p><p><code>${esc(publicUrl)}/mcp</code></p></div>
 <div class="section"><div class="section-head"><div><h2>기기</h2><p>등록된 기기 ${devices.length}대</p></div></div>${cards}</div>
-<div class="row"><a class="btn primary" href="/admin">관리자</a><a class="btn secondary" href="/device/verify">기기 등록</a><a class="btn secondary" href="/auth/clients">OAuth 클라이언트</a><a class="btn secondary" href="/auth/logout">로그아웃</a></div>`);
+<div class="row"><a class="btn primary" href="/brc">내 컴퓨터</a><a class="btn secondary" href="/device/verify">컴퓨터 등록</a><a class="btn secondary" href="/arc/manage">내 Android 기기</a><a class="btn secondary" href="/auth/logout">로그아웃</a></div>`);
 }
 
 /** Shown to an unauthenticated visitor whose OAuth client or callback is not registered. Nothing is registered here. */
@@ -137,6 +146,6 @@ export function clientsPage(clients: { client_id: string; name: string; redirect
 <form method="post" action="/auth/clients/delete"><input type="hidden" name="client_id" value="${esc(c.client_id)}"><div class="actions"><button class="secondary danger" onclick="return confirm('클라이언트를 삭제하고 토큰을 폐기하시겠습니까?')">삭제</button></div></form></div>`).join('')}</div>`
     : '<div class="empty">등록된 OAuth 클라이언트가 없습니다. ChatGPT와 Claude는 MCP 연결 시 자동 등록됩니다.</div>';
   return layout('OAuth clients', `<div class="section-head"><div><h1>OAuth 클라이언트</h1>
-<p>클라이언트는 OAuth 동적 등록으로 자동 생성됩니다. 별도 콜백 URL 입력은 필요하지 않습니다.</p></div><a class="btn secondary" href="/admin">돌아가기</a></div>
+<p>클라이언트는 OAuth 동적 등록으로 자동 생성됩니다. 별도 콜백 URL 입력은 필요하지 않습니다.</p></div><a class="btn secondary" href="/brc">돌아가기</a></div>
 ${note}${review}${rows}`);
 }

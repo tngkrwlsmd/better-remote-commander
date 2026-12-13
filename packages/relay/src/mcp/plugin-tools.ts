@@ -3,7 +3,7 @@
  *   search_mcp_registry    - read-only search of the official MCP Registry
  *   request_plugin_install - files a PENDING request; the owner approves (and enters secrets) in /admin.
  * The AI can never install anything by itself: these tools only read the registry and write a
- * request row. Installation is triggered exclusively by an authenticated, CSRF-checked /admin form.
+ * request row. Installation is triggered exclusively by an authenticated, CSRF-checked /brc form.
  */
 import { parseCustomSpec, PLUGIN_ID_RE } from 'brc-shared';
 import type { DeviceHub } from '../device-hub.js';
@@ -27,7 +27,7 @@ export const SEARCH_REGISTRY_TOOL = {
 
 export const REQUEST_INSTALL_TOOL = {
   name: 'request_plugin_install',
-  description: 'Ask the device owner to install a plugin (MCP server) on a device. This does NOT install anything: it files a request that waits for the owner\'s approval in the relay\'s /admin page, where the owner also enters any API keys. Give either registryName (from search_mcp_registry) or custom {type, spec}. After approval, use list_plugin_tools / call_plugin_tool on the device.',
+  description: 'Ask the device owner to install a plugin (MCP server) on a device. This does NOT install anything: it files a request that waits for the owner\'s approval in the relay\'s /brc page, where the owner also enters any API keys. Give either registryName (from search_mcp_registry) or custom {type, spec}. After approval, use list_plugin_tools / call_plugin_tool on the device.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -133,5 +133,5 @@ export async function handlePluginRelayTool(deps: PluginToolDeps, ctx: InvokeCon
     deps.store.audit({ ts: Date.now(), user_id: ctx.userId, device_id: deviceId, client: ctx.clientId, tool: `plugin.request(${(pluginId ?? registryName ?? customType ?? '?').slice(0, 60)})`, args_hash: id, ok: 1, ms: 0, error: null });
     deps.log?.('info', `plugin install requested by ${ctx.clientId}: ${what} -> ${id}`);
   }
-  return text(`Request ${id} for ${what} is waiting for owner approval in /admin (${deps.publicUrl}/admin#plugin-requests). Nothing has been installed. Ask the user to review and approve it there (they will enter any required API keys); afterwards check list_plugin_tools on the device.`);
+  return text(`Request ${id} for ${what} is waiting for owner approval in /brc (${deps.publicUrl}/brc#plugin-requests). Nothing has been installed. Ask the user to review and approve it there (they will enter any required API keys); afterwards check list_plugin_tools on the device.`);
 }

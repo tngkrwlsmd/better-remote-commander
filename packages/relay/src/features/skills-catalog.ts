@@ -5,7 +5,7 @@
  * Safety: HTTPS to one fixed host (no user-supplied URL parts except a URL-encoded query), redirects
  * refused, short timeout, streamed response cap, small cache, results validated and reduced to
  * {id,name,source,installs,url} with control characters stripped. Output is UNTRUSTED third-party
- * text: this tool can never import, install or run anything; owner approval in /admin/skills stays
+ * text: this tool can never import, install or run anything; owner approval in /brc/skills stays
  * the only way a skill becomes readable. Not available on read-only links (it is network egress
  * using the owner's token). The token is only ever sent in the Authorization header to HOST.
  */

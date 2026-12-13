@@ -1,4 +1,4 @@
-/** Authenticated, CSRF-protected skill management under /admin/skills. No code execution, no network fetches. */
+/** Authenticated, CSRF-protected skill management under /brc/skills. No code execution, no network fetches. */
 import type { Express, Request, Response, NextFunction } from 'express';
 import type { SqliteStore } from '../store/sqlite.js';
 import { MAX_SKILLS_PER_USER, validateSkill, validSkillId } from './skills.js';
@@ -15,8 +15,8 @@ export function registerSkillsRoutes(app: Express, store: SqliteStore, requireLo
       : req.query.done === 'removed' ? '스킬을 삭제했습니다.' : req.query.done === 'rejected' ? '요청을 거부했습니다.' : undefined;
     res.status(status).type('html').send(skillsPage({ skills: store.listSkills(user), requests: store.listSkillRequests(user), prefill, error, notice }));
   };
-  app.get('/admin/skills', requireLogin, (req, res) => render(req, res));
-  app.post('/admin/skills/import', requireLogin, requireCsrf, (req, res) => {
+  app.get('/brc/skills', requireLogin, (req, res) => render(req, res));
+  app.post('/brc/skills/import', requireLogin, requireCsrf, (req, res) => {
     try {
       const user = currentUser(req)!;
       if (form(req, 'trust') !== 'yes') throw Error('스킬 지침을 검토하고 직접 승인하세요.');
@@ -27,15 +27,15 @@ export function registerSkillsRoutes(app: Express, store: SqliteStore, requireLo
       const row = validateSkill({ id, name: form(req, 'name'), description: form(req, 'description'), source: form(req, 'source'),
         files: [{ path: 'SKILL.md', contents: form(req, 'markdown') }] }, user, prior?.created_at);
       store.saveSkill(row);
-      res.redirect(303, '/admin/skills?done=imported');
+      res.redirect(303, '/brc/skills?done=imported');
     } catch (e) { render(req, res, 400, e instanceof Error ? e.message : '스킬을 가져오지 못했습니다.'); }
   });
-  app.post('/admin/skills/delete', requireLogin, requireCsrf, (req, res) => {
+  app.post('/brc/skills/delete', requireLogin, requireCsrf, (req, res) => {
     const id = form(req, 'id'); if (validSkillId(id)) store.deleteSkill(currentUser(req)!, id);
-    res.redirect(303, '/admin/skills?done=removed');
+    res.redirect(303, '/brc/skills?done=removed');
   });
-  app.post('/admin/skills/reject', requireLogin, requireCsrf, (req, res) => {
+  app.post('/brc/skills/reject', requireLogin, requireCsrf, (req, res) => {
     const id = form(req, 'id'); if (/^sr_[A-Za-z0-9_-]{8,40}$/.test(id)) store.deleteSkillRequest(currentUser(req)!, id);
-    res.redirect(303, '/admin/skills?done=rejected');
+    res.redirect(303, '/brc/skills?done=rejected');
   });
 }

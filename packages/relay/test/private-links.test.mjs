@@ -16,7 +16,7 @@ const post=(p,body,cookie)=>fetch(base+p,{method:'POST',redirect:'manual',header
 let cookie,csrf,agent;
 after(async()=>{agent?.terminate();relay.http.closeAllConnections();await relay.close();rmSync(dir,{recursive:true,force:true});});
 
-const login=await post('/auth/login',{username:'admin',password:'pw',returnTo:'/admin'});
+const login=await post('/auth/login',{username:'admin',password:'pw',returnTo:'/brc'});
 cookie=(login.headers.get('set-cookie')??'').split(';')[0];
 const page=await (await fetch(base+'/auth/links',{headers:{cookie}})).text();
 csrf=page.match(/name="csrf" value="([^"]+)"/)[1];

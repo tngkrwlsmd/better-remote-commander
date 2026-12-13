@@ -24,7 +24,7 @@ after(async()=>{for(const r of [off,relay]){r.http.closeAllConnections();await r
 
 const post=(b,p,body,cookie)=>fetch(b+p,{method:'POST',redirect:'manual',headers:{...(cookie?{cookie}:{}),'content-type':'application/x-www-form-urlencoded'},body:form(body)});
 async function session(b){
-  const l=await post(b,'/auth/login',{username:'admin',password:'pw',returnTo:'/admin'});
+  const l=await post(b,'/auth/login',{username:'admin',password:'pw',returnTo:'/brc'});
   const cookie=(l.headers.get('set-cookie')??'').split(';')[0];
   const html=await (await fetch(b+'/auth/links',{headers:{cookie}})).text();
   return {cookie,csrf:html.match(/name="csrf" value="([^"]+)"/)[1]};
@@ -36,11 +36,11 @@ async function link(mode){
   const r=await post(base,'/auth/links',{csrf:s.csrf,name:'t-'+mode,mode,days:'7'},s.cookie);
   return base+'/c/'+(await r.text()).match(/(brc_link_[A-Za-z0-9_-]{43})/)[1]+'/mcp';
 }
-const importSkill=(over={})=>post(base,'/admin/skills/import',{csrf:s.csrf,id:'vendor/repo/example',name:'Example',description:'d',source:'https://example.com/x',markdown:'# Hello\nDo careful work.',trust:'yes',...over},s.cookie);
+const importSkill=(over={})=>post(base,'/brc/skills/import',{csrf:s.csrf,id:'vendor/repo/example',name:'Example',description:'d',source:'https://example.com/x',markdown:'# Hello\nDo careful work.',trust:'yes',...over},s.cookie);
 
 test('skills routes do not exist unless BRC_SKILLS=1',async()=>{
   const o=await session(offBase);
-  assert.equal((await fetch(offBase+'/admin/skills',{headers:{cookie:o.cookie},redirect:'manual'})).status,404);
+  assert.equal((await fetch(offBase+'/brc/skills',{headers:{cookie:o.cookie},redirect:'manual'})).status,404);
   const l=await post(offBase,'/auth/links',{csrf:o.csrf,name:'x',mode:'full',days:'7'},o.cookie);
   const url=offBase+'/c/'+(await l.text()).match(/(brc_link_[A-Za-z0-9_-]{43})/)[1]+'/mcp';
   const names=(await rpc(url,'tools/list',{})).body.result.tools.map(t=>t.name);
@@ -48,10 +48,10 @@ test('skills routes do not exist unless BRC_SKILLS=1',async()=>{
 });
 
 test('skills management requires login and CSRF; approval stays with the owner',async()=>{
-  assert.notEqual((await fetch(base+'/admin/skills',{redirect:'manual'})).status,200);
-  assert.ok([302,303,401,403].includes((await post(base,'/admin/skills/import',{id:'a/b',name:'n',markdown:'x',trust:'yes'})).status),'anonymous import is refused');
-  assert.equal((await post(base,'/admin/skills/import',{csrf:'bad',id:'a/b',name:'n',markdown:'x',trust:'yes'},s.cookie)).status,403);
-  assert.equal((await post(base,'/admin/skills/import',{id:'a/b',name:'n',markdown:'x',trust:'yes'},s.cookie)).status,403,'missing csrf');
+  assert.notEqual((await fetch(base+'/brc/skills',{redirect:'manual'})).status,200);
+  assert.ok([302,303,401,403].includes((await post(base,'/brc/skills/import',{id:'a/b',name:'n',markdown:'x',trust:'yes'})).status),'anonymous import is refused');
+  assert.equal((await post(base,'/brc/skills/import',{csrf:'bad',id:'a/b',name:'n',markdown:'x',trust:'yes'},s.cookie)).status,403);
+  assert.equal((await post(base,'/brc/skills/import',{id:'a/b',name:'n',markdown:'x',trust:'yes'},s.cookie)).status,403,'missing csrf');
   assert.equal((await importSkill({trust:''})).status,400,'explicit approval is required');
   assert.equal(relay.store.listSkills(user.id).length,0);
   const ok=await importSkill();
@@ -76,7 +76,7 @@ test('skill text and metadata are HTML-escaped; forms carry CSRF',async()=>{
   const evil='<script>alert(1)</script>';
   assert.equal((await importSkill({id:'evil/repo/xss',name:evil,description:'"><img src=x onerror=alert(2)>',source:evil,markdown:'</pre><script>alert(3)</script>'})).status,303);
   relay.store.createSkillRequest(user.id,'req/rest/one','<b>client</b>','<script>alert(4)</script>');
-  const page=await (await fetch(base+'/admin/skills',{headers:{cookie:s.cookie}})).text();
+  const page=await (await fetch(base+'/brc/skills',{headers:{cookie:s.cookie}})).text();
   assert.ok(!page.includes('<script>alert'),'no raw script tags');
   assert.ok(!page.includes('<img src=x'));
   assert.match(page,/&lt;script&gt;alert\(3\)/);
@@ -101,8 +101,8 @@ test('skill limits: size, file count, id and path validation, per-user count',as
 });
 
 test('delete and dismiss need CSRF',async()=>{
-  assert.equal((await post(base,'/admin/skills/delete',{id:'vendor/repo/example'},s.cookie)).status,403);
-  assert.equal((await post(base,'/admin/skills/delete',{csrf:s.csrf,id:'vendor/repo/example'},s.cookie)).status,303);
+  assert.equal((await post(base,'/brc/skills/delete',{id:'vendor/repo/example'},s.cookie)).status,403);
+  assert.equal((await post(base,'/brc/skills/delete',{csrf:s.csrf,id:'vendor/repo/example'},s.cookie)).status,303);
   assert.equal(relay.store.getSkill(user.id,'vendor/repo/example'),undefined);
 });
 
@@ -131,9 +131,9 @@ test('usage endpoint accepts only an owner API key, is idempotent, and feeds the
   assert.equal(dup.status,200);assert.equal((await dup.json()).duplicate,true);
   assert.equal((await report(key,{...body,event_id:'evt_bad_00001',input_tokens:-5})).status,400);
   assert.equal(relay.store.usageDays(user.id,'2000-01-01')[0].input_tokens,1234,'duplicate not double counted');
-  const admin=await (await fetch(base+'/admin',{headers:{cookie:s.cookie}})).text();
+  const admin=await (await fetch(base+'/brc',{headers:{cookie:s.cookie}})).text();
   assert.match(admin,/모델 사용량/);assert.match(admin,/1\.2K/);
-  assert.ok(!(await (await fetch(offBase+'/admin',{headers:{cookie:(await session(offBase)).cookie}})).text()).includes('모델 사용량'),'no data, no section');
+  assert.ok(!(await (await fetch(offBase+'/brc',{headers:{cookie:(await session(offBase)).cookie}})).text()).includes('모델 사용량'),'no data, no section');
 });
 
 test('usage endpoint is rate limited per key and revocation applies immediately',async()=>{

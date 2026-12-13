@@ -33,7 +33,7 @@ test('authenticated SSE streams sanitized per-user activity and resumes with Las
   const controllers=[];
   const get=(url,cookie,headers={})=>fetch(base+url,{redirect:'manual',headers:{...(cookie?{cookie}:{}),...headers}});
   const post=(url,data)=>fetch(base+url,{method:'POST',redirect:'manual',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data)});
-  const login=await post('/auth/login',{username:'fixture',password,returnTo:'/admin'});
+  const login=await post('/auth/login',{username:'fixture',password,returnTo:'/brc'});
   const cookie=cookieOf(login);const userId=relay.store.getUserByName('fixture').id;
   const open=(url='/api/activity/stream?after='+relay.store.activityState(userId).latestId,who=cookie,headers={})=>{
     const controller=new AbortController();controllers.push(controller);
@@ -45,7 +45,7 @@ test('authenticated SSE streams sanitized per-user activity and resumes with Las
     assert.equal((await get('/api/activity/stream',cookie,{origin:'https://evil.invalid','sec-fetch-site':'cross-site'})).status,403);
     assert.equal((await get('/api/activity/stream?after=01',cookie)).status,400);
     assert.equal((await get('/api/activity/stream?after=999999999',cookie)).status,400);
-    const adminPage=await get('/admin',cookie);
+    const adminPage=await get('/brc',cookie);
     assert.equal(adminPage.status,200);
     const html=await adminPage.text();
     assert.match(html,/data-activity-stream="\/api\/activity\/stream"/);
@@ -67,7 +67,7 @@ test('authenticated SSE streams sanitized per-user activity and resumes with Las
     assert.ok(!one.frame.includes('PRIVATE_ARGUMENT_HASH'));
     assert.ok(!one.frame.includes('PRIVATE_FILE_CONTENT'));
 
-    const failedLogin=await post('/auth/login',{username:'fixture',password:'incorrect',returnTo:'/admin'});
+    const failedLogin=await post('/auth/login',{username:'fixture',password:'incorrect',returnTo:'/brc'});
     assert.equal(failedLogin.status,401);
     const security=await readFirst();
     assert.equal(security.data.kind,'security_event');
@@ -87,7 +87,7 @@ test('authenticated SSE streams sanitized per-user activity and resumes with Las
     await new Promise(resolve=>setTimeout(resolve,50));
 
     const other=relay.store.upsertUser('other','other-password');
-    const otherLogin=await post('/auth/login',{username:'other',password:'other-password',returnTo:'/admin'});
+    const otherLogin=await post('/auth/login',{username:'other',password:'other-password',returnTo:'/brc'});
     const otherCookie=cookieOf(otherLogin);
     const otherStream=await open('/api/activity/stream?after='+relay.store.activityState(other.id).latestId,otherCookie);
     assert.equal(otherStream.status,200);

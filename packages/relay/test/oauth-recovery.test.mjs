@@ -12,7 +12,7 @@ const base='http://127.0.0.1:'+relay.http.address().port;
 after(async()=>{relay.http.closeAllConnections();await relay.close();rmSync(dir,{recursive:true,force:true});});
 const form=o=>new URLSearchParams(o).toString();
 const post=(p,b,cookie)=>fetch(base+p,{method:'POST',redirect:'manual',headers:{...(cookie?{cookie}:{}),'content-type':'application/x-www-form-urlencoded'},body:form(b)});
-const login=await post('/auth/login',{username:'admin',password:'pw',returnTo:'/admin'});
+const login=await post('/auth/login',{username:'admin',password:'pw',returnTo:'/brc'});
 const cookie=(login.headers.get('set-cookie')??'').split(';')[0];
 const csrf=(await (await fetch(base+'/auth/apikeys',{headers:{cookie}})).text()).match(/name="csrf" value="([^"]+)"/)[1];
 const challenge='A'.repeat(43);

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-NAMES = ('better-remote-commander-relay-1', 'arc-oauth-gateway')
+NAMES = ('better-remote-commander-relay-1', 'arc-relay')
 COOLDOWN = 600
 WINDOW = 3600
 MAX_ATTEMPTS = 3

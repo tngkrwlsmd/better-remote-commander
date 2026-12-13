@@ -34,7 +34,7 @@ test('shell has sidebar navigation, active item, skip link and responsive CSS', 
   assert.match(html, /prefers-color-scheme:dark/);
   assert.match(html, /:focus-visible/);
   assert.match(html, /id="needle"/);
-  for (const href of ['/admin"', '/admin#devices', '/admin#activity', '/device/verify', '/admin/marketplace', '/auth/links', '/auth/clients', '/auth/apikeys']) assert.ok(html.includes(`href="${href.replace(/"$/, '')}`), href);
+  for (const href of ['/brc"', '/brc#devices', '/brc#activity', '/device/verify', '/brc/marketplace', '/auth/links', '/arc/manage', '/auth/apikeys']) assert.ok(html.includes(`href="${href.replace(/"$/, '')}`), href);
   commonChecks('layout', html);
   const auth = loginPage('/');
   assert.match(auth, /class="auth-card"/);
@@ -42,11 +42,11 @@ test('shell has sidebar navigation, active item, skip link and responsive CSS', 
 });
 
 test('auth pages keep fields and escape hostile values', () => {
-  const login = loginPage('/admin?x=1&y="2"', XSS);
+  const login = loginPage('/brc?x=1&y="2"', XSS);
   assert.match(login, /action="\/auth\/login"/);
   assert.match(login, /name="username"/);
   assert.match(login, /name="password" type="password"/);
-  assert.match(login, /name="returnTo" value="\/admin\?x=1&amp;y=&quot;2&quot;"/);
+  assert.match(login, /name="returnTo" value="\/brc\?x=1&amp;y=&quot;2&quot;"/);
   assert.ok(login.includes(ESCAPED) && !login.includes(XSS));
   assert.match(login, /<label for="login-user">/);
 
@@ -81,7 +81,7 @@ test('home, admin, clients, links, keys render forms, keep names, escape hostile
 
   const admin = adminPage('https://relay.example', devices, [{ ts: now, device: XSS, client: XSS, tool: XSS, ok: 0, ms: 3, error: XSS }], { total: 1, failed: 1, last24h: 1 });
   assert.ok(admin.includes(ESCAPED) && !admin.includes(XSS));
-  for (const s of ['action="/admin/device"', 'name="device_id" value="d1&quot;x"', 'name="action" value="rename"', 'name="action" value="resume"', 'name="action" value="delete"', 'id="devices"', 'id="activity"', '최근 MCP 호출']) assert.ok(admin.includes(s), s);
+  for (const s of ['action="/brc/device"', 'name="device_id" value="d1&quot;x"', 'name="action" value="rename"', 'name="action" value="resume"', 'name="action" value="delete"', 'id="devices"', 'id="activity"', '최근 MCP 호출']) assert.ok(admin.includes(s), s);
 
   const clients = clientsPage([{ client_id: 'c"1', name: XSS, redirect_uris: [XSS], hasSecret: false, created_at: now }],
     { authorizeUrl: 'https://r/authorize?a=1&b="2"', clientId: XSS, redirectUri: 'https://cb.example/x' }, { ok: false, message: XSS });
@@ -103,7 +103,7 @@ test('skills, marketplace and plugin pages use the shell and escape data', () =>
   const skill = { id: XSS, name: XSS, description: XSS, source: XSS, files: { 'SKILL.md': XSS }, created_at: now, updated_at: now };
   const skills = skillsPage({ skills: [skill], requests: [{ id: 'r"1', skill_id: XSS, client: XSS, reason: XSS, created_at: now, status: 'pending' }], prefill: XSS, error: XSS });
   assert.ok(!skills.includes(XSS), 'skills page leaked raw markup');
-  for (const s of ['action="/admin/skills/import"', 'name="markdown"', 'name="trust" value="yes"', 'action="/admin/skills/delete"', 'action="/admin/skills/reject"', '<aside class="sidebar">']) assert.ok(skills.includes(s), s);
+  for (const s of ['action="/brc/skills/import"', 'name="markdown"', 'name="trust" value="yes"', 'action="/brc/skills/delete"', 'action="/brc/skills/reject"', '<aside class="sidebar">']) assert.ok(skills.includes(s), s);
   commonChecks('skills', skills);
 
   const market = marketplacePage({ q: XSS, entries: [], registrySource: XSS, devices: [], selectedDevice: XSS, csrf: 'c' });
@@ -125,22 +125,22 @@ after(async () => { delete process.env.BRC_SKILLS; relay.http.closeAllConnection
 const post = (p, body, cookie) => fetch(base + p, { method: 'POST', redirect: 'manual', headers: { ...(cookie ? { cookie } : {}), 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString() });
 
 test('live pages render with expected status, csrf fields and no external URLs', async () => {
-  const anon = await fetch(base + '/auth/login?returnTo=/admin');
+  const anon = await fetch(base + '/auth/login?returnTo=/brc');
   assert.equal(anon.status, 200);
   commonChecks('login (live)', await anon.text());
   const landing = await fetch(base + '/');
-  assert.match(await landing.text(), /href="\/auth\/login\?returnTo=\/admin"/);
-  const login = await post('/auth/login', { username: 'admin', password: 'pw', returnTo: '/admin' });
-  assert.equal(login.headers.get('location'), '/admin');
+  assert.match(await landing.text(), /href="\/auth\/login\?returnTo=\/brc"/);
+  const login = await post('/auth/login', { username: 'admin', password: 'pw', returnTo: '/brc' });
+  assert.equal(login.headers.get('location'), '/brc');
   const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0];
   const root = await fetch(base + '/', { headers: { cookie }, redirect: 'manual' });
   assert.equal(root.status, 302);
-  assert.equal(root.headers.get('location'), '/admin');
+  assert.equal(root.headers.get('location'), '/brc');
   const user = relay.store.getUserByName('admin');
   relay.store.issueDeviceToken('dev"<x>', user.id, XSS, 'linux');
   const get = (p) => fetch(base + p, { headers: { cookie } });
-  const withForms = ['/admin', '/auth/clients', '/auth/apikeys', '/auth/links', '/device/verify'];
-  for (const p of ['/', '/admin', '/auth/clients', '/auth/apikeys', '/auth/links', '/device/verify', '/admin/skills', '/admin/marketplace?q=']) {
+  const withForms = ['/brc', '/auth/clients', '/auth/apikeys', '/auth/links', '/device/verify'];
+  for (const p of ['/', '/brc', '/auth/clients', '/auth/apikeys', '/auth/links', '/device/verify', '/brc/skills', '/brc/marketplace?q=']) {
     const r = await get(p);
     assert.ok([200, 502, 503].includes(r.status), `${p} -> ${r.status}`);
     if (r.status !== 200) continue;
@@ -153,5 +153,5 @@ test('live pages render with expected status, csrf fields and no external URLs',
   }
   const blocked = await post('/auth/apikeys', { name: 'x' }, cookie);
   assert.equal(blocked.status, 403);
-  assert.equal((await get('/admin')).status, 200);
+  assert.equal((await get('/brc')).status, 200);
 });

@@ -27,7 +27,7 @@ async function run({env,model,observer}){
   let callBytes=0,resultBytes=0;
   agent.on('message',(d)=>{const m=JSON.parse(d);if(m.type==='call'){callBytes+=Buffer.byteLength(d.toString());const out=JSON.stringify({type:'result',id:m.id,result:{content:[{type:'text',text:'contents é✓ '+SECRET}]}});resultBytes+=Buffer.byteLength(out);agent.send(out);}});
   await new Promise(r=>setTimeout(r,200));
-  const login=await fetch(base+'/auth/login',{method:'POST',redirect:'manual',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({username:'admin',password:'pw',returnTo:'/admin'})});
+  const login=await fetch(base+'/auth/login',{method:'POST',redirect:'manual',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({username:'admin',password:'pw',returnTo:'/brc'})});
   const cookie=(login.headers.get('set-cookie')??'').split(';')[0];
   const links=await (await fetch(base+'/auth/links',{headers:{cookie}})).text();
   const csrf=links.match(/name="csrf" value="([^"]+)"/)[1];

@@ -24,6 +24,8 @@ relay.http.listen(cfg.port, cfg.host, () => {
   log('info', `public URL ${cfg.publicUrl}  MCP: ${cfg.publicUrl}/mcp  pair: ${cfg.publicUrl}/device/verify`);
 });
 
+if (relay.privateHttp && cfg.privateAdminPort !== undefined) relay.privateHttp.listen(cfg.privateAdminPort,cfg.host,()=>log('info','private operator listener ready'));
+
 const stop = async () => { log('info', 'shutting down'); await relay.close(); process.exit(0); };
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);

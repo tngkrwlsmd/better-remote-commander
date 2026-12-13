@@ -59,6 +59,8 @@ th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06
 .content{width:100%;margin:0 auto;padding:clamp(18px,3vw,34px) clamp(14px,3vw,36px) 60px}.content.narrow{max-width:860px}.content.wide{max-width:1240px}
 @media(max-width:900px){.shell{display:block}.sidebar{width:100%;height:auto;position:static;padding:12px}.logo{padding-bottom:10px;margin-bottom:8px}.nav{display:flex;overflow-x:auto;gap:4px;padding-bottom:4px}.nav-head{display:none}.nav-link{flex:0 0 auto;margin:0}.device-grid{grid-template-columns:1fr}.topbar{position:static}}
 @media(max-width:640px){button,.btn,.actions button,.top-right .btn,.nav-link{min-height:44px}input:not([type=checkbox]),select,textarea{min-height:44px;font-size:16px}.topbar{flex-wrap:wrap}.top-right{flex-wrap:wrap}.grid{grid-template-columns:1fr}.panel,.device{padding:14px}.auth-card{padding:20px}.section-head{align-items:flex-start;flex-direction:column}.top-right .optional{display:none}}
+.auth-card{min-width:0;overflow-wrap:anywhere}.auth-card .brand{line-height:1.5;letter-spacing:.07em}.auth-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}.auth-actions>.btn,.auth-actions>button{width:100%;min-width:0;min-height:44px;white-space:normal;text-align:center;line-height:1.4;overflow-wrap:anywhere}.auth-actions>:only-child{grid-column:1/-1}.auth-card h1,.auth-card h2,.auth-card p,.section-head h1,.section-head h2,.crumb,.logo strong{overflow-wrap:anywhere;min-width:0}.auth-card input,.auth-card select,.auth-card textarea{min-width:0;max-width:100%}.top-right{min-width:0;flex-wrap:wrap}.top-right .btn{white-space:normal;line-height:1.4}.nav-link{line-height:1.4}.device-top{flex-wrap:wrap}.device-top>div{flex:1 1 150px}.device .pill{flex-shrink:0}@media(max-width:360px){.auth{padding:16px 10px}.auth-card{padding:16px}.auth-actions{gap:8px}.auth-actions>.btn,.auth-actions>button{padding:9px 8px}}
+.account-menu{position:relative;margin:0;border:0;padding:0}.account-menu summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:6px}.account-menu summary::-webkit-details-marker{display:none}.account-menu summary:after{content:'▾';margin-left:5px}.account-popover{position:absolute;right:0;top:calc(100% + 6px);min-width:190px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:6px;box-shadow:var(--shadow);z-index:25}.account-popover a{display:block;padding:10px;border-radius:6px;color:var(--text)}.account-popover a:hover{background:var(--panel2);text-decoration:none}.invite-form{max-width:500px}.admin-stats{grid-template-columns:repeat(4,minmax(0,1fr))}.admin-stats a.stat{text-decoration:none;color:var(--text)}.admin-stats a.stat:hover{border-color:var(--brand)}@media(max-width:1200px){.admin-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:640px){.admin-stats{grid-template-columns:1fr}}.admin-table td{overflow-wrap:anywhere}.arc-manage[open]{min-width:220px}.arc-manage summary{cursor:pointer}.arc-manage form{margin-top:10px}.admin-table .pill{white-space:nowrap}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 `.replace(/\n\s*/g, '\n');
 
@@ -79,30 +81,36 @@ const svg = (n: IconName) => `<svg viewBox="0 0 24 24" aria-hidden="true" focusa
 /** Static navigation (no user data). `titles` are the page titles that highlight an entry. */
 const NAV: { heading: string; items: { href: string; label: string; icon: IconName; titles: string[]; skills?: boolean }[] }[] = [
   { heading: 'WORKSPACE', items: [
-    { href: '/admin', label: 'Overview', icon: 'overview', titles: ['Admin', 'Relay', '관리자', '릴레이'] },
-    { href: '/admin#devices', label: 'Devices', icon: 'devices', titles: [] },
-    { href: '/admin#activity', label: 'Recent activity', icon: 'activity', titles: [] },
+    { href: '/brc', label: 'Overview', icon: 'overview', titles: ['BRC · 내 컴퓨터','내 컴퓨터','Admin', 'Relay', '관리자', '릴레이'] },
+    { href: '/arc/manage', label: 'ARC devices', icon: 'devices', titles: ['ARC · 내 Android 기기','내 Android 기기'] },
+    { href: '/brc#devices', label: 'Devices', icon: 'devices', titles: [] },
+    { href: '/brc#activity', label: 'Recent activity', icon: 'activity', titles: [] },
     { href: '/device/verify', label: 'Pair a device', icon: 'pair', titles: [] },
   ] },
   { heading: 'INTEGRATIONS', items: [
-    { href: '/admin/marketplace', label: 'Plugin marketplace', icon: 'market', titles: ['Marketplace', 'Install plugin', 'Plugin install'] },
-    { href: '/admin/skills', label: 'Skill library', icon: 'skills', titles: ['Skills'], skills: true },
+    { href: '/brc/marketplace', label: 'Plugin marketplace', icon: 'market', titles: ['Marketplace', 'Install plugin', 'Plugin install'] },
+    { href: '/brc/skills', label: 'Skill library', icon: 'skills', titles: ['Skills'], skills: true },
   ] },
   { heading: 'ACCESS', items: [
     { href: '/auth/links', label: 'Private links', icon: 'link', titles: ['Private MCP links'] },
-    { href: '/auth/clients', label: 'OAuth clients', icon: 'oauth', titles: ['OAuth clients'] },
     { href: '/auth/apikeys', label: 'API keys', icon: 'keys', titles: ['API keys'] },
-    { href: '/auth/security', label: 'Security', icon: 'oauth', titles: ['보안','보안 알림 설정','클라이언트 접근 권한','로그인 세션 관리'] },
+    { href: '/auth/security/sessions', label: 'Security', icon: 'oauth', titles: ['보안','보안 알림 설정','클라이언트 접근 권한','로그인 세션 관리'] },
   ] },
 ];
 
-export function sidebar(title: string, lang:'en'|'ko'='en'): string {
-  const ko:Record<string,string>={'WORKSPACE':'작업 공간','INTEGRATIONS':'연동','ACCESS':'접근 관리','Overview':'개요','Devices':'기기','Recent activity':'최근 활동','Pair a device':'기기 등록','Plugin marketplace':'플러그인 마켓','Skill library':'스킬 라이브러리','Private links':'비공개 링크','OAuth clients':'OAuth 클라이언트','API keys':'API 키','Admin navigation':'관리 메뉴','Security':'보안'};
+const ADMIN_NAV: typeof NAV = [
+  {heading:'관리자 콘솔',items:[{href:'/admin',label:'대시보드',icon:'overview',titles:['관리자 콘솔']}]},
+  {heading:'계정 관리',items:[{href:'/admin/accounts',label:'사용자 계정',icon:'overview',titles:['사용자 계정']},{href:'/admin/invite',label:'가입 초대',icon:'link',titles:['가입 초대']}]},
+  {heading:'기기 관리',items:[{href:'/admin/brc',label:'BRC 기기 관리',icon:'devices',titles:['BRC 기기 관리']},{href:'/admin/arc',label:'ARC 기기 관리',icon:'devices',titles:['ARC 기기 관리','ARC 장치 관리']}]},
+  {heading:'연동 및 보안',items:[{href:'/auth/clients',label:'OAuth 클라이언트',icon:'keys',titles:['OAuth clients']},{href:'/auth/security',label:'보안 관리',icon:'oauth',titles:['보안','서버 보안 관리','보안 알림 설정','클라이언트 접근 권한']}]},
+];
+export function sidebar(title: string, lang:'en'|'ko'='en',ctx?:import('./workspace.js').Workspace): string {
+  const ko:Record<string,string>={'WORKSPACE':'작업 공간','INTEGRATIONS':'연동','ACCESS':'접근 관리','Overview':'BRC · 내 컴퓨터','ARC devices':'ARC · 내 Android 기기','Devices':'컴퓨터 목록','Recent activity':'BRC 호출 기록','Pair a device':'컴퓨터 등록','Plugin marketplace':'플러그인 마켓','Skill library':'스킬 라이브러리','Private links':'비공개 링크','OAuth clients':'OAuth 클라이언트','API keys':'API 키','Admin navigation':'관리 메뉴','Security':'보안'};
   const tr=(value:string)=>lang==='ko'?(ko[value]??value):value;
   const skillsOn = process.env.BRC_SKILLS === '1';
-  const menu = NAV.map((g) => `<div class="nav-head">${tr(g.heading)}</div>` + g.items.filter((i) => !i.skills || skillsOn).map((i) => {
-    const on = i.titles.includes(title);
+  const menu = (ctx?.console?ADMIN_NAV:NAV).map((g) => `<div class="nav-head">${tr(g.heading)}</div>` + g.items.filter((i) => (!i.skills || skillsOn) && (i.href!=='/admin/invite'||process.env.BRC_INVITES_ENABLED==='1') && (i.href!=='/admin/arc'||process.env.BRC_ARC_ADMIN==='1')).map((i) => {
+    const on = ctx?.console? (ctx.path===i.href || (i.href!=='/admin' && ctx.path.startsWith(i.href+'/'))):i.titles.includes(title);
     return `<a class="nav-link${on ? ' active' : ''}" href="${i.href}"${on ? ' aria-current="page"' : ''}>${svg(i.icon)}${tr(i.label)}</a>`;
   }).join('')).join('');
-  return `<aside class="sidebar"><div class="logo"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4" width="8" height="8" rx="2"/><rect x="13" y="4" width="7.5" height="7.5" rx="2"/><rect x="3.5" y="13" width="8" height="7.5" rx="2"/><path d="m14 17 2 2 4-5"/></svg></span><div><strong>Better Remote Commander</strong><small>BRC 릴레이</small></div></div><nav class="nav" aria-label="${tr('Admin navigation')}">${menu}</nav></aside>`;
+  return `<aside class="sidebar"><div class="logo"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4" width="8" height="8" rx="2"/><rect x="13" y="4" width="7.5" height="7.5" rx="2"/><rect x="3.5" y="13" width="8" height="7.5" rx="2"/><path d="m14 17 2 2 4-5"/></svg></span><div><strong>Better Remote Commander</strong><small>${ctx?.console?'관리자 콘솔':'BRC 릴레이'}</small></div></div><nav class="nav" aria-label="${tr('Admin navigation')}">${menu}</nav></aside>`;
 }

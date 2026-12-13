@@ -22,7 +22,7 @@ async function start(profile,n,agentTools=ALL){
   const base='http://127.0.0.1:'+relay.http.address().port;
   const form=(o)=>new URLSearchParams(o).toString();
   const post=(p,body,cookie)=>fetch(base+p,{method:'POST',redirect:'manual',headers:{...(cookie?{cookie}:{}),'content-type':'application/x-www-form-urlencoded'},body:form(body)});
-  const login=await post('/auth/login',{username:'admin',password:'pw',returnTo:'/admin'});
+  const login=await post('/auth/login',{username:'admin',password:'pw',returnTo:'/brc'});
   const cookie=(login.headers.get('set-cookie')??'').split(';')[0];
   const page=await (await fetch(base+'/auth/links',{headers:{cookie}})).text();
   const csrf=page.match(/name="csrf" value="([^"]+)"/)[1];

@@ -1,0 +1,44 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {buildRelay} from '../dist/app.js';
+const pub='https://relay.example.test',priv='https://relay.example.test:8443';
+const listen=async s=>{s.listen(0,'127.0.0.1');await once(s,'listening');return 'http://127.0.0.1:'+s.address().port};
+const get=(base,path,cookie)=>fetch(base+path,{redirect:'manual',headers:cookie?{cookie}:{}});
+const post=(base,path,data,cookie,origin=pub)=>fetch(base+path,{method:'POST',redirect:'manual',headers:{origin,'content-type':'application/x-www-form-urlencoded',...(cookie?{cookie}:{})},body:new URLSearchParams(data)});
+test('invite-only signup is one-use, private-admin issued and owner scoped',async()=>{
+ process.env.BRC_INVITES_ENABLED='1';
+ const r=buildRelay({port:0,host:'127.0.0.1',publicUrl:pub,trustProxy:false,dbFile:':memory:',sessionSecret:'isolated-fixture-session-secret',adminUser:'owner',adminPassword:'fixture-owner-password',relayVersion:'test',privateAdminPort:0,privateAdminOrigin:priv},()=>{});
+ try{
+  const a=await listen(r.http),b=await listen(r.privateHttp);
+  const x=await post(a,'/auth/login',{username:'owner',password:'fixture-owner-password',returnTo:'/brc'});
+  assert.equal(x.status,302);
+  const cookie=x.headers.get('set-cookie').split(';')[0];
+  const csrf=(await(await get(a,'/api/session/status',cookie)).json()).csrf;
+  assert.equal((await get(a,'/admin/invite',cookie)).status,403);
+  assert.equal((await get(a,'/signup')).status,200);
+  assert.match(await(await get(a,'/')).text(),/href="\/signup"/);
+  assert.equal((await post(b,'/admin/invite',{csrf,password:'bad'},cookie,priv)).status,403);
+  const issue=await post(b,'/admin/invite',{csrf,password:'fixture-owner-password'},cookie,priv);
+  assert.equal(issue.status,200);
+  const code=(await issue.text()).match(/readonly value="([A-Za-z0-9_-]{32})"/)[1];
+  assert.equal((await post(a,'/signup',{code,username:'pilot',password:'fixture-pilot-password'},undefined,'https://other.example')).status,403);
+  assert.equal((await post(a,'/signup',{code,username:'OWNER',password:'fixture-pilot-password'})).status,400);
+  assert.equal((await post(a,'/signup',{code,username:'pilot',password:'fixture-pilot-password'})).status,303);
+  assert.equal((await post(a,'/signup',{code,username:'other',password:'fixture-pilot-password'})).status,400);
+  const pilot=r.store.getUserByName('pilot');assert.ok(pilot);
+  let history=await(await get(b,'/admin/invite',cookie)).text();assert.match(history,/사용 완료/);assert.ok(!history.includes(code));
+  const issue2=await post(b,'/admin/invite',{csrf,password:'fixture-owner-password'},cookie,priv);assert.equal(issue2.status,200);
+  const html2=await issue2.text(),code2=html2.match(/readonly value="([A-Za-z0-9_-]{32})"/)[1],id=html2.match(/name="id" value="([a-f0-9]{32})"/)[1];
+  const cancel=await post(b,'/admin/invite/cancel',{csrf,id,password:'fixture-owner-password'},cookie,priv);assert.equal(cancel.status,200);assert.match(await cancel.text(),/취소됨/);
+  assert.equal((await post(a,'/signup',{code:code2,username:'cancelled',password:'fixture-pilot-password'})).status,400);
+  history=await(await get(b,'/admin/invite',cookie)).text();assert.ok(!history.includes(code2));
+  const y=await post(a,'/auth/login',{username:'pilot',password:'fixture-pilot-password',returnTo:'/brc'});
+  assert.equal(y.status,302);
+  const pc=y.headers.get('set-cookie').split(';')[0];
+  assert.equal((await get(b,'/admin/invite',pc)).status,403);
+  assert.equal((await get(a,'/brc',pc)).status,200);
+  assert.equal((await get(a,'/arc/manage',pc)).status,200);
+  process.env.BRC_INVITES_ENABLED='0';assert.equal((await get(a,'/signup')).status,404);
+ }finally{delete process.env.BRC_INVITES_ENABLED;r.http.closeAllConnections();r.privateHttp.closeAllConnections();await r.close();}
+});

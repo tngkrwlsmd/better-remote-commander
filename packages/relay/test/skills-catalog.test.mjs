@@ -66,7 +66,7 @@ async function relayWith(env){
   await new Promise(r=>agent.on('open',r));
   agent.send(JSON.stringify({type:'hello',protocol:BRC_PROTOCOL_VERSION,device:{deviceId:'pc1',name:'PC',platform:'linux',arch:'x64',hostname:'h',agentVersion:'1',coreVersion:'1'},tools:[{name:'read_files',description:'r',inputSchema:{type:'object',properties:{}}}]}));
   await new Promise(r=>setTimeout(r,200));
-  const login=await fetch(base+'/auth/login',{method:'POST',redirect:'manual',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({username:'admin',password:'pw',returnTo:'/admin'})});
+  const login=await fetch(base+'/auth/login',{method:'POST',redirect:'manual',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({username:'admin',password:'pw',returnTo:'/brc'})});
   const cookie=(login.headers.get('set-cookie')??'').split(';')[0];
   const links=await (await fetch(base+'/auth/links',{headers:{cookie}})).text();
   const csrf=links.match(/name="csrf" value="([^"]+)"/)[1];

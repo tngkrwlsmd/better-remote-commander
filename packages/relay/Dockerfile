@@ -17,7 +17,6 @@ ENV NODE_ENV=production PORT=3000 HOST=0.0.0.0 BRC_DB=/data/relay.sqlite
 RUN addgroup -S rdp && adduser -S rdp -G rdp && mkdir -p /data && chown rdp:rdp /data
 WORKDIR /app
 COPY --from=build --chown=rdp:rdp /out .
-COPY --chown=rdp:rdp deploy/arc-gateway/manage.mjs deploy/arc-gateway/resolver.mjs ./dist/arc-registry/
 USER rdp
 VOLUME ["/data"]
 EXPOSE 3000

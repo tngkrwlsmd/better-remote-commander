@@ -118,6 +118,13 @@ export class SqliteStore {
     return row;
   }
 
+  /** Explicit creation only. Never overwrite an existing user's password. */
+  createUser(username:string,password:string):UserRow {
+    const row:UserRow={id:randomToken(12),username,password_hash:hashPassword(password),created_at:Date.now()};
+    this.db.prepare('INSERT INTO users (id,username,password_hash,created_at) VALUES (?,?,?,?)').run(row.id,row.username,row.password_hash,row.created_at);
+    return row;
+  }
+
   /* ---------- oauth clients ---------- */
   getClient(clientId: string): ClientRow | undefined {
     return this.db.prepare('SELECT * FROM oauth_clients WHERE client_id = ?').get(clientId) as ClientRow | undefined;
@@ -210,8 +217,8 @@ export class SqliteStore {
   getDeviceCodeByUserCode(userCode: string): DeviceCodeRow | undefined {
     return this.db.prepare('SELECT * FROM device_codes WHERE user_code = ?').get(userCode.toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^(.{4})(.{4})$/, '$1-$2')) as DeviceCodeRow | undefined;
   }
-  approveDeviceCode(deviceCode: string, userId: string, deviceId: string): void {
-    this.db.prepare('UPDATE device_codes SET approved = 1, user_id = ?, device_id = ? WHERE device_code = ?').run(userId, deviceId, deviceCode);
+  approveDeviceCode(deviceCode: string, userId: string, deviceId: string): boolean {
+    return Number(this.db.prepare('UPDATE device_codes SET approved=1,user_id=?,device_id=? WHERE device_code=? AND approved=0 AND denied=0 AND expires_at>?').run(userId,deviceId,deviceCode,Date.now()).changes)===1;
   }
   denyDeviceCode(deviceCode: string): void {
     this.db.prepare('UPDATE device_codes SET denied = 1 WHERE device_code = ?').run(deviceCode);
@@ -388,7 +395,7 @@ export class SqliteStore {
   /* ---------- plugin install requests (AI -> owner approval) ---------- */
   createPluginRequest(row: Pick<PluginRequestRow, 'user_id' | 'device_id' | 'client' | 'registry_name' | 'custom_type' | 'custom_spec' | 'plugin_id' | 'reason'>): PluginRequestRow {
     const pending = this.db.prepare("SELECT COUNT(*) AS n FROM plugin_requests WHERE user_id = ? AND status = 'pending'").get(row.user_id) as { n: number };
-    if (pending.n >= MAX_PENDING_PLUGIN_REQUESTS) throw new Error(`too many pending plugin requests (${pending.n}); ask the owner to review /admin`);
+    if (pending.n >= MAX_PENDING_PLUGIN_REQUESTS) throw new Error(`too many pending plugin requests (${pending.n}); ask the owner to review /brc`);
     const full: PluginRequestRow = { ...row, id: `pr_${randomToken(9)}`, status: 'pending', created_at: Date.now(), decided_at: null, result: null };
     this.db.prepare('INSERT INTO plugin_requests (id,user_id,device_id,client,registry_name,custom_type,custom_spec,plugin_id,reason,status,created_at,decided_at,result) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(full.id, full.user_id, full.device_id, full.client, full.registry_name, full.custom_type, full.custom_spec, full.plugin_id, full.reason, full.status, full.created_at, full.decided_at, full.result);
@@ -465,7 +472,7 @@ CREATE TABLE IF NOT EXISTS mcp_estimate_daily (user_id TEXT NOT NULL, day TEXT N
     const prior = this.db.prepare('SELECT * FROM skill_requests WHERE user_id = ? AND skill_id = ?').get(userId, skillId) as SkillRequest | undefined;
     if (prior) return prior;
     const n = (this.db.prepare('SELECT COUNT(*) AS n FROM skill_requests WHERE user_id = ?').get(userId) as { n: number }).n;
-    if (n >= 20) throw new Error('Maximum 20 pending skill requests; ask the owner to review /admin/skills');
+    if (n >= 20) throw new Error('Maximum 20 pending skill requests; ask the owner to review /brc/skills');
     const r: SkillRequest = { id: 'sr_' + randomToken(9), user_id: userId, skill_id: skillId, client: client.slice(0, 120), reason: reason.slice(0, 500), created_at: Date.now() };
     this.db.prepare('INSERT INTO skill_requests (id,user_id,skill_id,client,reason,created_at) VALUES (?,?,?,?,?,?)').run(r.id, r.user_id, r.skill_id, r.client, r.reason, r.created_at);
     return r;

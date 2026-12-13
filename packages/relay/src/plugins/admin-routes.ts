@@ -1,13 +1,13 @@
 /**
- * /admin plugin routes (all behind the admin session; every POST also needs the session-bound CSRF
+ * /brc plugin routes (all behind the admin session; every POST also needs the session-bound CSRF
  * token rendered into the forms):
- *   GET  /admin/marketplace              search the MCP Registry, custom install form
- *   GET  /admin/marketplace/install      install form for one registry server
- *   POST /admin/plugins/install          install (registry or custom) on selected devices; approves a request
- *   POST /admin/plugins/action           enable | disable | remove | refresh
- *   POST /admin/plugins/env              set / remove env vars (values go to the agent only)
- *   GET  /admin/plugins/request          review a pending AI request (install form, prefilled)
- *   POST /admin/plugins/request/reject   reject a pending AI request
+ *   GET  /brc/marketplace              search the MCP Registry, custom install form
+ *   GET  /brc/marketplace/install      install form for one registry server
+ *   POST /brc/plugins/install          install (registry or custom) on selected devices; approves a request
+ *   POST /brc/plugins/action           enable | disable | remove | refresh
+ *   POST /brc/plugins/env              set / remove env vars (values go to the agent only)
+ *   GET  /brc/plugins/request          review a pending AI request (install form, prefilled)
+ *   POST /brc/plugins/request/reject   reject a pending AI request
  * Env and header values are forwarded to the agent and never stored, logged or audited.
  */
 import type { Express, NextFunction, Request, Response } from 'express';
@@ -127,10 +127,10 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
   }
 
   const back = (res: Response, deviceId: string | null, msg: string, ok: boolean) =>
-    res.redirect(`/admin?pmsg=${encodeURIComponent(msg.slice(0, 300))}&pok=${ok ? 1 : 0}${deviceId ? `#plugins-${encodeURIComponent(deviceId)}` : '#plugins'}`);
+    res.redirect(`/brc?pmsg=${encodeURIComponent(msg.slice(0, 300))}&pok=${ok ? 1 : 0}${deviceId ? `#plugins-${encodeURIComponent(deviceId)}` : '#plugins'}`);
 
   /* ---------- marketplace ---------- */
-  app.get('/admin/marketplace', requireLogin, async (req, res) => {
+  app.get('/brc/marketplace', requireLogin, async (req, res) => {
     const userId = userOf(req);
     const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 100) : '';
     const cursor = typeof req.query.cursor === 'string' ? req.query.cursor.slice(0, 300) : undefined;
@@ -148,7 +148,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
     res.type('html').send(pp.marketplacePage({ q, entries, nextCursor, error, registrySource: registry.source, devices: targetDevices(userId), selectedDevice: device, csrf: sessions.csrfToken(req) }));
   });
 
-  app.get('/admin/marketplace/install', requireLogin, async (req, res) => {
+  app.get('/brc/marketplace/install', requireLogin, async (req, res) => {
     const userId = userOf(req);
     const name = typeof req.query.name === 'string' ? req.query.name : '';
     const device = typeof req.query.device === 'string' ? req.query.device.slice(0, 200) : undefined;
@@ -160,7 +160,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
   });
 
   /* ---------- AI requests ---------- */
-  app.get('/admin/plugins/request', requireLogin, async (req, res) => {
+  app.get('/brc/plugins/request', requireLogin, async (req, res) => {
     const userId = userOf(req);
     const r = store.getPluginRequest(typeof req.query.id === 'string' ? req.query.id : '');
     if (!r || r.user_id !== userId) return res.status(404).type('html').send(pages.messagePage('요청 없음', '알 수 없는 플러그인 요청입니다.', false));
@@ -176,7 +176,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
     res.type('html').send(pp.installPage({ ...base, custom: { type: r.custom_type ?? 'npm', spec: r.custom_spec ?? '', pluginId: r.plugin_id ?? undefined } }));
   });
 
-  app.post('/admin/plugins/request/reject', requireLogin, requireCsrf, (req, res) => {
+  app.post('/brc/plugins/request/reject', requireLogin, requireCsrf, (req, res) => {
     const userId = userOf(req);
     const id = one(req.body as Body, 'id');
     const r = store.getPluginRequest(id);
@@ -190,7 +190,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
   });
 
   /* ---------- install ---------- */
-  app.post('/admin/plugins/install', requireLogin, requireCsrf, async (req, res) => {
+  app.post('/brc/plugins/install', requireLogin, requireCsrf, async (req, res) => {
     const userId = userOf(req);
     const b = req.body as Body;
     const fail = (status: number, msg: string) => res.status(status).type('html').send(pp.installResultPage('설치 실패', [], `${msg} 이전 화면에서 수정하세요.`));
@@ -267,7 +267,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
   });
 
   /* ---------- enable / disable / remove / refresh ---------- */
-  app.post('/admin/plugins/action', requireLogin, requireCsrf, async (req, res) => {
+  app.post('/brc/plugins/action', requireLogin, requireCsrf, async (req, res) => {
     const userId = userOf(req);
     const b = req.body as Body;
     const deviceId = one(b, 'device_id');
@@ -290,7 +290,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
   });
 
   /* ---------- env ---------- */
-  app.post('/admin/plugins/env', requireLogin, requireCsrf, async (req, res) => {
+  app.post('/brc/plugins/env', requireLogin, requireCsrf, async (req, res) => {
     const userId = userOf(req);
     const b = req.body as Body;
     const deviceId = one(b, 'device_id');

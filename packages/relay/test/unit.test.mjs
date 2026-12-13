@@ -184,7 +184,7 @@ test('OAuth audience is required, allowlisted at issuance, and exact at BRC veri
   const phone = issuer + '/arc/mcp';
   const emulator = issuer + '/arc-emulator/mcp';
   const provider = new RelayOAuthProvider({
-    store, issuer, resource: brc, allowedResources: [brc, phone, emulator],
+    store, issuer, resource: brc, allowedResources: [brc, phone],
     currentUserId: () => user.id, renderLogin: () => {}, renderConsent: () => {},
   });
   const mintForTest = (resource, id) => {
@@ -197,16 +197,17 @@ test('OAuth audience is required, allowlisted at issuance, and exact at BRC veri
   for (const [resource, id] of [[phone, 'phone'], [emulator, 'emulator'], [issuer + '/other', 'other'], [null, 'missing']]) {
     await assert.rejects(provider.verifyAccessToken(mintForTest(resource, id)), /invalid resource audience/);
   }
-  const client = { client_id: 'emulator-client' };
-  const params = { resource: new URL(emulator), redirectUri: 'https://client.example/callback', codeChallenge: 'pkce-challenge', scopes: ['mcp:tools'], state: 's' };
+  const client = { client_id: 'arc-client' };
+  const params = { resource: new URL(phone), redirectUri: 'https://client.example/callback', codeChallenge: 'pkce-challenge', scopes: ['mcp:tools'], state: 's' };
   await provider.authorize(client, params, {});
   const pendingId = [...provider.pending.keys()][0];
   const redirect = provider.issueCode(pendingId, user.id);
   const code = new URL(redirect).searchParams.get('code');
-  const tokens = await provider.exchangeAuthorizationCode(client, code, 'verifier', params.redirectUri, new URL(emulator));
-  assert.equal(store.getToken(tokens.access_token, 'access')?.resource, emulator);
+  const tokens = await provider.exchangeAuthorizationCode(client, code, 'verifier', params.redirectUri, new URL(phone));
+  assert.equal(store.getToken(tokens.access_token, 'access')?.resource, phone);
   await assert.rejects(provider.verifyAccessToken(tokens.access_token), /invalid resource audience/);
   await assert.rejects(provider.authorize(client, { ...params, resource: new URL(issuer + '/unknown') }, {}), /resource audience/);
+  await assert.rejects(provider.authorize(client, { ...params, resource: new URL(emulator) }, {}), /resource audience/);
   store.close();
 });
 

@@ -46,7 +46,7 @@ test('real relay: MFA enrollment, old session invalidation, recovery, CSRF, CSP,
  const get=(p,c)=>fetch(base+p,{redirect:'manual',headers:c?{cookie:c}:{}});
  const post=(p,data,c,headers={})=>fetch(base+p,{method:'POST',redirect:'manual',headers:{...(c?{cookie:c}:{}),...headers},body:new URLSearchParams(data)});
  const json=(p,data)=>fetch(base+p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)});
- const login=(factor,extra={})=>post('/auth/login',{username:'fixture',password,returnTo:'/admin',...(factor?{factor}:{}),...extra});
+ const login=(factor,extra={})=>post('/auth/login',{username:'fixture',password,returnTo:'/brc',...(factor?{factor}:{}),...extra});
  try{
   assert.deepEqual(await (await get('/health')).json(),{ok:true});
   assert.equal((await get('/mcp')).status,401);assert.equal((await get('/auth/security')).status,302);
@@ -67,7 +67,7 @@ test('real relay: MFA enrollment, old session invalidation, recovery, CSRF, CSP,
   const deviceToken=relay.store.issueDeviceToken('fixture-device',uid,'fixture','linux');
   const confirmed=await post('/auth/security/confirm',{csrf:csrf1,factor:code},old);
   assert.equal(confirmed.status,200);const fresh=cookie(confirmed);const recovery=(await confirmed.text()).match(/<pre id="recovery-codes">([a-f0-9\n]+)<\/pre>/)[1].split('\n');
-  assert.equal(recovery.length,8);assert.equal((await get('/admin',old)).status,302);assert.equal((await get('/admin',fresh)).status,200);
+  assert.equal(recovery.length,8);assert.equal((await get('/brc',old)).status,302);assert.equal((await get('/brc',fresh)).status,200);
   assert.equal((await login()).status,401);assert.equal((await login(code)).status,401);
   const next=await login(recovery[0]);assert.equal(next.status,302);assert.equal((await login(recovery[0])).status,401);
   const active=cookie(next);
@@ -124,13 +124,13 @@ test('real relay: MFA enrollment, old session invalidation, recovery, CSRF, CSP,
   const changed=await post('/auth/security/mfa-change',{csrf:accessCsrf,action:'regenerate',password,factor:recovery[1]},active);
   assert.equal(changed.status,200);const regenSession=cookie(changed);const newCodes=(await changed.text()).match(/<pre id="recovery-codes">([a-f0-9\n]+)<\/pre>/)[1].split('\n');
   assert.equal(newCodes.length,8);assert.notDeepEqual(newCodes,recovery);
-  assert.equal((await get('/admin',active)).status,302);
+  assert.equal((await get('/brc',active)).status,302);
   assert.equal((await login(recovery[2])).status,401);
   const regenCsrf=csrf(await (await get('/auth/security',regenSession)).text());
   assert.equal((await post('/auth/security/mfa-change',{csrf:regenCsrf,action:'disable',password,factor:newCodes[0]},regenSession)).status,400);
   const disabled=await post('/auth/security/mfa-change',{csrf:regenCsrf,action:'disable',password,factor:newCodes[0],confirm_disable:'yes'},regenSession);
   assert.equal(disabled.status,302);const offSession=cookie(disabled);
-  assert.equal((await get('/admin',old)).status,302);assert.equal((await get('/admin',regenSession)).status,302);assert.equal((await get('/admin',offSession)).status,200);
+  assert.equal((await get('/brc',old)).status,302);assert.equal((await get('/brc',regenSession)).status,302);assert.equal((await get('/brc',offSession)).status,200);
   assert.equal((await login()).status,302);
   assert.equal(relay.store.db.prepare('select count(*) n from security_mfa').get().n,0);
   // Existing MCP access token remains valid after authenticator changes.

@@ -264,7 +264,7 @@ test('AI tools: request_plugin_install only records a pending request; search is
 
   r = await call('request_plugin_install', { registryName: 'io.example/echo-npm', deviceId: 'devA', reason: 'tests' });
   assert.ok(!r.isError, r.content[0].text);
-  assert.match(r.content[0].text, /waiting for owner approval in \/admin \(https:\/\/relay\.example\/admin/);
+  assert.match(r.content[0].text, /waiting for owner approval in \/brc \(https:\/\/relay\.example\/brc/);
   assert.equal(store.listPluginRequests(u.id, { status: 'pending' }).length, 1);
   assert.equal(sock.sent.filter((m) => m.type === 'plugin_admin').length, 0, 'nothing sent to the agent');
 

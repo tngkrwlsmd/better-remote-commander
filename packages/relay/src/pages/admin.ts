@@ -12,16 +12,16 @@ const ago = (t: number | null) => {
 
 /** `pluginHtml` = plugin requests + plugins sections (pages/plugins.ts), `flash` = escaped status line. */
 export function adminPage(publicUrl: string, devices: DeviceView[], audit: AuditView[], stats: { total: number; failed: number; last24h: number }, pluginHtml = '', flash = '', extraHtml = '', activityCursor = 0): string {
-  const devRows = devices.length ? devices.map((d) => `<div class="device"><form method="post" action="/admin/device">
+  const devRows = devices.length ? devices.map((d) => `<div class="device"><form method="post" action="/brc/device">
 <input type="hidden" name="device_id" value="${esc(d.device_id)}"><div class="device-top"><div><label for="dn-${esc(d.device_id)}" style="margin-top:0">기기 이름</label><input id="dn-${esc(d.device_id)}" name="name" value="${esc(d.name)}" maxlength="80"><p>${esc(d.platform ?? '알 수 없는 플랫폼')} · 최근 연결 ${ago(d.last_seen)}</p></div>${d.online ? '<span class="pill ok"><span class="dot"></span>온라인</span>' : '<span class="pill muted"><span class="dot"></span>오프라인</span>'}</div>
 <p><code>${esc(d.device_id)}</code>${d.paused ? ' <span class="pill err">일시 중지</span>' : ''}</p><div class="actions"><button class="secondary" name="action" value="rename">이름 저장</button><button class="secondary" name="action" value="${d.paused ? 'resume' : 'pause'}">${d.paused ? '재개' : '일시 중지'}</button><button class="secondary danger" name="action" value="delete" onclick="return confirm('기기를 삭제하고 인증 토큰을 폐기하시겠습니까?')">삭제</button></div></form></div>`).join('') : '<div class="empty">등록된 기기가 없습니다.</div>';
 
   const auditRows = audit.length ? audit.map((a) => `<tr><td data-call-ts="${a.ts}">${ago(a.ts)}</td><td>${esc(a.device)}</td><td><code>${esc(a.tool)}</code></td><td>${a.ok ? '<span class="pill ok">성공</span>' : '<span class="pill err">실패</span>'}</td><td>${a.ms ?? '—'}</td><td class="muted">${esc((a.error ?? '').slice(0, 80))}</td></tr>`).join('') : '<tr><td colspan="6" class="muted">호출 기록이 없습니다.</td></tr>';
 
-  return layout('Admin', `<div class="section-head"><div><h1>릴레이 관리</h1><p>기기, 인증정보, 최근 MCP 활동을 관리합니다.</p></div><div class="row" style="margin-top:0"><a class="btn primary" href="/device/verify">기기 등록</a></div></div>
+  return layout('BRC · 내 컴퓨터', `<div class="section-head"><div><h1>BRC · 내 컴퓨터</h1><p>기기, 인증정보, 최근 MCP 활동을 관리합니다.</p></div><div class="row" style="margin-top:0"><a class="btn primary" href="/device/verify">컴퓨터 등록</a></div></div>
 <div class="panel"><p class="muted">MCP 연결 주소</p><p><code id="admin-mcp">${esc(publicUrl)}/mcp</code></p><button type="button" class="secondary" data-copy="admin-mcp">주소 복사</button></div>
 <div class="grid section"><div class="panel stat"><span class="muted">전체 호출</span><strong data-live-total>${stats.total}</strong></div><div class="panel stat"><span class="muted">최근 24시간</span><strong data-live-last24>${stats.last24h}</strong></div><div class="panel stat"><span class="muted">실패한 호출</span><strong data-live-failed class="${stats.failed ? 'err' : ''}">${stats.failed}</strong></div></div>
-${flash}${extraHtml}<div class="row"><a class="btn secondary" href="/auth/clients">OAuth 클라이언트</a><a class="btn secondary" href="/auth/apikeys">API 키</a><a class="btn secondary" href="/auth/links">비공개 링크</a><a class="btn secondary" href="/admin/marketplace">플러그인 마켓</a></div>
+${flash}${extraHtml}<div class="row"><a class="btn secondary" href="/auth/apikeys">API 키</a><a class="btn secondary" href="/auth/links">비공개 링크</a><a class="btn secondary" href="/brc/marketplace">플러그인 마켓</a></div>
 <div class="section" id="devices"><div class="section-head"><div><h2>기기</h2><p>등록된 기기 ${devices.length}대</p></div></div><div class="device-grid">${devRows}</div></div>${pluginHtml}
 <div class="section" id="activity" data-activity-stream="/api/activity/stream" data-activity-cursor="${activityCursor}"><div class="section-head"><div><h2>최근 MCP 호출</h2><p>등록된 기기의 최근 활동입니다.</p></div></div><p data-live-status class="muted" aria-live="polite">실시간 연결 준비 중</p><div class="panel table-wrap"><table><thead><tr><th>시각</th><th>기기</th><th>도구</th><th>결과</th><th>처리 시간 (ms)</th><th>오류</th></tr></thead><tbody data-activity-body>${auditRows}</tbody></table></div></div><script src="/assets/activity.js" defer></script>`, 'wide');
 }
@@ -43,7 +43,7 @@ ${error ? `<p class="err" role="alert">${esc(uiMessage(error))}</p>` : ''}${bann
 <label for="link-mode">접근 권한</label><select id="link-mode" name="mode"><option value="read" selected>읽기 전용 (권장)</option><option value="full">전체 접근 (파일, 터미널, 플러그인)</option></select>
 <label for="link-days">유효 기간</label><select id="link-days" name="days"><option value="1">1일</option><option value="7" selected>7일</option><option value="30">30일</option><option value="90">90일</option></select>
 <div class="row"><button class="primary" type="submit">비공개 URL 생성</button></div></form></div>
-<h2 style="margin-top:26px">활성 URL</h2>${rows}<div class="row"><a class="btn secondary" href="/admin">돌아가기</a></div>`);
+<h2 style="margin-top:26px">활성 URL</h2>${rows}<div class="row"><a class="btn secondary" href="/brc">돌아가기</a></div>`);
 }
 
 export function apiKeysPage(keys: { prefix: string; name: string; created_at: number; last_used: number | null }[], created?: { name: string; raw: string }): string {
@@ -56,5 +56,5 @@ export function apiKeysPage(keys: { prefix: string; name: string; created_at: nu
 <p>OAuth 대신 사용하는 장기 인증 토큰입니다. 키를 아는 사람은 등록된 기기를 제어할 수 있으므로 비밀번호처럼 보호하세요.</p>
 <div class="panel"><form method="post" action="/auth/apikeys"><label for="key-name" style="margin-top:0">이름</label><input id="key-name" name="name" placeholder="MCP client" required>
 <div class="row"><button class="primary" type="submit">키 생성</button></div></form></div>
-<h2 style="margin-top:26px">등록된 키</h2>${rows}<div class="row"><a class="btn secondary" href="/admin">돌아가기</a></div>`);
+<h2 style="margin-top:26px">등록된 키</h2>${rows}<div class="row"><a class="btn secondary" href="/brc">돌아가기</a></div>`);
 }

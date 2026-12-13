@@ -39,7 +39,7 @@ test('browser logout revokes server-side and SSE cannot continue', {timeout:1500
  await new Promise(r=>relay.http.listen(0,'127.0.0.1',r));const base='http://127.0.0.1:'+relay.http.address().port;
  const get=(p,c='',headers={})=>fetch(base+p,{redirect:'manual',headers:{cookie:c,...headers}});
  const post=(p,body,c='',headers={})=>fetch(base+p,{method:'POST',redirect:'manual',headers:{cookie:c,'content-type':'application/x-www-form-urlencoded',...headers},body:new URLSearchParams(body)});
- const login=async()=>{const r=await post('/auth/login',{username:'fixture',password,returnTo:'/admin'});assert.equal(r.status,302);return r.headers.get('set-cookie').split(';')[0]};
+ const login=async()=>{const r=await post('/auth/login',{username:'fixture',password,returnTo:'/brc'});assert.equal(r.status,302);return r.headers.get('set-cookie').split(';')[0]};
  let abort;
  try{
   const a=await login(),b=await login();
