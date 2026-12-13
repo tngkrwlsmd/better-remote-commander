@@ -10,20 +10,24 @@ const ago = (t: number | null) => {
   return s < 60 ? `${s}초 전` : s < 3600 ? `${Math.round(s / 60)}분 전` : s < 86_400 ? `${Math.round(s / 3600)}시간 전` : `${Math.round(s / 86_400)}일 전`;
 };
 
+export function renderAuditRows(audit:AuditView[]):string {
+  return audit.length ? audit.map((a) => `<tr><td data-call-ts="${a.ts}">${ago(a.ts)}</td><td>${esc(a.device)}</td><td><code>${esc(a.tool)}</code></td><td>${a.ok ? '<span class="pill ok">성공</span>' : '<span class="pill err">실패</span>'}</td><td>${a.ms ?? '—'}</td><td class="muted">${esc((a.error ?? '').slice(0, 80))}</td></tr>`).join('') : '<tr><td colspan="6" class="muted">호출 기록이 없습니다.</td></tr>';
+}
+
 /** `pluginHtml` = plugin requests + plugins sections (pages/plugins.ts), `flash` = escaped status line. */
 export function adminPage(publicUrl: string, devices: DeviceView[], audit: AuditView[], stats: { total: number; failed: number; last24h: number; arcAvailable?:boolean }, pluginHtml = '', flash = '', extraHtml = '', activityCursor = 0): string {
   const devRows = devices.length ? devices.map((d) => `<div class="device"><form method="post" action="/brc/device">
 <input type="hidden" name="device_id" value="${esc(d.device_id)}"><div class="device-top"><div><label for="dn-${esc(d.device_id)}" style="margin-top:0">기기 이름</label><input id="dn-${esc(d.device_id)}" name="name" value="${esc(d.name)}" maxlength="80"><p>${esc(d.platform ?? '알 수 없는 플랫폼')} · 최근 연결 ${ago(d.last_seen)}</p></div>${d.online ? '<span class="pill ok"><span class="dot"></span>온라인</span>' : '<span class="pill muted"><span class="dot"></span>오프라인</span>'}</div>
 <p><code>${esc(d.device_id)}</code>${d.paused ? ' <span class="pill err">일시 중지</span>' : ''}</p><div class="actions"><button class="secondary" name="action" value="rename">이름 저장</button><button class="secondary" name="action" value="${d.paused ? 'resume' : 'pause'}">${d.paused ? '재개' : '일시 중지'}</button><button class="secondary danger" name="action" value="delete" onclick="return confirm('기기를 삭제하고 인증 토큰을 폐기하시겠습니까?')">삭제</button></div></form></div>`).join('') : '<div class="empty">등록된 기기가 없습니다.</div>';
 
-  const auditRows = audit.length ? audit.map((a) => `<tr><td data-call-ts="${a.ts}">${ago(a.ts)}</td><td>${esc(a.device)}</td><td><code>${esc(a.tool)}</code></td><td>${a.ok ? '<span class="pill ok">성공</span>' : '<span class="pill err">실패</span>'}</td><td>${a.ms ?? '—'}</td><td class="muted">${esc((a.error ?? '').slice(0, 80))}</td></tr>`).join('') : '<tr><td colspan="6" class="muted">호출 기록이 없습니다.</td></tr>';
+  const auditRows = renderAuditRows(audit);
 
   return layout('BRC · 내 컴퓨터', `<div class="section-head"><div><h1>BRC · 내 컴퓨터</h1><p>기기, 인증정보, 최근 MCP 활동을 관리합니다.</p></div><div class="row" style="margin-top:0"><a class="btn primary" href="/device/verify">컴퓨터 등록</a></div></div>
 <div class="panel"><p class="muted">MCP 연결 주소</p><p><code id="admin-mcp">${esc(publicUrl)}/mcp</code></p><button type="button" class="secondary" data-copy="admin-mcp">주소 복사</button></div>
 <div class="grid section"><div class="panel stat"><span class="muted">전체 호출</span><strong data-live-total>${stats.total}</strong></div><div class="panel stat"><span class="muted">최근 24시간</span><strong data-live-last24>${stats.last24h}</strong></div><div class="panel stat"><span class="muted">실패한 호출</span><strong data-live-failed class="${stats.failed ? 'err' : ''}">${stats.failed}</strong></div></div>
 ${flash}${extraHtml}<div class="row"><a class="btn secondary" href="/auth/apikeys">API 키</a><a class="btn secondary" href="/auth/links">비공개 링크</a><a class="btn secondary" href="/brc/marketplace">플러그인 마켓</a></div>
 <div class="section" id="devices"><div class="section-head"><div><h2>기기</h2><p>등록된 기기 ${devices.length}대</p></div></div><div class="device-grid">${devRows}</div></div>${pluginHtml}
-<div class="section" id="activity" data-activity-stream="/api/activity/stream" data-activity-cursor="${activityCursor}"><div class="section-head"><div><h2>최근 MCP 호출</h2><p>등록된 기기의 최근 활동입니다.</p>${stats.arcAvailable===false?'<p role="status">ARC 감사 기록을 불러오지 못했습니다.</p>':stats.arcAvailable?'<p class="muted">ARC 기록은 페이지를 다시 열면 갱신됩니다.</p>':''}</div></div><p data-live-status class="muted" aria-live="polite">실시간 연결 준비 중</p><div class="panel table-wrap"><table><thead><tr><th>시각</th><th>기기</th><th>도구</th><th>결과</th><th>처리 시간 (ms)</th><th>오류</th></tr></thead><tbody data-activity-body>${auditRows}</tbody></table></div></div><script src="/assets/activity.js" defer></script>`, 'wide');
+<div class="section" id="activity" ${stats.arcAvailable!==undefined?'data-audit-snapshot="1"':''} data-activity-stream="/api/activity/stream" data-activity-cursor="${activityCursor}"><div class="section-head"><div><h2>최근 MCP 호출</h2><p>등록된 기기의 최근 활동입니다.</p>${stats.arcAvailable!==undefined?'<p data-arc-audit-status class="muted">'+(stats.arcAvailable?'ARC 기록 연동 중':'ARC 감사 기록을 불러오지 못했습니다.')+'</p>':''}</div></div><p data-live-status class="muted" aria-live="polite">실시간 연결 준비 중</p><div class="panel table-wrap"><table><thead><tr><th>시각</th><th>기기</th><th>도구</th><th>결과</th><th>처리 시간 (ms)</th><th>오류</th></tr></thead><tbody data-activity-body>${auditRows}</tbody></table></div></div><script src="/assets/activity.js" defer></script>`, 'wide');
 }
 
 export interface ConnectionLinkView { id: string; name: string; mode: 'read' | 'full'; created_at: number; expires_at: number }

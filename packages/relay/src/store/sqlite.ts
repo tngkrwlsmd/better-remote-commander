@@ -254,6 +254,10 @@ export class SqliteStore {
     try{const db=new DatabaseSync(path,{readOnly:true,timeout:100});try{return fn(db);}finally{db.close();}}
     catch{return;}
   }
+  arcAuditStamp(userId:string):string {
+    const row=this.readArcAudit(db=>db.prepare("SELECT COUNT(*) n,COALESCE(MAX(id),0) last,SUM(CASE WHEN error='execution_pending_or_unknown' THEN 1 ELSE 0 END) pending,SUM(ok) ok,SUM(CASE WHEN ts>? THEN 1 ELSE 0 END) recent FROM audit WHERE user_id=? AND ts>=?").get(Date.now()-DAY_MS,userId,Date.now()-7*DAY_MS));
+    return row?JSON.stringify(row):'unavailable';
+  }
   recentAudit(userId: string, limit = 100): AuditRow[] {
     const rows=this.db.prepare('SELECT * FROM audit WHERE user_id = ? ORDER BY ts DESC,id DESC LIMIT ?').all(userId, limit) as unknown as AuditRow[];
     const arc=this.readArcAudit(db=>db.prepare('SELECT -id AS id,ts,user_id,device_id,client,tool,NULL AS args_hash,ok,ms,error FROM audit WHERE user_id=? AND ts>=? ORDER BY ts DESC,id DESC LIMIT ?').all(userId,Date.now()-7*DAY_MS,limit) as unknown as AuditRow[])??[];

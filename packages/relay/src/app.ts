@@ -550,8 +550,22 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const cursor = Number(rawCursor);
     if (!Number.isSafeInteger(cursor) || cursor > store.activityState(userId).latestId)
       return res.status(400).type('text/plain').send('Invalid event cursor');
-    if (!activityStreams.subscribe(userId,res,cursor,() => currentUser(req) === userId))
+    if (!activityStreams.subscribe(userId,res,cursor,() => currentUser(req) === userId,req.query.audit==="1"&&!!process.env.BRC_ARC_AUDIT_DB))
       return res.status(429).setHeader('Retry-After','30').type('text/plain').send('Too many activity streams');
+  });
+
+  const auditViews=(userId:string):adminPages.AuditView[]=>{
+    const names = new Map(store.listDevices(userId).map((d) => [d.device_id, d.name]));
+    if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arc_reverse_devices'").get())for(const d of store.db.prepare("SELECT device_id,name FROM arc_reverse_devices WHERE user_id=?").all(userId) as {device_id:string;name:string}[])names.set("arc:"+d.device_id,"ARC · "+d.name);
+    return store.recentAudit(userId, 100).map((a) => ({ ts: a.ts, device: names.get(a.device_id ?? '') ?? (a.device_id ?? '?').slice(0, 8), client: a.client, tool: a.tool, ok: a.ok, ms: a.ms, error: a.error }));
+  };
+  app.get('/api/activity/audit',limit('activity_audit',60,240,true),(req,res)=>{
+    const userId=currentUser(req);
+    if(!userId)return res.sendStatus(401);
+    const origin=req.get('origin'),site=req.get('sec-fetch-site');
+    if(site==='cross-site'||site==='same-site'||(origin&&origin!==publicUrl.origin))return res.sendStatus(403);
+    res.setHeader('Cache-Control','no-store');
+    return res.json({rows:adminPages.renderAuditRows(auditViews(userId)),stats:store.auditStats(userId)});
   });
 
   /* ---------- admin dashboard ---------- */
@@ -559,9 +573,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const userId = currentUser(req)!;
     const online = new Set(hub.list(userId).map((d) => d.deviceId));
     const devices = store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id) }));
-    const names = new Map(devices.map((d) => [d.device_id, d.name]));
-    if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arc_reverse_devices'").get())for(const d of store.db.prepare("SELECT device_id,name FROM arc_reverse_devices WHERE user_id=?").all(userId) as {device_id:string;name:string}[])names.set("arc:"+d.device_id,"ARC · "+d.name);
-    const audit = store.recentAudit(userId, 100).map((a) => ({ ts: a.ts, device: names.get(a.device_id ?? '') ?? (a.device_id ?? '?').slice(0, 8), client: a.client, tool: a.tool, ok: a.ok, ms: a.ms, error: a.error }));
+    const audit = auditViews(userId);
     res.type('html').send(adminPages.adminPage(cfg.publicUrl, devices, audit, store.auditStats(userId), pluginUi.adminSections(req, userId), pluginUi.flash(req), usageSection(store, userId), store.activityState(userId).latestId));
   });
   app.post('/brc/device', requireLogin, requireCsrf, (req, res) => {

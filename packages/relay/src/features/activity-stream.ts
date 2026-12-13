@@ -28,7 +28,7 @@ export class ActivityStreams {
     this.stopListening = store.onActivity((event) => this.broadcast(event));
   }
 
-  subscribe(userId: string, response: Response, afterId: number, authorized: () => boolean): boolean {
+  subscribe(userId: string, response: Response, afterId: number, authorized: () => boolean, watchArc = false): boolean {
     const existing = this.clients.get(userId);
     if (this.total >= MAX_GLOBAL || (existing?.size ?? 0) >= MAX_PER_USER) return false;
 
@@ -63,14 +63,23 @@ export class ActivityStreams {
     }
     for (const event of replay) if (!this.send(subscriber,event)) return true;
 
+    let arcStamp:string|undefined;let ticks=0;
+    const refreshArc=()=>{
+      if(!watchArc)return true;
+      const stamp=this.store.arcAuditStamp(userId);
+      if(stamp===arcStamp)return true;
+      arcStamp=stamp;
+      return this.write(subscriber,"event: audit_refresh\ndata: {}\n\n");
+    };
+    if(!refreshArc()){this.remove(subscriber,false,true);return true;}
     subscriber.heartbeat = setInterval(() => {
       if (!subscriber.authorized()) {
         this.writeControl(subscriber,'auth_expired',{});
         this.remove(subscriber,true);
         return;
       }
-      if (!this.write(subscriber,': keep-alive\n\n')) this.remove(subscriber,false,true);
-    },25_000);
+      if (!refreshArc() || ((!watchArc||++ticks%5===0) && !this.write(subscriber,': keep-alive\n\n'))) this.remove(subscriber,false,true);
+    },watchArc?5000:25_000);
     subscriber.heartbeat.unref?.();
     return true;
   }
