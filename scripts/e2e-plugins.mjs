@@ -34,7 +34,7 @@ step('registry text is escaped', html.includes('&lt;script&gt;alert(&quot;xss&qu
 step('Docker entry shown as not supported', /data-name="io.example\/echo-docker"[\s\S]*?not supported \(Docker\)/.test(html));
 step('unpinned npm version not installable', /data-name="io.example\/echo-latest"[\s\S]*?no exact package version/.test(html));
 html = await page('/admin/marketplace/install?name=io.example%2Fecho-remote', cookie);
-step('install form collects URL variable + secret header', /name="in_var_tenant"/.test(html) && /name="in_header_Authorization" type="password"/.test(html));
+step('install form collects URL variable + secret header', /name="in_var_tenant"/.test(html) && /<input\b[^>]*name="in_header_Authorization"[^>]*type="password"[^>]*>/.test(html));
 
 // --- security: csrf, login required
 r = await post('/admin/plugins/action', { device_id: deviceId, plugin_id: 'x', action: 'disable' }, cookie);
@@ -45,8 +45,8 @@ step('POST without session -> login redirect', r.status === 302 && /\/auth\/logi
 // --- custom command install via plugin_admin
 r = await post('/admin/plugins/install', { csrf, source: 'custom', custom_type: 'command', custom_spec: cmdLine, plugin_id: 'echo-e2e', name: 'Echo e2e', xenv_name_1: 'ECHO_SECRET', xenv_value_1: SECRET, device_id: deviceId }, cookie);
 const installHtml = await r.text();
-step('custom command install', r.status === 200 && /installed/.test(installHtml) && !/Not installed/.test(installHtml), installHtml.match(/<li>.*?<\/li>/)?.[0]);
-html = await waitFor(async () => { const h = await page('/admin', cookie); return /installed/.test(pluginBlock(h, 'echo-e2e')) ? h : null; });
+step('custom command install', r.status === 200 && /<span class="ok">설치됨<\/span>/.test(installHtml) && !/<span class="err">/.test(installHtml), installHtml.match(/<li>.*?<\/li>/)?.[0]);
+html = await waitFor(async () => { const h = await page('/admin', cookie); return /설치됨/.test(pluginBlock(h, 'echo-e2e')) ? h : null; });
 step('plugin visible in /admin as installed', !!html);
 step('env key shown, value never rendered', !!html && /set_ECHO_SECRET/.test(html) && !html.includes(SECRET));
 

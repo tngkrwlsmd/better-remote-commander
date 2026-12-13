@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 process.env.BRC_HOME = mkdtempSync(path.join(realpathSync.native(tmpdir()), 'brc-jobs-'));
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const { callTool, listTools } = await import('../dist/dispatcher.js');
-const { handleRunParallel } = await import('../dist/tools/jobs.js');
+const { handleRunParallel, setJobToolExecutor } = await import('../dist/tools/jobs.js');
 const out = (r) => r.content.map((c) => c.text ?? '').join('\n');
 const sleepCmd = (ms, msg = 'done') => `node -e "setTimeout(()=>console.log('${msg}'),${ms})"`;
 
@@ -24,7 +24,7 @@ test('job tools are registered', () => {
 // (CI runners can be slow to start processes).
 const stampCmd = (ms, tag) => `node -e "console.log('${tag}S'+Date.now());setTimeout(()=>console.log('${tag}E'+Date.now()),${ms})"`;
 
-test('run_parallel runs calls concurrently and keeps input order', async () => {
+test('run_parallel serializes mutating commands and keeps input order', async () => {
   const r = await handleRunParallel({ calls: [
     { command: stampCmd(1500, 'A'), label: 'A' },
     { command: stampCmd(1500, 'B'), label: 'B' },
@@ -35,10 +35,30 @@ test('run_parallel runs calls concurrently and keeps input order', async () => {
   const stamp = (k) => Number(text.match(new RegExp(`${k}(\\d{13})`))?.[1]);
   const [aS, aE, bS, bE] = ['AS', 'AE', 'BS', 'BE'].map(stamp);
   assert.ok([aS, aE, bS, bE].every(Number.isFinite), `timestamps missing:\n${text}`);
-  assert.ok(aS < bE && bS < aE, `A [${aS}-${aE}] and B [${bS}-${bE}] should overlap`);
+  assert.ok(aE <= bS || bE <= aS, `Mutating commands must not overlap: A [${aS}-${aE}] B [${bS}-${bE}]`);
   assert.match(text, /4\/4 done, 1 failed/);
   assert.ok(text.indexOf('=== A') < text.indexOf('=== B') && text.indexOf('=== B') < text.indexOf('=== bad'));
   assert.match(text, /=== bad -> FAILED/);
+});
+
+test('run_parallel runs read-only jobs concurrently and preserves order', async () => {
+  let active = 0, peak = 0;
+  setJobToolExecutor(async (_tool, args) => {
+    active++; peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    active--;
+    return {content:[{type:'text',text:String(args.marker)}]};
+  });
+  try {
+    const r = await handleRunParallel({calls:[
+      {tool:'read_files', args:{marker:'reader-A'}, label:'reader-A'},
+      {tool:'read_files', args:{marker:'reader-B'}, label:'reader-B'}
+    ]});
+    assert.equal(peak, 2);
+    const result = out(r);
+    assert.match(result,/2\/2 done\./);
+    assert.ok(result.indexOf('=== reader-A') < result.indexOf('=== reader-B'));
+  } finally { setJobToolExecutor(callTool); }
 });
 
 test('run_parallel hands unfinished calls over to background jobs', async () => {

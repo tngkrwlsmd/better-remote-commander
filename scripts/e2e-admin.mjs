@@ -14,21 +14,29 @@ let html = await r.text();
 const deviceId = html.match(/name="device_id" value="([^"]+)"/)?.[1];
 const csrf = html.match(/name="csrf" value="([^"]+)"/)?.[1];
 step('admin forms carry a csrf token', !!csrf);
-step('admin page', r.status === 200 && !!deviceId && /Recent MCP calls/.test(html), `device=${deviceId}`);
+step('admin page', r.status === 200 && !!deviceId && /id="activity"/.test(html) && /최근 MCP 호출/.test(html), `device=${deviceId}`);
 r = await post('/admin/device', { device_id: deviceId, action: 'pause' }, cookie);
 step('POST without csrf token is refused', r.status === 403, `status ${r.status}`);
 
 r = await post('/admin/device', { csrf, device_id: deviceId, action: 'pause' }, cookie);
 html = await (await fetch(`${base}/admin`, { headers: { cookie } })).text();
-step('pause device', r.status === 302 && /paused/i.test(html));
+step('pause device', r.status === 302 && /일시 중지/.test(html) && /name="action" value="resume"/.test(html));
 
 const meta = await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json();
 const reg = await (await fetch(`${base}/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_name: 'admin-test', redirect_uris: ['https://x/cb'], token_endpoint_auth_method: 'none' }) })).json();
 const { createHash, randomBytes } = await import('node:crypto');
 const v = randomBytes(32).toString('base64url'); const ch = createHash('sha256').update(v).digest('base64url');
-r = await fetch(`${base}/authorize?response_type=code&client_id=${reg.client_id}&redirect_uri=https%3A%2F%2Fx%2Fcb&code_challenge=${ch}&code_challenge_method=S256&scope=mcp:tools`, { redirect: 'manual', headers: { cookie } });
-const pending = (await r.text()).match(/name="pending" value="([^"]+)"/)[1];
-r = await post('/auth/consent', { pending, decision: 'allow' }, cookie);
+r = await fetch(`${base}/authorize?response_type=code&client_id=${reg.client_id}&redirect_uri=https%3A%2F%2Fx%2Fcb&code_challenge=${ch}&code_challenge_method=S256&scope=mcp:tools&resource=${encodeURIComponent(base+'/mcp')}`, { redirect: 'manual', headers: { cookie } });
+if(r.status===302){
+  const location=r.headers.get('location')??'';
+  if(!location.startsWith('/auth/consent?pending='))throw Error('Unexpected authorize redirect: '+location.split('?')[0]);
+  r=await fetch(base+location,{headers:{cookie},redirect:'manual'});
+}
+if(r.status!==200)throw Error('Consent page HTTP '+r.status);
+const consentHtml = await r.text();
+const pending = consentHtml.match(/name="pending" value="([^"]+)"/)[1];
+const consentCsrf = consentHtml.match(/name="csrf" value="([^"]+)"/)[1];
+r = await post('/auth/consent', { pending, decision: 'allow', csrf: consentCsrf }, cookie);
 const code = new URL(r.headers.get('location')).searchParams.get('code');
 const tok = await (await fetch(`${base}/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form({ grant_type: 'authorization_code', code, code_verifier: v, client_id: reg.client_id, redirect_uri: 'https://x/cb' }) })).json();
 const H = { authorization: `Bearer ${tok.access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' };

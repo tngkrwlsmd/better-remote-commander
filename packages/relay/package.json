@@ -12,7 +12,7 @@
                   "dist"
               ],
     "scripts":  {
-                    "build":  "tsc -p tsconfig.json",
+                    "build":  "tsc -p tsconfig.json && node -e \"require('node:fs').cpSync('src/release','dist/release',{recursive:true})\"",
                     "start":  "node dist/cli.js",
                     "dev":  "tsc -p tsconfig.json --watch"
                 },

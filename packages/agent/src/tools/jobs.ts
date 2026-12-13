@@ -234,7 +234,8 @@ async function execStep(step: Step, signal: AbortSignal, remainingMs: number): P
 async function runJob(job: Job): Promise<void> {
   if (job.status !== 'queued') return;
   job.status = 'running';
-  job.startedAt = Date.now();
+  const startedAt = Date.now();
+  job.startedAt = startedAt;
   const signal = job.abort!.signal;
   const timer = setTimeout(() => { job.timedOut = true; job.abort!.abort(); }, job.timeoutMs);
   let anyFailed = false;
@@ -247,7 +248,7 @@ async function runJob(job: Job): Promise<void> {
         const t0 = Date.now();
         let res: ServerResult;
         try {
-          const deadline = job.startedAt + job.timeoutMs;
+          const deadline = startedAt + job.timeoutMs;
           const { client, remote } = job.context ?? { client: null, remote: false };
           res = await withCallContext({ id: job.id + ':' + i, client, remote, signal, deadline, depth: 1 },
             () => execStep(step, signal, Math.max(1, deadline - t0)));

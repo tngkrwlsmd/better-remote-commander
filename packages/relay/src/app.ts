@@ -296,10 +296,8 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   });
 
   app.get('/', (req, res) => {
-    const userId = currentUser(req);
-    const online = new Set(hub.list(userId ?? undefined).map((d) => d.deviceId));
-    const devices = userId ? store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id) })) : [];
-    res.type('html').send(pages.homePage(cfg.publicUrl, !!userId, devices));
+    if (currentUser(req)) return res.redirect('/admin');
+    res.type('html').send(pages.homePage(cfg.publicUrl, false, []));
   });
 
   // Public liveness only; operational details stay behind authenticated interfaces.

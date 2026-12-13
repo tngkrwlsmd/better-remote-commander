@@ -128,8 +128,14 @@ test('live pages render with expected status, csrf fields and no external URLs',
   const anon = await fetch(base + '/auth/login?returnTo=/admin');
   assert.equal(anon.status, 200);
   commonChecks('login (live)', await anon.text());
+  const landing = await fetch(base + '/');
+  assert.match(await landing.text(), /href="\/auth\/login\?returnTo=\/admin"/);
   const login = await post('/auth/login', { username: 'admin', password: 'pw', returnTo: '/admin' });
+  assert.equal(login.headers.get('location'), '/admin');
   const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0];
+  const root = await fetch(base + '/', { headers: { cookie }, redirect: 'manual' });
+  assert.equal(root.status, 302);
+  assert.equal(root.headers.get('location'), '/admin');
   const user = relay.store.getUserByName('admin');
   relay.store.issueDeviceToken('dev"<x>', user.id, XSS, 'linux');
   const get = (p) => fetch(base + p, { headers: { cookie } });

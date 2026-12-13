@@ -3,6 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Transform } from 'node:stream';
 import { pathToFileURL } from 'node:url';
+import { readFileSync } from 'node:fs';
+import { createArcMultiplexer } from './multiplexer.mjs';
 import { createDatabaseResolver,loadKey,validDeviceId } from './resolver.mjs';
 
 const SCOPE = 'mcp:tools';
@@ -35,7 +37,7 @@ export function verifyToken(dbPath,audience,auth,now=Date.now()) {
 
 export function createUnifiedGateway({
   dbPath, publicBase, resolveBackend, maxConnections=128, maxSessions=4096,
-  perUserSessions=64, sessionTtlMs=24*60*60*1000, clock=Date.now
+  perUserSessions=64, sessionTtlMs=24*60*60*1000, clock=Date.now, multiplex
 }) {
   const base = new URL(publicBase).origin;
   if (typeof resolveBackend!=='function') throw new Error('missing resolver');
@@ -63,6 +65,10 @@ export function createUnifiedGateway({
     if(route.metadataOnly) {
       if(req.method!=='GET') return json(res,405,{error:'method_not_allowed'},{Allow:'GET'});
       return json(res,200,{resource:route.audience,authorization_servers:[base],scopes_supported:[SCOPE],resource_name:route.name});
+    }
+    if(multiplex && route.resourcePath==='/arc/mcp') {
+      void multiplex(req,res,route).catch(()=>{if(!res.headersSent)json(res,500,{error:'gateway_error'});else res.destroy();});
+      return;
     }
     if(!['GET','POST','DELETE'].includes(req.method??'')) return json(res,405,{error:'method_not_allowed'},{Allow:'GET, POST, DELETE'});
     if(req.headers.origin && req.headers.origin!==base) return json(res,403,{error:'invalid_origin'});
@@ -165,8 +171,16 @@ if(import.meta.url===pathToFileURL(process.argv[1]??'').href){
     for(const row of db.prepare('SELECT g.user_id,g.resource_path,g.device_id FROM arc_device_grants g JOIN arc_devices d ON d.device_id=g.device_id AND d.user_id=g.user_id WHERE d.enabled=1').all())
       if(!resolveBackend(row.user_id,row.resource_path,row.device_id))throw Error('invalid ARC grant');
   } finally {db.close();}
+  const catalog=JSON.parse(readFileSync(new URL('./android-tools.json',import.meta.url),'utf8'));
+  const listDevices=(userId,path)=>{
+    const d=new DatabaseSync(dbPath,{readOnly:true,timeout:1000});
+    try{return d.prepare('SELECT d.device_id,d.name FROM arc_devices d JOIN arc_device_grants g ON d.device_id=g.device_id AND d.user_id=g.user_id WHERE g.user_id=? AND g.resource_path=? AND d.enabled=1 ORDER BY d.name').all(userId,path);}
+    finally{d.close();}
+  };
+  const multiplex=createArcMultiplexer({catalog,listDevices,resolveBackend,verify:(audience,auth,now)=>verifyToken(dbPath,audience,auth,now)});
   createUnifiedGateway({
     dbPath,
+    multiplex,
     publicBase:'https://relay.example.invalid',
     resolveBackend
   }).listen(port,'127.0.0.1',()=>console.log('Unified ARC gateway listening on loopback:'+port));

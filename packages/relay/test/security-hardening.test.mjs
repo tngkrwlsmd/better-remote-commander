@@ -74,11 +74,21 @@ test('real relay: MFA enrollment, old session invalidation, recovery, CSRF, CSP,
   const mcp=await fetch(base+'/mcp',{method:'POST',headers:{authorization:'Bearer '+apiKey,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'fixture',version:'1'}}})});
   assert.equal(mcp.status,200);assert.match(await mcp.text(),/"result"/);
   const wurl=base.replace('http','ws')+'/ws';
-  assert.equal(await new Promise((resolve,reject)=>{const w=new WebSocket(wurl+'?token='+deviceToken);w.on('unexpected-response',(_r,res)=>{res.resume();resolve(res.statusCode)});w.on('error',reject);w.on('open',()=>{w.terminate();reject(Error('URL token accepted'))})}),401);
+  assert.equal(await new Promise((resolve,reject)=>{const w=new WebSocket(wurl+'?token='+deviceToken);w.on('unexpected-response',(_r,res)=>{res.resume();resolve(res.statusCode)});w.on('error',reject);w.on('open',()=>{w.terminate();reject(Error('URL token accepted'))})}),400);
   ws=new WebSocket(wurl,{headers:{Authorization:'Bearer '+deviceToken}});await new Promise((r,j)=>{ws.once('open',r);ws.once('error',j)});
   const reg=await (await json('/register',{client_name:'fixture',redirect_uris:['https://example.invalid/cb'],token_endpoint_auth_method:'none'})).json();
-  const verifier=randomBytes(32).toString('base64url');const q=new URLSearchParams({response_type:'code',client_id:reg.client_id,redirect_uri:'https://example.invalid/cb',code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',scope:'mcp:tools'});
-  const page=await get('/authorize?'+q,active);assert.equal(page.status,200);
+  const verifier=randomBytes(32).toString('base64url');const q=new URLSearchParams({response_type:'code',client_id:reg.client_id,redirect_uri:'https://example.invalid/cb',code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',scope:'mcp:tools',resource:'http://127.0.0.1:3299/mcp'});
+  const missingResource=new URLSearchParams(q);missingResource.delete('resource');
+  const missing=await get('/authorize?'+missingResource,active);
+  assert.equal(missing.status,302);
+  assert.equal(new URL(missing.headers.get('location')).searchParams.get('error'),'invalid_request');
+  let page=await get('/authorize?'+q,active);
+  if(page.status===302){
+    const location=page.headers.get('location');
+    assert.match(location,/^\/auth\/consent\?pending=/);
+    page=await get(location,active);
+  }
+  assert.equal(page.status,200);
   const auth=await page.text(),pending=auth.match(/name="pending" value="([^"]+)"/)[1];assert.ok(csrf(auth));
   assert.equal((await post('/auth/consent',{pending,decision:'allow'},active)).status,403);
   const consent=await post('/auth/consent',{pending,decision:'allow',csrf:csrf(auth)},active);

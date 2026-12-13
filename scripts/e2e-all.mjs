@@ -36,7 +36,7 @@ function runScript(script, ...args) {
     let out = '';
     p.stdout.on('data', (d) => { out += d; });
     p.stderr.on('data', (d) => { out += d; });
-    p.on('close', () => resolve(out));
+    p.on('close', (code, signal) => resolve({out,code,signal}));
   });
 }
 
@@ -60,10 +60,10 @@ try {
   const extraArgs = { 'scripts/e2e-plugins.mjs': [path.join(scratch, 'relay.sqlite')] };
   for (const s of ['scripts/e2e-oauth.mjs', 'scripts/e2e-plugins.mjs', 'scripts/e2e-admin.mjs']) {
     console.log(`== ${s}`);
-    const out = await runScript(s, base, 'admin', pass, ...(extraArgs[s] ?? []));
+    const {out,code,signal} = await runScript(s, base, 'admin', pass, ...(extraArgs[s] ?? []));
     process.stdout.write(out.split('\n').filter((l) => /^(PASS|FAIL)/.test(l)).map((l) => '  ' + l.slice(0, 110)).join('\n') + '\n');
     const f = (out.match(/^FAIL/gm) ?? []).length;
-    if (f || !/^PASS/m.test(out)) { failed += f || 1; if (!/^PASS/m.test(out)) console.log('  (suite crashed)\n' + out.slice(-600)); }
+    if (f || code !== 0 || signal || !/^PASS/m.test(out)) { failed += f || 1; if (code !== 0 || signal || !/^PASS/m.test(out)) console.log('  (suite crashed)\n' + out.slice(-600)); }
   }
 } catch (e) {
   failed++;

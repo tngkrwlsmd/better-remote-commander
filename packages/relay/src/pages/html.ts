@@ -57,7 +57,7 @@ export function layout(title: string, body: string, kind: PageKind = 'narrow', l
 }
 
 export function loginPage(returnTo: string, error?: string, mfa = false): string {
-  return layout('로그인', `<h1>로그인</h1><p>등록된 기기와 연결을 관리하려면 로그인하세요.</p><p class="muted">계정이나 인증 앱에 접근할 수 없다면 릴레이 관리자에게 문의하세요.</p>
+  return layout('로그인', `<h1>로그인</h1><p class="muted">계정이나 인증 앱에 접근할 수 없다면 릴레이 관리자에게 문의하세요.</p>
 ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
 <form method="post" action="/auth/login"><input type="hidden" name="returnTo" value="${esc(returnTo)}">
 <label for="login-user">사용자 이름</label><input id="login-user" name="username" autocomplete="username" required autofocus>
@@ -97,8 +97,7 @@ export function messagePage(title: string, text: string, ok = true): string {
 
 export function homePage(publicUrl: string, loggedIn: boolean, devices: { device_id: string; name: string; platform: string | null; online: boolean; paused: number }[]): string {
   if (!loggedIn) {
-    return layout('Relay', `<h1>BRC 릴레이</h1><p>등록한 Windows 및 Linux 컴퓨터를 AI 클라이언트에서 원격으로 관리하는 비공개 연결 서비스입니다.</p><h2>처음 사용하는 경우</h2><ol><li>관리자 계정으로 로그인합니다.</li><li>기기 등록에서 설치 파일과 운영체제별 안내를 확인합니다.</li><li>AI 클라이언트에서 MCP 연결을 추가하고 권한을 승인합니다.</li></ol><p>MCP 연결 주소: <code id="public-mcp">${esc(publicUrl)}/mcp</code></p><button type="button" class="secondary" data-copy="public-mcp">주소 복사</button>
-<div class="row"><a class="btn primary" href="/auth/login?returnTo=/">로그인</a></div>`, 'auth');
+    return layout('Relay', `<div class="row"><a class="btn primary" href="/auth/login?returnTo=/admin">로그인</a></div>`, 'auth');
   }
   const cards = devices.length
     ? `<div class="device-grid">${devices.map((d) => `<div class="device"><div class="device-top"><div><h3><code>${esc(d.name)}</code></h3><p>${esc(d.platform ?? '알 수 없는 플랫폼')}</p></div>${d.online ? '<span class="pill ok"><span class="dot"></span>온라인</span>' : '<span class="pill muted"><span class="dot"></span>오프라인</span>'}</div>${d.paused ? '<p><span class="pill err">일시 중지</span></p>' : ''}</div>`).join('')}</div>`
