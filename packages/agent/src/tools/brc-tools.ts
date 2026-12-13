@@ -185,7 +185,7 @@ export async function runCommandCore(
   type SpawnCfg = { executable: string; args: string[]; useShellOption?: string | boolean; windowsVerbatim?: boolean };
   type Outcome = {
     exitCode: number | null; signal: NodeJS.Signals | null; spawnError?: Error; spawnThrew?: boolean;
-    timedOut: boolean; cancelled: boolean; out: string; err: string; ms: number; truncated:boolean;
+    timedOut: boolean; cancelled: boolean; out: string; err: string; ms: number; truncated:boolean; completionUnconfirmed?: boolean;
   };
 
   // Spawn once and collect capped output. Never rejects.
@@ -216,35 +216,65 @@ export async function runCommandCore(
 
     let timedOut = false;
     let cancelled = false;
-    const abort = () => { cancelled = true; killTree(child.pid); };
-    abortSignal?.addEventListener('abort', abort, {once:true});
-    if (abortSignal?.aborted) abort();
     let settled = false;
-    const timer = setTimeout(() => { timedOut = true; killTree(child.pid); }, timeoutMs);
-    const onAbort = () => { cancelled = true; killTree(child.pid); };
-    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    let stopping = false;
+    let exited = false;
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
+    let fallback: NodeJS.Timeout | undefined;
+    // Descendants may inherit stdout/stderr even after their parent exits.
+    // Bound both output draining and process termination, never report an
+    // uncertain outcome as success, and never retry such a command.
+    const finish = (code: number | null, signal: NodeJS.Signals | null, spawnError?: Error, incomplete = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(fallback);
+      abortSignal?.removeEventListener('abort', abort);
+      opts.signal?.removeEventListener('abort', onAbort);
+      if (incomplete) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+      }
+      done({ exitCode: code, signal, spawnError, timedOut, cancelled,
+        ...(incomplete ? { truncated: true, completionUnconfirmed: true } : {}) });
+    };
+    const boundCompletion = () => {
+      if (settled || fallback) return;
+      fallback = setTimeout(() => finish(exitCode, exitSignal, undefined, true), 2000);
+    };
+    const stop = () => {
+      if (settled || stopping) return;
+      stopping = true;
+      // taskkill cannot safely target an exited parent's PID on Windows.
+      if (!exited || !isWindows) killTree(child.pid);
+      boundCompletion();
+    };
+    const abort = () => { if (!timedOut) cancelled = true; stop(); };
+    const onAbort = abort;
+    const timer = setTimeout(() => { if (!cancelled) timedOut = true; stop(); }, timeoutMs);
 
     child.stdout?.setEncoding('utf8');
     child.stderr?.setEncoding('utf8');
     child.stdout?.on('data', (d: string) => stdout.push(d));
     child.stderr?.on('data', (d: string) => stderr.push(d));
-
-    const finish = (exitCode: number | null, signal: NodeJS.Signals | null, spawnError?: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      abortSignal?.removeEventListener('abort', abort);
-      opts.signal?.removeEventListener('abort', onAbort);
-      done({ exitCode, signal, spawnError, timedOut, cancelled });
-    };
-
     child.on('error', (e) => finish(null, null, e));
+    child.on('exit', (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+      boundCompletion();
+    });
     child.on('close', (code, signal) => finish(code, signal));
+    abortSignal?.addEventListener('abort', abort, { once: true });
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    if (abortSignal?.aborted || opts.signal?.aborted) abort();
   });
 
   const format = (r: Outcome, note?: string): ServerResult => {
     const {exitCode,signal,cancelled,timedOut} = r;
-    const failed = cancelled || timedOut || exitCode !== 0;
+    const failed = cancelled || timedOut || !!r.completionUnconfirmed || exitCode !== 0;
     const status = cancelled ? 'CANCELLED'
       : timedOut ? 'TIMEOUT after '+timeoutMs+'ms'
       : 'exit code '+(exitCode===null?'null':exitCode)+(signal?' (signal '+signal+')':'');
@@ -258,7 +288,10 @@ export async function runCommandCore(
           ' chars; limited to '+maxOutputChars+' to protect the MCP response.\n':'')+
       (r.truncated?'[OUTPUT TRUNCATED: command completed or stopped, but some logs were omitted. Request narrower diagnostic output; do not treat this as the full log.]\n':'');
     let cause='',suggestion='';
-    if(cancelled) {
+    if(r.completionUnconfirmed) {
+      cause='Process completion or output closure could not be confirmed; descendants may still be running.';
+      suggestion='Inspect process and filesystem state before retrying. Partial output is preserved; no automatic retry.';
+    } else if(cancelled) {
       cause='Request was cancelled; the child process tree was signaled for termination.';
       suggestion='Inspect filesystem/job state before replaying any mutation. If appropriate, start a fresh read-only diagnostic command.';
     } else if(timedOut) {
@@ -288,22 +321,22 @@ export async function runCommandCore(
       (r.out?'\n--- stdout ---\n'+r.out.trimEnd()+'\n':'\n(no stdout)\n')+
       (r.err?'\n--- stderr ---\n'+r.err.trimEnd()+'\n':'')+
       (failed?'\nDIAGNOSIS: '+cause+'\nNEXT ACTION: '+suggestion+'\n':'');
-    const code=cancelled?'CANCELLED':timedOut?'TIMEOUT':'COMMAND_FAILED';
+    const code=cancelled?'CANCELLED':timedOut?'TIMEOUT':r.completionUnconfirmed?'COMPLETION_UNCONFIRMED':'COMMAND_FAILED';
     return {
       // A completed process with a non-zero exit is NOT an MCP error (historical behaviour; jobs opt in via failOnNonZero).
       // A killed process (timeout/cancel) is incomplete work and is always an error.
-      ...text(body, cancelled || timedOut || (failed && !!opts.failOnNonZero)),
+      ...text(body, cancelled || timedOut || !!r.completionUnconfirmed || (failed && !!opts.failOnNonZero)),
       structuredContent:{
         exitCode,signal,durationMs:r.ms,timedOut,cancelled,commandExecuted:true,
         platform:process.platform,shell:shellPath,configuredShell,
         autoSelectedShell:shellDecision.changed,shellSelectionReason:shellDecision.reason??null,
         cwd:actualCwd,cwdProvided:!!cwd,raw:parsed.data.raw,
-        outputTruncated:r.truncated,maxOutputCharsApplied:maxOutputChars,
+        outputTruncated:r.truncated,completionUnconfirmed:!!r.completionUnconfirmed,maxOutputCharsApplied:maxOutputChars,
         executionMode:fast?.kind ?? 'shell',
         ...(failed?{
           commandFailed:true,
           // 'error' is only set when this call is reported as an MCP error (job steps); a plain failed command keeps the historical non-error result.
-          ...(cancelled||timedOut||opts.failOnNonZero?{error:{code,message:cause,retryable:false}}:{}),
+          ...(cancelled||timedOut||r.completionUnconfirmed||opts.failOnNonZero?{error:{code,message:cause,retryable:false}}:{}),
           recovery:{cause,suggestion,automaticRetry:false,repeatIdenticalCommand:false}
         }:{})
       },
@@ -320,7 +353,7 @@ export async function runCommandCore(
   const rtkPath = rtkArgs ? resolveRtk() : null;
   if (rtkArgs && rtkPath) {
     const r = await execOnce({ executable: rtkPath, args: rtkArgs }, rtkEnv(env));
-    if (!r.spawnError && !(r.exitCode !== null && isRtkUsageError(r.exitCode, r.err))) {
+    if (r.completionUnconfirmed || r.cancelled || r.timedOut || (!r.spawnError && !(r.exitCode !== null && isRtkUsageError(r.exitCode, r.err)))) {
       const a = annotateRtkOutput(r.out, r.err);
       return format({ ...r, out: a.stdout, err: a.stderr }, a.note);
     }

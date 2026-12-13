@@ -36,7 +36,7 @@ export function installService(extraArgs: string[], keepLog = false): string {
     const vbs = path.join(home(), 'start-agent.vbs');
     writeFileSync(cmdFile, `@echo off\r\ncd /d "${home()}"\r\n"${node}" ${args.map((a) => `"${a}"`).join(' ')} ${keepLog ? `>> "${logFile}" 2>&1` : '>nul 2>&1'}\r\nexit /b %errorlevel%\r\n`);
     // Propagate the child exit code so Task Scheduler can apply its restart-on-failure policy.
-    writeFileSync(vbs, `Set sh = CreateObject("WScript.Shell")\r\nrc = sh.Run "cmd /c ""${cmdFile}""", 0, True\r\nWScript.Quit rc\r\n`);
+    writeFileSync(vbs, `Set sh = CreateObject("WScript.Shell")\r\nrc = sh.Run("cmd /c ""${cmdFile}""", 0, True)\r\nWScript.Quit rc\r\n`);
     run('schtasks', ['/Create', '/F', '/TN', NAME, '/SC', 'ONLOGON', '/RL', 'LIMITED', '/TR', `wscript.exe "${vbs}"`]);
     const settings = "$s = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Set-ScheduledTask -TaskName 'brc-agent' -Settings $s | Out-Null";
     run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', settings]);
