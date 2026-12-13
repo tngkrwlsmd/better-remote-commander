@@ -24,6 +24,7 @@ test('unified gateway isolates OAuth audiences, verified identities, client IDs,
  const a=mint('A','client1','arc'), aNew=mint('A','client1','arc'), a2=mint('A','client2','arc'), b=mint('B','client1','arc'), e=mint('A','client1','arc-emulator'), eb=mint('B','client1','arc-emulator'), unknown=mint('C','client1','arc'), wrong=mint('A','client1','mcp'), badScope=mint('A','client1','arc','other'), revoked=mint('A','client1','arc','mcp:tools',1), expired=mint('A','client1','arc','mcp:tools',0,now-1), refresh=mint('A','client1','arc','mcp:tools',0,now+3600000,'refresh');
  db.close();
  const routes={phone:{},emulator:{}}, hits=[], servers=[];
+ let extra;
  let gate;
  try {
   for(const kind of ['phone','emulator'])for(const user of ['A','B']){
@@ -36,9 +37,10 @@ test('unified gateway isolates OAuth audiences, verified identities, client IDs,
     res.writeHead(200,headers);res.end('data: {"jsonrpc":"2.0","result":{}}\n\n');
    });
    servers.push(backend);
-   routes[kind][user]={host:'127.0.0.1',port:await listen(backend),token:'fixture-'+kind+'-'+user};
+   routes[kind][user]={deviceId:kind+'-'+user,host:'127.0.0.1',port:await listen(backend),token:'fixture-'+kind+'-'+user};
   }
-  gate=createUnifiedGateway({dbPath,publicBase:base,clock:()=>now,sessionTtlMs:60000,maxSessions:8,perUserSessions:4,resolvers:{phone:u=>routes.phone[u],emulator:u=>routes.emulator[u]}});
+  extra={...routes.phone.B,deviceId:'extra-A',token:'fixture-extra-A'};
+  gate=createUnifiedGateway({dbPath,publicBase:base,clock:()=>now,sessionTtlMs:60000,maxSessions:8,perUserSessions:4,resolveBackend:(u,path,id)=>{const kind=path==='/arc/mcp'?'phone':'emulator';const backend=routes[kind][u];if(kind==='phone'&&u==='A'&&id===extra.deviceId)return extra;return !id||id===backend?.deviceId?backend:null;}});
   const url='http://127.0.0.1:'+await listen(gate);
   async function request(path,token,method='GET',session,extra={}){
    const headers={...(token?{authorization:'Bearer '+token}:{}),...(session?{'mcp-session-id':session}:{}),...extra};
@@ -54,7 +56,7 @@ test('unified gateway isolates OAuth audiences, verified identities, client IDs,
   for(const [method,extra,status] of [['PUT',{},405],['GET',{origin:'https://untrusted.example'},403]]){
    const denied=await request('/arc/mcp',a,method,undefined,extra);assert.equal(denied.status,status);await denied.text();
   }
-  routes.phone.C={...routes.phone.A,token:''};
+  routes.phone.C={...routes.phone.A,deviceId:'phone-C',token:''};
   let unavailable=await request('/arc/mcp',unknown);assert.equal(unavailable.status,503);await unavailable.text();
   Object.defineProperty(routes.phone,'C',{get(){throw new Error('fixture missing credential')},configurable:true});
   unavailable=await request('/arc/mcp',unknown);assert.equal(unavailable.status,503);await unavailable.text();
@@ -63,12 +65,16 @@ test('unified gateway isolates OAuth audiences, verified identities, client IDs,
   let r=await request('/arc/mcp?probe=1',a,'POST');assert.equal(r.status,200);let id=r.headers.get('mcp-session-id');assert.ok(id);assert.notEqual(id,'same-upstream-id');assert.match(await r.text(),/data:/);
   assert.deepEqual(hits.at(-1),{kind:'phone',user:'A',method:'POST',url:'/mcp?probe=1',auth:'Bearer fixture-phone-A',session:undefined,last:undefined,version:undefined});
   let before=hits.length;
+  for(const [path,token,status] of [['/arc/mcp?device_id=phone-B',a,403],['/arc/mcp?device_id=emulator-A',a,403],['/arc/mcp?device_id=phone-A&device_id=phone-B',a,400],['/arc/mcp?device_id=phone-B',a,404]]){
+   const r=await request(path,token,'GET',status===404?id:undefined);assert.equal(r.status,status);await r.text();
+  }
+  assert.equal(hits.length,before);
   for(const [path,token,sess] of [['/arc/mcp',b,id],['/arc/mcp',a2,id],['/arc-emulator/mcp',e,id],['/arc/mcp',a,'same-upstream-id']]){
    r=await request(path,token,'GET',sess);assert.equal(r.status,404);await r.text();
   }
   assert.equal(hits.length,before);
-  r=await request('/arc/mcp',aNew,'GET',id,{'last-event-id':'event-1','mcp-protocol-version':'2025-03-26'});assert.equal(r.status,200);await r.text();
-  assert.equal(hits.at(-1).session,'same-upstream-id');assert.equal(hits.at(-1).last,'event-1');assert.equal(hits.at(-1).version,'2025-03-26');
+  r=await request('/arc/mcp?device_id=phone-A',aNew,'GET',id,{'last-event-id':'event-1','mcp-protocol-version':'2025-03-26'});assert.equal(r.status,200);await r.text();
+  assert.equal(hits.at(-1).url,'/mcp');assert.equal(hits.at(-1).session,'same-upstream-id');assert.equal(hits.at(-1).last,'event-1');assert.equal(hits.at(-1).version,'2025-03-26');
   for(const [path,token,kind,user] of [['/arc/mcp',b,'phone','B'],['/arc-emulator/mcp',e,'emulator','A'],['/arc-emulator/mcp',eb,'emulator','B']]){
    r=await request(path,token,'POST');assert.equal(r.status,200);assert.notEqual(r.headers.get('mcp-session-id'),id);await r.text();assert.equal(hits.at(-1).kind,kind);assert.equal(hits.at(-1).user,user);
   }
@@ -82,5 +88,10 @@ test('unified gateway isolates OAuth audiences, verified identities, client IDs,
   for(let i=0;i<3;i++){r=await request('/arc/mcp',a,'POST');assert.equal(r.status,200);assert.ok(r.headers.get('mcp-session-id'));await r.text();}
   r=await request('/arc/mcp',a,'POST');assert.equal(r.status,503);assert.equal((await r.json()).error,'session_capacity_exceeded');
   r=await request('/arc/mcp',b,'POST');assert.equal(r.status,200);await r.text();
+  now+=60001;
+  r=await request('/arc/mcp?device_id=extra-A&probe=2',a,'POST');assert.equal(r.status,200);const extraId=r.headers.get('mcp-session-id');await r.text();
+  assert.equal(hits.at(-1).auth,'Bearer fixture-extra-A');assert.equal(hits.at(-1).url,'/mcp?probe=2');
+  r=await request('/arc/mcp',a,'GET',extraId);assert.equal(r.status,200);await r.text();assert.equal(hits.at(-1).auth,'Bearer fixture-extra-A');
+  r=await request('/arc/mcp?device_id=phone-A',a,'GET',extraId);assert.equal(r.status,404);await r.text();
  }finally{if(gate)await close(gate);await Promise.all(servers.map(close));rmSync(dir,{recursive:true,force:true});}
 });

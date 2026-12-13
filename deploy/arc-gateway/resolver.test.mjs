@@ -1,23 +1,81 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
+import {randomBytes} from 'node:crypto';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {createRegistryResolver} from './resolver.mjs';
-test('registry maps owners, refuses unknown, duplicate routes and non-tailnet IPs',()=>{
- const dir=mkdtempSync(join(tmpdir(),'registry-'));
- try {
+import {createDatabaseResolver,sealToken} from './resolver.mjs';
+import {migrate} from './migrate.mjs';
+import {manage} from './manage.mjs';
+
+test('migration preserves credentials, grants and ownership; resolver enforces encryption and device access',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'arc-db-test-'));
+ const key=randomBytes(32),path=join(dir,'relay.sqlite');
+ const db=new DatabaseSync(path);
+ try{
+  db.exec("PRAGMA foreign_keys=ON; CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('A'),('B');");
   const a={userId:'A',host:'100.64.0.1',port:8080,tokenFile:'a.token'};
   const b={userId:'B',host:'100.64.0.2',port:8080,tokenFile:'b.token'};
-  writeFileSync(join(dir,'a.token'),'test-a'); writeFileSync(join(dir,'b.token'),'test-b');
-  const write=x=>writeFileSync(join(dir,'routes.json'),JSON.stringify(x));
-  const resolve=createRegistryResolver(dir);
-  write([a,b]); assert.deepEqual(resolve('A'),{host:a.host,port:a.port,token:'test-a'});
-  assert.deepEqual(resolve('B'),{host:b.host,port:b.port,token:'test-b'});
-  assert.equal(resolve('C'),null);
-  for(const bad of [[a,{...b,host:a.host}],[a,{...b,userId:'A'}],[a,{...b,tokenFile:a.tokenFile}],[{...a,host:'127.0.0.1'}],[{...a,tokenFile:'../x.token'}]]) {
-   write(bad); assert.throws(()=>resolve('A'));
-  }
-  write([{...a,tokenFile:'missing.token'}]);assert.throws(()=>resolve('A'));
- } finally {rmSync(dir,{recursive:true,force:true})}
+  const e={userId:'A',host:'100.64.0.3',port:18081,tokenFile:'e.token'};
+  for(const name of ['phone','emulator'])mkdirSync(join(dir,name));
+  const phone=join(dir,'phone'),emulator=join(dir,'emulator');
+  writeFileSync(join(phone,'a.token'),'secret-fixture-a');
+  writeFileSync(join(phone,'b.token'),'secret-fixture-b');
+  writeFileSync(join(emulator,'e.token'),'secret-fixture-e');
+  writeFileSync(join(phone,'routes.json'),JSON.stringify([a,b]));
+  writeFileSync(join(emulator,'routes.json'),JSON.stringify([{...e,host:a.host,port:a.port}]));
+  const reg=[['/arc/mcp',phone,'Android'],['/arc-emulator/mcp',emulator,'Android']];
+  assert.throws(()=>migrate(path,key,reg));
+  assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name='arc_devices'").get().n,0);
+  writeFileSync(join(emulator,'routes.json'),JSON.stringify([e]));
+  assert.equal(migrate(path,key,reg),3);
+  assert.throws(()=>migrate(path,key,reg));
+  const resolve=createDatabaseResolver(path,key);
+  const one=resolve('A','/arc/mcp'),two=resolve('A','/arc-emulator/mcp'),other=resolve('B','/arc/mcp');
+  assert.equal(one.token,'secret-fixture-a');assert.equal(two.token,'secret-fixture-e');assert.equal(other.token,'secret-fixture-b');
+  assert.equal(resolve('A','/arc/mcp',other.deviceId),null);
+  assert.equal(resolve('A','/arc/mcp',two.deviceId),null);
+  assert.equal(resolve('C','/arc/mcp'),null);
+  assert.equal(resolve('A','/arc/mcp','../bad'),null);
+  assert.equal(resolve('A','/mcp'),null);
+  assert.throws(()=>createDatabaseResolver(path,randomBytes(32))('A','/arc/mcp'));
+  assert.throws(()=>db.prepare('INSERT INTO arc_device_grants VALUES(?,?,?,0)').run('A',other.deviceId,'/arc/mcp'));
+  assert.throws(()=>db.prepare('INSERT INTO arc_device_grants VALUES(?,?,?,1)').run('A',two.deviceId,'/arc/mcp'));
+  db.prepare('INSERT INTO arc_device_grants VALUES(?,?,?,0)').run('A',two.deviceId,'/arc/mcp');
+  assert.deepEqual(resolve('A','/arc/mcp',two.deviceId),two);
+  assert.deepEqual(resolve('A','/arc/mcp'),one);
+  db.prepare('UPDATE arc_devices SET enabled=0 WHERE device_id=?').run(two.deviceId);
+  assert.equal(resolve('A','/arc/mcp',two.deviceId),null);
+  db.prepare('UPDATE arc_devices SET enabled=1 WHERE device_id=?').run(two.deviceId);
+  const sealed=db.prepare('SELECT encrypted_token FROM arc_devices WHERE device_id=?').get(one.deviceId).encrypted_token;
+  assert.ok(!sealed.includes('secret-fixture'));
+  db.prepare('UPDATE arc_devices SET host=? WHERE device_id=?').run('100.64.0.9',one.deviceId);
+  assert.throws(()=>resolve('A','/arc/mcp'));
+  db.prepare('UPDATE arc_devices SET host=? WHERE device_id=?').run(a.host,one.deviceId);
+  assert.deepEqual(resolve('A','/arc/mcp'),one);
+  assert.throws(()=>sealToken(key,{device_id:'bad',user_id:'A',host:'127.0.0.1',port:80},'test'));
+  const cmd=(args,token)=>manage(path,key,args,()=>token);
+  const added=cmd(['register','A','New Android','100.64.0.8','8080','/arc/mcp'],'extra-fixture');
+  assert.equal(resolve('A','/arc/mcp',added.device_id).token,'extra-fixture');
+  assert.deepEqual(resolve('A','/arc/mcp'),one);
+  assert.throws(()=>cmd(['register','B','Duplicate','100.64.0.10','8080','/arc/mcp'],'extra-fixture'));
+  assert.throws(()=>cmd(['register','C','Unknown','100.64.0.10','8080','/arc/mcp'],'unknown-fixture'));
+  cmd(['grant',added.device_id,'/arc/mcp','--default']);
+  assert.equal(resolve('A','/arc/mcp').deviceId,added.device_id);
+  cmd(['grant',added.device_id,'/arc/mcp']);
+  assert.equal(resolve('A','/arc/mcp').deviceId,added.device_id);
+  cmd(['disable',added.device_id]);assert.equal(resolve('A','/arc/mcp'),null);
+  cmd(['enable',added.device_id]);
+  cmd(['rotate-token',added.device_id],'extra-fixture-rotated');
+  assert.equal(resolve('A','/arc/mcp').token,'extra-fixture-rotated');
+  assert.ok(cmd(['list']).every(row=>!('encrypted_token' in row)));
+  cmd(['revoke',added.device_id,'/arc/mcp']);assert.equal(resolve('A','/arc/mcp',added.device_id),null);
+  cmd(['grant',one.deviceId,'/arc/mcp','--default']);assert.deepEqual(resolve('A','/arc/mcp'),one);
+  db.exec("DELETE FROM users WHERE id='A'");
+  assert.equal(resolve('A','/arc/mcp'),null);
+  assert.equal(db.prepare('SELECT count(*) n FROM arc_devices').get().n,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM arc_device_grants').get().n,1);
+  assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);
+ }finally{db.close();rmSync(dir,{recursive:true,force:true});}
 });

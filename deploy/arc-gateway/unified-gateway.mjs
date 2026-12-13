@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Transform } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { createRegistryResolver } from './resolver.mjs';
+import { createDatabaseResolver,loadKey,validDeviceId } from './resolver.mjs';
 
 const SCOPE = 'mcp:tools';
 const MAX_BODY = 32 * 1024 * 1024;
@@ -34,17 +34,17 @@ export function verifyToken(dbPath,audience,auth,now=Date.now()) {
 }
 
 export function createUnifiedGateway({
-  dbPath, publicBase, resolvers, maxConnections=128, maxSessions=4096,
+  dbPath, publicBase, resolveBackend, maxConnections=128, maxSessions=4096,
   perUserSessions=64, sessionTtlMs=24*60*60*1000, clock=Date.now
 }) {
   const base = new URL(publicBase).origin;
-  if (!resolvers?.phone || !resolvers?.emulator) throw new Error('missing resolvers');
+  if (typeof resolveBackend!=='function') throw new Error('missing resolver');
   const sessions = new Map();
   const paths = new Map();
   for (const [type,config] of Object.entries(TYPES)) {
     const audience = base+config.prefix+'/mcp';
     const metadataPath = '/.well-known/oauth-protected-resource'+config.prefix+'/mcp';
-    const route = {type,audience,metadata:base+metadataPath,name:config.name};
+    const route = {type,audience,resourcePath:config.prefix+'/mcp',metadata:base+metadataPath,name:config.name};
     paths.set(config.prefix+'/mcp',{...route,metadataOnly:false});
     paths.set(config.prefix,{...route,metadataOnly:true});
     paths.set(config.prefix+'/',{...route,metadataOnly:true});
@@ -70,21 +70,30 @@ export function createUnifiedGateway({
     try {auth=verifyToken(dbPath,route.audience,req.headers.authorization,clock());}
     catch {return json(res,503,{error:'authorization_unavailable'});}
     if(auth.status!==200) return json(res,auth.status,{error:auth.error},{'WWW-Authenticate':`Bearer error="${auth.error}", scope="${SCOPE}", resource_metadata="${route.metadata}"`});
-    let backend;
-    try {backend=resolvers[route.type](auth.userId);}
-    catch {return json(res,503,{error:'backend_configuration_unavailable'});}
-    if(!backend) return json(res,403,{error:'device_not_registered'});
-    if(typeof backend.token!=='string' || !backend.token || /[\r\n]/.test(backend.token)) return json(res,503,{error:'backend_configuration_unavailable'});
-    const size=Number(req.headers['content-length']??0);
-    if(!Number.isSafeInteger(size)||size<0||size>MAX_BODY) return json(res,413,{error:'request_too_large'});
-    const owner=JSON.stringify([auth.userId,auth.clientId,route.type,backend.host,backend.port,sha(backend.token)]);
+    const selected=url.searchParams.getAll('device_id');
+    if(selected.length>1 || (selected.length===1 && !validDeviceId(selected[0])))return json(res,400,{error:'invalid_device_id'});
     const publicId=req.headers['mcp-session-id'];
     clean();
     let session;
     if(publicId!==undefined) {
       if(!validId(publicId)) return json(res,400,{error:'invalid_session_id'});
       session=sessions.get(publicId);
-      if(!session || session.owner!==owner) return json(res,404,{error:'session_not_found'});
+      if(!session || session.userId!==auth.userId || session.clientId!==auth.clientId || session.resourcePath!==route.resourcePath ||
+         (selected.length && selected[0]!==session.deviceId))return json(res,404,{error:'session_not_found'});
+    }
+    let backend;
+    try {backend=resolveBackend(auth.userId,route.resourcePath,selected[0]??session?.deviceId);}
+    catch {return json(res,503,{error:'backend_configuration_unavailable'});}
+    if(!backend) return json(res,session?404:403,{error:session?'session_not_found':'device_not_registered'});
+    if(!validDeviceId(backend.deviceId))return json(res,503,{error:'backend_configuration_unavailable'});
+    // The selector is for the gateway only, not the Android server.
+    if(selected.length)url.searchParams.delete('device_id');
+    if(typeof backend.token!=='string' || !backend.token || /[\r\n]/.test(backend.token)) return json(res,503,{error:'backend_configuration_unavailable'});
+    const size=Number(req.headers['content-length']??0);
+    if(!Number.isSafeInteger(size)||size<0||size>MAX_BODY) return json(res,413,{error:'request_too_large'});
+    const owner=JSON.stringify([auth.userId,auth.clientId,route.resourcePath,backend.deviceId,backend.host,backend.port,sha(backend.token)]);
+    if(session) {
+      if(session.owner!==owner)return json(res,404,{error:'session_not_found'});
       session.touched=clock(); session.active++;
     }
     let assignedId;
@@ -119,7 +128,7 @@ export function createUnifiedGateway({
             for(const s of sessions.values())if(s.userId===auth.userId)userCount++;
             if(sessions.size>=maxSessions||userCount>=perUserSessions){incoming.destroy();return json(res,503,{error:'session_capacity_exceeded'});}
             assignedId=randomUUID();
-            session={owner,userId:auth.userId,upstream:returned,touched:clock(),active:1};
+            session={owner,userId:auth.userId,clientId:auth.clientId,resourcePath:route.resourcePath,deviceId:backend.deviceId,upstream:returned,touched:clock(),active:1};
             sessions.set(assignedId,session);
           }
           // Never expose an upstream session identifier.
@@ -149,9 +158,16 @@ export function createUnifiedGateway({
 
 if(import.meta.url===pathToFileURL(process.argv[1]??'').href){
   const port=Number(process.env.ARC_GATEWAY_PORT??8889);
+  const dbPath='/data/relay.sqlite';
+  const resolveBackend=createDatabaseResolver(dbPath,loadKey('/arc-key/key'));
+  const db=new DatabaseSync(dbPath,{readOnly:true,timeout:1000});
+  try {
+    for(const row of db.prepare('SELECT g.user_id,g.resource_path,g.device_id FROM arc_device_grants g JOIN arc_devices d ON d.device_id=g.device_id AND d.user_id=g.user_id WHERE d.enabled=1').all())
+      if(!resolveBackend(row.user_id,row.resource_path,row.device_id))throw Error('invalid ARC grant');
+  } finally {db.close();}
   createUnifiedGateway({
-    dbPath:'/data/relay.sqlite',
+    dbPath,
     publicBase:'https://relay.example.invalid',
-    resolvers:{phone:createRegistryResolver('/routes-phone'),emulator:createRegistryResolver('/routes-emulator')}
+    resolveBackend
   }).listen(port,'127.0.0.1',()=>console.log('Unified ARC gateway listening on loopback:'+port));
 }
