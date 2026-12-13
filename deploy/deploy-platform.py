@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sqlite3
 import tempfile
 import time
 import urllib.request
@@ -162,8 +163,19 @@ try{if(b.prepare('PRAGMA quick_check').get().quick_check!=='ok')process.exitCode
     target=directory/'relay.sqlite'
     try:
         docker('exec',name,'node','--input-type=module','-e',js,remote,timeout=30)
-        docker('cp',name+':'+remote,str(target),timeout=30)
+        # Docker cp cannot reliably access files in the running container's tmpfs.
+        # Stream bytes directly into a private file, not through text or command logs.
+        with target.open('xb') as out:
+            p=subprocess.run(['docker','exec',name,'cat',remote],stdout=out,stderr=subprocess.DEVNULL,timeout=30)
+            if p.returncode:raise Refused('database backup transfer failed')
+            out.flush()
+            os.fsync(out.fileno())
         target.chmod(0o600)
+        db=sqlite3.connect(target.as_uri()+'?mode=ro',uri=True)
+        try:
+            if db.execute('PRAGMA quick_check').fetchone()[0]!='ok' or db.execute('PRAGMA foreign_key_check').fetchone():
+                raise Refused('transferred database backup failed integrity check')
+        finally:db.close()
         (directory/'relay.sqlite.sha256').write_text(hashlib.sha256(target.read_bytes()).hexdigest()+'\n')
     finally:
         docker('exec',name,'rm','-f',remote)
