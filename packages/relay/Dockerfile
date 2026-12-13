@@ -14,7 +14,17 @@ COPY packages/shared/src packages/shared/src
 COPY packages/relay/src packages/relay/src
 RUN pnpm --filter brc-shared build && pnpm --filter brc-relay build
 RUN mkdir -p packages/relay/dist/release && cp -a packages/relay/src/release/. packages/relay/dist/release/
-RUN pnpm --filter brc-relay --prod deploy --legacy /out
+# Reuse the frozen install store, without re-resolving the complete workspace.
+RUN mkdir -p /out/packages/shared /out/packages/relay /out/packages/agent /out/deploy/arc-gateway \
+ && cp package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc /out/ \
+ && cp packages/shared/package.json /out/packages/shared/ \
+ && cp packages/relay/package.json /out/packages/relay/ \
+ && cp packages/agent/package.json /out/packages/agent/ \
+ && cp deploy/arc-gateway/package.json /out/deploy/arc-gateway/ \
+ && cd /out && pnpm install --prod --offline --frozen-lockfile --filter brc-relay... --config.confirmModulesPurge=false \
+ && cp -a /app/packages/shared/dist packages/shared/ \
+ && cp -a /app/packages/relay/dist packages/relay/ \
+ && ln -s packages/relay/dist dist
 
 FROM ${NODE_BASE_IMAGE}
 ARG SOURCE_REVISION=unknown

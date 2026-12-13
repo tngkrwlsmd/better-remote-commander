@@ -12,15 +12,26 @@ COPY deploy/arc-gateway/package.json deploy/arc-gateway/
 RUN pnpm install --frozen-lockfile --filter brc-arc-relay... --config.confirmModulesPurge=false
 COPY packages/shared/src packages/shared/src
 COPY deploy/arc-gateway/arc-relay.mjs deploy/arc-gateway/mcp.mjs deploy/arc-gateway/reverse-hub.mjs deploy/arc-gateway/status-snapshot.mjs deploy/arc-gateway/android-tools.json deploy/arc-gateway/
-RUN pnpm --filter brc-shared build && pnpm --filter brc-arc-relay --prod deploy --legacy /out
+RUN pnpm --filter brc-shared build
+RUN mkdir -p /out/packages/shared /out/packages/relay /out/packages/agent /out/deploy/arc-gateway \
+ && cp package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc /out/ \
+ && cp packages/shared/package.json /out/packages/shared/ \
+ && cp packages/relay/package.json /out/packages/relay/ \
+ && cp packages/agent/package.json /out/packages/agent/ \
+ && cp deploy/arc-gateway/package.json /out/deploy/arc-gateway/ \
+ && cd /out && pnpm install --prod --offline --frozen-lockfile --filter brc-arc-relay... --config.confirmModulesPurge=false \
+ && cp -a /src/packages/shared/dist packages/shared/ \
+ && cp /src/deploy/arc-gateway/*.mjs /src/deploy/arc-gateway/android-tools.json deploy/arc-gateway/ \
+ && ln -s deploy/arc-gateway arc-relay
 FROM ${NODE_BASE_IMAGE}
 ARG SOURCE_REVISION=unknown
 ARG SOURCE_TREE=unknown
 LABEL org.opencontainers.image.revision="${SOURCE_REVISION}" io.brc.source.tree="${SOURCE_TREE}"
 ENV NODE_ENV=production
 RUN addgroup -S rdp && adduser -S rdp -G rdp
-WORKDIR /app/arc-relay
+WORKDIR /app
 COPY --from=build --chown=rdp:rdp /out/ .
+WORKDIR /app/arc-relay
 USER rdp
 RUN node --check arc-relay.mjs && node --check mcp.mjs && node --check reverse-hub.mjs && node --input-type=module -e "import 'brc-shared/maintenance'; import 'brc-shared/oauth-access'; import 'ws'"
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s CMD node -e "fetch('http://127.0.0.1:8889/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
