@@ -242,9 +242,7 @@ def apply(service, revision, offline_review):
                 raise Refused('configuration or container changed after backup')
             safe_stop(name,offline_review,old['Id'])
             save_logs(old['Id'],directory/'stopped.log')
-            template=ROOT/'deploy/next-config'/f'{service}.yml'
-            desired=template.read_text() if template.exists() else config
-            atomic_write(path,replace_image(desired,tag).encode())
+            atomic_write(path,replace_image(config,tag).encode())
             changed=True
             compose(service,'up','-d','--no-build','--pull','never','--force-recreate','--no-deps',key)
             ready(service,new_id)
