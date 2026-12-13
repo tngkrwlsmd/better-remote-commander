@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Guarded single-service deployment. Legacy relays without preflight fail closed."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+import urllib.request
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+WATCHDOG_LOCK = Path('/var/lib/brc-health-watchdog/lock')
+BACKUPS = Path('/var/lib/brc-platform-deploy')
+SERVICES = {
+    'brc': ('better-remote-commander-relay-1', 'relay', 'better-remote-commander',
+            ROOT/'docker-compose.override.yml', 8788, '/mcp'),
+    'arc': ('arc-relay', 'phone', 'arc-gateways',
+            ROOT/'deploy/arc-gateway/compose.yml', 8889, '/arc/mcp'),
+}
+class Refused(RuntimeError):
+    pass
+
+def run(*args, timeout=30):
+    p = subprocess.run(args, cwd=ROOT, text=True, capture_output=True, timeout=timeout)
+    if p.returncode:
+        # Never print composed environment variables, credentials, or raw tool output.
+        raise Refused(f'{args[0]} {args[1]} failed (exit {p.returncode})')
+    return p.stdout.strip()
+
+def docker(*args, **kw):
+    return run('docker', *args, **kw)
+
+def git(*args):
+    return run('git', '-c', f'safe.directory={ROOT}', *args)
+
+def compose(service, *args):
+    name, key, project, path, _, _ = SERVICES[service]
+    files = ['-f', str(path)]
+    if service == 'brc':
+        files = ['-f', str(ROOT/'docker-compose.yml'), *files, '--profile', 'local']
+    return docker('compose', '-p', project, *files, *args, timeout=100)
+
+def inspect(name, image=False):
+    return json.loads(docker(*(['image','inspect',name] if image else ['inspect',name])))[0]
+
+def candidate(service, revision):
+    if not re.fullmatch(r'[a-f0-9]{7,40}', revision):
+        raise Refused('invalid Git revision')
+    rev = git('rev-parse', '--verify', revision+'^{commit}')
+    tree = git('rev-parse', rev+'^{tree}')
+    tag = f'{service}-relay-local:git-{git("rev-parse","--short=12",rev)}'
+    data = inspect(tag, True)
+    labels = data['Config'].get('Labels') or {}
+    if labels.get('org.opencontainers.image.revision') != rev or labels.get('io.brc.source.tree') != tree:
+        raise Refused('candidate provenance mismatch')
+    # Operations-only commits may follow an image build. Do not deploy stale application code.
+    paths = ['packages/shared', 'packages/relay', 'packages/agent', 'package.json',
+             'pnpm-lock.yaml','pnpm-workspace.yaml','.npmrc','tsconfig.base.json',
+             'deploy/arc-gateway/Dockerfile','deploy/arc-gateway/package.json',
+             'deploy/arc-gateway/arc-relay.mjs','deploy/arc-gateway/mcp.mjs',
+             'deploy/arc-gateway/reverse-hub.mjs','deploy/arc-gateway/status-snapshot.mjs',
+             'deploy/arc-gateway/audit.mjs','deploy/arc-gateway/android-tools.json']
+    if git('diff','--name-only',rev,'HEAD','--',*paths):
+        raise Refused('candidate does not match current application source')
+    return tag, data['Id']
+
+def image_line(source):
+    lines = re.findall(r'^    image: ([^\s#]+)[ \t]*$', source, re.M)
+    if len(lines) != 1:
+        raise Refused('expected a single explicit Compose image')
+    return lines[0]
+
+def replace_image(source, tag):
+    image_line(source)
+    return re.sub(r'^    image: [^\s#]+[ \t]*$', '    image: '+tag, source, count=1, flags=re.M)
+
+def atomic_write(path, content):
+    old = path.stat()
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            os.fchmod(f.fileno(), old.st_mode & 0o777)
+            os.fchown(f.fileno(), old.st_uid, old.st_gid)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp,path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+def socket_available(name):
+    try:
+        docker('exec',name,'test','-S','/tmp/relay-maintenance.sock')
+        return True
+    except Refused:
+        return False
+
+def control(name, cmd):
+    js = """const net=require('node:net');let b='';
+const s=net.connect('/tmp/relay-maintenance.sock');
+s.setTimeout(10000,()=>{s.destroy();process.exit(1)});
+s.on('connect',()=>s.write(process.argv[1]+'\\n'));
+s.on('data',c=>{b+=c;if(b.length>8192)s.destroy()});
+s.on('end',()=>console.log(b));s.on('error',()=>process.exit(1));"""
+    return json.loads(docker('exec',name,'node','-e',js,cmd,timeout=15))
+
+def check_preflight(result, offline_review=''):
+    if result.get('ready') is not True:
+        raise Refused('preflight not ready')
+    for field in ('pending','activeJobs','unknownDevices','offlineDevices'):
+        if type(result.get(field)) is not int or result[field] < 0:
+            raise Refused('missing or invalid preflight field: '+field)
+    if any(result[k] for k in ('pending','activeJobs','unknownDevices')):
+        raise Refused('active or unknown work')
+    if result['offlineDevices'] and not offline_review.strip():
+        raise Refused('offline device work not reviewed')
+
+def ready(service, expected, seconds=65):
+    name, _, _, _, port, endpoint = SERVICES[service]
+    until = time.monotonic()+seconds
+    while time.monotonic()<until:
+        try:
+            state=inspect(name)
+            if state['Image'] != expected:
+                raise Refused('unexpected running image')
+            if state['State'].get('Health',{}).get('Status') == 'healthy':
+                def status(path):
+                    try:
+                        with urllib.request.urlopen(f'http://127.0.0.1:{port}{path}',timeout=3) as r:
+                            return r.status
+                    except urllib.error.HTTPError as e:
+                        return e.code
+                if status('/health') == 200 and status('/ready') == 200 and status(endpoint) == 401:
+                    return
+        except (Refused,OSError,ValueError,subprocess.SubprocessError):
+            pass
+        time.sleep(2)
+    raise Refused('health or endpoint verification failed')
+
+def save_logs(name, path):
+    with path.open('wb') as f:
+        p=subprocess.run(['docker','logs','--timestamps',name],stdout=f,stderr=subprocess.STDOUT,timeout=30)
+        if p.returncode: raise Refused('could not preserve container logs')
+
+def backup_db(directory):
+    name=SERVICES['brc'][0]
+    remote='/tmp/deploy-backup-'+uuid.uuid4().hex+'.sqlite'
+    js="""import {DatabaseSync,backup} from 'node:sqlite';
+const d=new DatabaseSync('/data/relay.sqlite',{readOnly:true,timeout:1000});
+try{await backup(d,process.argv[1]);}finally{d.close();}
+const b=new DatabaseSync(process.argv[1],{readOnly:true});
+try{if(b.prepare('PRAGMA quick_check').get().quick_check!=='ok')process.exitCode=1;}finally{b.close();}"""
+    target=directory/'relay.sqlite'
+    try:
+        docker('exec',name,'node','--input-type=module','-e',js,remote,timeout=30)
+        docker('cp',name+':'+remote,str(target),timeout=30)
+        target.chmod(0o600)
+        (directory/'relay.sqlite.sha256').write_text(hashlib.sha256(target.read_bytes()).hexdigest()+'\n')
+    finally:
+        docker('exec',name,'rm','-f',remote)
+
+@contextlib.contextmanager
+def locked(path):
+    with path.open('a') as f:
+        try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: raise Refused('concurrent build, deployment or watchdog: '+path.name)
+        yield
+
+def assess(service, revision):
+    name,key,project,path,_,_=SERVICES[service]
+    tag,new_id=candidate(service,revision)
+    old=inspect(name)
+    config=path.read_text()
+    old_tag=image_line(config)
+    problems=[]
+    if not old['State']['Running'] or old['State'].get('Health',{}).get('Status')!='healthy':
+        problems.append('running service is not healthy')
+    if old['Image']==new_id:
+        problems.append('candidate is already running')
+    if inspect(old_tag,True)['Id']!=old['Image']:
+        problems.append('Compose image differs from running image')
+    cfg_hash=compose(service,'config','--hash',key).split()
+    if len(cfg_hash)!=2 or cfg_hash[0]!=key or cfg_hash[1]!=old['Config']['Labels'].get('com.docker.compose.config-hash'):
+        problems.append('Compose configuration differs from running configuration; exact rollback not established')
+    if not socket_available(name):
+        problems.append('legacy running relay has no maintenance socket; work state unknown')
+    return tag,new_id,old,config,problems
+
+def safe_stop(name, offline_review, expected=None):
+    current=inspect(name)
+    if expected is not None and current['Id']!=expected:
+        raise Refused('container changed during deployment')
+    name=current['Id']
+    if current['State']['Running']:
+        check_preflight(control(name,'prepare'),offline_review)
+        if control(name,'status').get('prepared') is not True:
+            raise Refused('maintenance lease not held')
+        docker('stop','--time','10',name,timeout=20)
+    stopped=inspect(name)['State']
+    if stopped['Running'] or stopped['ExitCode']!=0 or stopped['OOMKilled']:
+        raise Refused('container did not exit normally')
+
+def apply(service, revision, offline_review):
+    name,key,_,path,_,_=SERVICES[service]
+    if os.geteuid()!=0: raise Refused('apply requires root for the existing watchdog lock')
+    if git('status','--porcelain'):raise Refused('worktree is not clean')
+    with locked(ROOT/'.git/brc-platform-build.lock'),locked(WATCHDOG_LOCK):
+        tag,new_id,old,config,problems=assess(service,revision)
+        if problems:raise Refused('; '.join(problems))
+        BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True)
+        directory=Path(tempfile.mkdtemp(prefix=service+'-',dir=BACKUPS))
+        original=path.read_bytes()
+        (directory/'compose.original').write_bytes(original)
+        (directory/'images.json').write_text(json.dumps({'old':old['Image'],'new':new_id,'offlineReview':offline_review}))
+        print('protected backup:',directory,flush=True)
+        save_logs(old['Id'],directory/'before.log')
+        backup_db(directory)
+        changed=False
+        try:
+            if path.read_bytes()!=original or inspect(name)['Id']!=old['Id']:
+                raise Refused('configuration or container changed after backup')
+            safe_stop(name,offline_review,old['Id'])
+            save_logs(old['Id'],directory/'stopped.log')
+            atomic_write(path,replace_image(config,tag).encode())
+            changed=True
+            compose(service,'up','-d','--no-build','--pull','never','--force-recreate','--no-deps',key)
+            ready(service,new_id)
+            save_logs(name,directory/'after.log')
+            print('new image and health verified; authenticated device validation remains required')
+        except Exception:
+            # Do not interrupt a newly admitted operation just to force rollback.
+            if changed:
+                try:
+                    current=inspect(name)
+                except Refused:
+                    # Distinguish an absent container from a failed Docker query.
+                    if docker('ps','-a','--filter','name=^/'+name+'$','--format','{{.ID}}'):
+                        raise Refused('rollback blocked: container state unavailable')
+                    current=None
+                if current:
+                    if current['Image'] not in (old['Image'],new_id):
+                        raise Refused('rollback blocked: another deployment replaced the container')
+                    save_logs(current['Id'],directory/'failed.log')
+                    if current['State']['Running']:
+                        try:safe_stop(name,offline_review,current['Id'])
+                        except Exception:
+                            if socket_available(name):
+                                try:control(name,'resume')
+                                except Exception:pass
+                            raise Refused('rollback blocked: new relay work state or termination is unsafe; configuration retained')
+                atomic_write(path,original)
+                compose(service,'up','-d','--no-build','--pull','never','--force-recreate','--no-deps',key)
+                ready(service,old['Image'])
+                print('previous image restored and health verified',flush=True)
+            else:
+                current=inspect(name)
+                if current['Id']!=old['Id']:
+                    raise Refused('recovery blocked: another deployment replaced the container')
+                if not current['State']['Running']:
+                    docker('start',name)
+                    ready(service,old['Image'])
+                elif socket_available(name):
+                    try:control(name,'resume')
+                    except Exception:pass
+            raise
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('service',choices=SERVICES)
+    p.add_argument('revision')
+    p.add_argument('--apply',action='store_true')
+    p.add_argument('--offline-reviewed',default='',help='operator-reviewed evidence for offline devices; no automatic override')
+    args=p.parse_args()
+    try:
+        if args.apply:
+            apply(args.service,args.revision,args.offline_reviewed)
+        else:
+            tag,_,_,_,problems=assess(args.service,args.revision)
+            print(json.dumps({'candidate':tag,'eligible':not problems,'blockers':problems},ensure_ascii=False))
+            if problems:return 2
+    except (Refused,OSError,ValueError,subprocess.SubprocessError) as exc:
+        print('Deployment stopped:',exc)
+        return 1
+    return 0
+if __name__=='__main__':
+    os.umask(0o077)
+    raise SystemExit(main())
