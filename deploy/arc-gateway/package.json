@@ -9,7 +9,8 @@
     "reverse-hub.mjs",
     "status-snapshot.mjs",
     "android-tools.json",
-    "audit.mjs"
+    "audit.mjs",
+    "access-db.mjs"
   ],
   "dependencies": {
     "brc-shared": "workspace:*",

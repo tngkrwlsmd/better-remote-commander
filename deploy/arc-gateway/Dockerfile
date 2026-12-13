@@ -12,7 +12,7 @@ COPY deploy/arc-gateway/package.json deploy/arc-gateway/
 RUN pnpm install --frozen-lockfile --filter brc-relay... --filter brc-arc-relay... --config.confirmModulesPurge=false
 COPY packages/shared/src packages/shared/src
 RUN pnpm --filter brc-shared build
-COPY deploy/arc-gateway/arc-relay.mjs deploy/arc-gateway/mcp.mjs deploy/arc-gateway/reverse-hub.mjs deploy/arc-gateway/status-snapshot.mjs deploy/arc-gateway/audit.mjs deploy/arc-gateway/android-tools.json deploy/arc-gateway/
+COPY deploy/arc-gateway/arc-relay.mjs deploy/arc-gateway/mcp.mjs deploy/arc-gateway/reverse-hub.mjs deploy/arc-gateway/status-snapshot.mjs deploy/arc-gateway/audit.mjs deploy/arc-gateway/access-db.mjs deploy/arc-gateway/android-tools.json deploy/arc-gateway/
 RUN mkdir -p /out/packages/shared /out/packages/relay /out/packages/agent /out/deploy/arc-gateway \
  && cp package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc /out/ \
  && cp packages/shared/package.json /out/packages/shared/ \

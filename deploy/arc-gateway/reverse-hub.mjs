@@ -1,5 +1,5 @@
 import { createHash,randomUUID } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import {openArcAccess} from './access-db.mjs';
 
 const MAX_REPLY=16*1024*1024;
 const sha=s=>createHash('sha256').update(s).digest('hex');
@@ -16,7 +16,7 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
   const remember=s=>lastSeen.set(s.deviceId,s.lastSeen);
   let draining=false,closed=false;
   const dbRead=fn=>{
-    const db=new DatabaseSync(dbPath,{readOnly:true,timeout:1000});
+    const db=openArcAccess(dbPath);
     try{return reverseExists(db)?fn(db):null;}finally{db.close();}
   };
   const byToken=hash=>dbRead(db=>db.prepare('SELECT d.device_id,d.user_id,d.token_hash FROM arc_reverse_devices d JOIN users u ON u.id=d.user_id WHERE d.token_hash=? AND d.enabled=1').get(hash));

@@ -66,7 +66,7 @@ def candidate(service, revision):
              'deploy/arc-gateway/Dockerfile','deploy/arc-gateway/package.json',
              'deploy/arc-gateway/arc-relay.mjs','deploy/arc-gateway/mcp.mjs',
              'deploy/arc-gateway/reverse-hub.mjs','deploy/arc-gateway/status-snapshot.mjs',
-             'deploy/arc-gateway/audit.mjs','deploy/arc-gateway/android-tools.json']
+             'deploy/arc-gateway/audit.mjs','deploy/arc-gateway/access-db.mjs','deploy/arc-gateway/android-tools.json']
     if git('diff','--name-only',rev,'HEAD','--',*paths):
         raise Refused('candidate does not match current application source')
     return tag, data['Id']

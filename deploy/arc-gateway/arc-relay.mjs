@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import {openArcAccess} from './access-db.mjs';
 import { pathToFileURL } from 'node:url';
 import { readFileSync,realpathSync,existsSync } from 'node:fs';
 import { parseClientAccess } from 'brc-shared/client-access';
@@ -22,7 +22,7 @@ function json(res,status,body,headers={}) {
 export function verifyToken(dbPath,audience,auth,now=Date.now()) {
   const match = typeof auth === 'string' && /^Bearer (brc_at_[A-Za-z0-9_-]{32,256})$/i.exec(auth);
   if (!match) return {status:401,error:'invalid_token'};
-  const db = new DatabaseSync(dbPath,{readOnly:true,timeout:1000});
+  const db = openArcAccess(dbPath);
   try {
     const row = db.prepare("SELECT t.user_id,t.client_id,t.scopes,t.resource,t.expires_at,t.revoked FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.kind='access'").get(sha(match[1]));
     const checked=validateOAuthAccess(row,audience,now);
