@@ -1,3 +1,4 @@
+import { releasePending } from 'brc-shared/relay-transport';
 /**
  * BRC relay device hub: holds live agent sockets, matches call/result by id,
  * runs heartbeat, and exposes the routing API used by MCP/REST layers.
@@ -158,8 +159,7 @@ export class DeviceHub {
         const p = this.pending.get(msg.id);
         if (!p || p.socket !== socket) return;
         this.pending.delete(msg.id);
-        clearTimeout(p.timer);
-        p.cleanup();
+        releasePending(p);
         const resultBytes = Buffer.isBuffer(raw) ? raw.length : Array.isArray(raw) ? raw.reduce((n, b) => n + b.length, 0) : (raw as ArrayBuffer).byteLength;
           try { this.onWireTraffic?.(dev.ownerId, 'from-agent', resultBytes); } catch { /* telemetry must not alter tool execution */ }
         if (msg.error) p.reject(new Error(`${msg.error.code}: ${msg.error.message}`));
@@ -194,7 +194,7 @@ export class DeviceHub {
       // Calls in flight on this socket can never be answered: fail them now instead of waiting for the timeout.
       for (const [id, p] of this.pending) {
         if (p.socket !== socket) continue;
-        clearTimeout(p.timer); p.cleanup(); this.pending.delete(id);
+        releasePending(p); this.pending.delete(id);
         p.reject(new Error('DEVICE_DISCONNECTED: operation outcome may be unknown; do not blindly retry mutations'));
       }
       if (deviceId && this.devices.get(deviceId)?.socket === socket) {
@@ -230,7 +230,7 @@ export class DeviceHub {
     return new Promise<ToolResult>((resolve, reject) => {
       const abort = () => {
         const p = this.pending.get(id); if (!p) return;
-        this.pending.delete(id); clearTimeout(p.timer); p.cleanup();
+        this.pending.delete(id); releasePending(p);
         this.sendTo(dev.socket, { type: 'cancel', id, reason: 'client cancelled' });
         reject(new Error('CALL_CANCELLED'));
       };
@@ -313,7 +313,7 @@ export class DeviceHub {
     this.closed=true;
     this.beginDrain();
     clearInterval(this.heartbeat);
-    for (const p of this.pending.values()) { clearTimeout(p.timer); p.cleanup(); p.reject(new Error('RELAY_SHUTDOWN: operation outcome may be unknown; query job status before retrying')); }
+    for (const p of this.pending.values()) { releasePending(p); p.reject(new Error('RELAY_SHUTDOWN: operation outcome may be unknown; query job status before retrying')); }
     this.pending.clear();
     for (const p of this.adminPending.values()) { clearTimeout(p.timer); p.reject(new Error('RELAY_SHUTDOWN: operation outcome may be unknown')); }
     this.adminPending.clear();

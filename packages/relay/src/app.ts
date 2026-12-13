@@ -1,3 +1,4 @@
+import { mcpOriginAllowed,rpcError } from 'brc-shared/relay-transport';
 /**
  * BRC relay HTTP server (Express; MCP SDK's auth router is Express-native).
  * Routes:
@@ -489,6 +490,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   const bearer = requireBearerAuth({ verifier: provider, requiredScopes: SCOPES, resourceMetadataUrl: `${cfg.publicUrl}/.well-known/oauth-protected-resource/mcp` });
 
   const handleMcp = async (req: Request, res: Response, userId: string, clientId: string, access: 'read' | 'full' = 'full', allowedDeviceIds: string[] | null = null) => {
+    if(!mcpOriginAllowed(req.headers.origin,publicUrl.origin))return res.status(403).json(rpcError(null,-32600,'Invalid origin'));
     const server = createMcpServer(hub, store, { userId, clientId }, cfg.relayVersion, access, { estimator, allowedDeviceIds, modelHint: typeof req.headers['x-brc-model'] === 'string' ? req.headers['x-brc-model'] : undefined });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on('close', () => { void transport.close(); void server.close(); });
@@ -498,7 +500,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     } catch (err) {
       // Never log the request URL or body: a private link carries its secret in the path.
       log('error', `mcp request failed: ${err instanceof Error ? err.name : 'unexpected error'}`);
-      if (!res.headersSent) res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'internal error' }, id: null });
+      if (!res.headersSent) res.status(500).json(rpcError(null,-32603,'internal error'));
     }
   };
 

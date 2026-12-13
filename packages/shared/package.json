@@ -26,6 +26,14 @@
         "./client-access": {
             "types": "./dist/client-access.d.ts",
             "import": "./dist/client-access.js"
+        },
+        "./arc-auth-rpc": {
+            "types": "./dist/arc-auth-rpc.d.ts",
+            "import": "./dist/arc-auth-rpc.js"
+        },
+        "./relay-transport": {
+            "types": "./dist/relay-transport.d.ts",
+            "import": "./dist/relay-transport.js"
         }
     },
     "files": [

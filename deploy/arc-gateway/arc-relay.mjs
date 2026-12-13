@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import {openArcAccess} from './access-db.mjs';
+import {arcAuthClient} from 'brc-shared/arc-auth-rpc';
 import { pathToFileURL } from 'node:url';
 import { readFileSync,realpathSync,existsSync } from 'node:fs';
 import { parseClientAccess } from 'brc-shared/client-access';
@@ -19,26 +20,31 @@ function json(res,status,body,headers={}) {
   res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store',...headers});
   res.end(JSON.stringify(body));
 }
-export function verifyToken(dbPath,audience,auth,now=Date.now()) {
+export async function verifyToken(dbPath,audience,auth,now=Date.now(),query) {
   const match = typeof auth === 'string' && /^Bearer (brc_at_[A-Za-z0-9_-]{32,256})$/i.exec(auth);
   if (!match) return {status:401,error:'invalid_token'};
-  const db = openArcAccess(dbPath);
-  try {
-    const row = db.prepare("SELECT t.user_id,t.client_id,t.scopes,t.resource,t.expires_at,t.revoked FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.kind='access'").get(sha(match[1]));
-    const checked=validateOAuthAccess(row,audience,now);
-    if(!checked)return {status:401,error:'invalid_token'};
-    if(!checked.scopes.includes(SCOPE))return {status:403,error:'insufficient_scope'};
-    const policy=parseClientAccess(db.prepare("SELECT mode,device_ids FROM security_client_access WHERE client_id=?").get(checked.clientId));
-    return {status:200,userId:checked.userId,clientId:checked.clientId,policy};
-  } finally { db.close(); }
+  let record;
+  if(query)record=await query('access',sha(match[1]));
+  else{
+    const db=openArcAccess(dbPath);
+    try{
+      const row=db.prepare("SELECT t.user_id,t.client_id,t.scopes,t.resource,t.expires_at,t.revoked FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.kind='access'").get(sha(match[1]));
+      record=row?{row,policy:db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(row.client_id)}:null;
+    }finally{db.close();}
+  }
+  const checked=validateOAuthAccess(record?.row,audience,now);
+  if(!checked)return {status:401,error:'invalid_token'};
+  if(!checked.scopes.includes(SCOPE))return {status:403,error:'insufficient_scope'};
+  return {status:200,userId:checked.userId,clientId:checked.clientId,policy:parseClientAccess(record.policy)};
+
 }
 
-export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={},audit}){
+export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={},audit,query}){
  const base=new URL(publicBase).origin;
- const hub=reverseHub??createReverseHub({dbPath,WebSocketServer,publicBase:base});
+ const hub=reverseHub??createReverseHub({dbPath,WebSocketServer,publicBase:base,query});
  const metadataPath='/.well-known/oauth-protected-resource/arc/mcp';
  const route={audience:base+'/arc/mcp',metadata:base+metadataPath};
- const mcp=createArcMcp({catalog,listDevices:hub.list,resolveDevice:hub.resolve,invoke:hub.invoke,verify:(audience,auth,now)=>verifyToken(dbPath,audience,auth,now),clock,audit,...mcpOptions});
+ const mcp=createArcMcp({catalog,listDevices:hub.list,resolveDevice:hub.resolve,invoke:hub.invoke,verify:(audience,auth,now)=>verifyToken(dbPath,audience,auth,now,query),clock,audit,...mcpOptions});
  let draining=false,closing;
  const server=http.createServer({maxHeaderSize:16384},(req,res)=>{
   let path;
@@ -47,7 +53,11 @@ export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,revers
    if(req.method!=='GET')return json(res,405,{error:'method_not_allowed'},{Allow:'GET'});
    return json(res,200,{ok:true});
   }
-  if(path==='/ready')return json(res,draining?503:200,{ready:!draining});
+  if(path==='/ready'){
+   if(draining)return json(res,503,{ready:false});
+   if(!query)return json(res,200,{ready:true});
+   void query('ping').then(ok=>json(res,ok===true&&!draining?200:503,{ready:ok===true&&!draining})).catch(()=>json(res,503,{ready:false}));return;
+  }
   if(draining)return json(res,503,{error:'relay_draining',message:'Request was not dispatched; retry after maintenance'},{'Retry-After':'5',Connection:'close'});
   if(path===metadataPath||path==='/arc'||path==='/arc/'){
    if(req.method!=='GET')return json(res,405,{error:'method_not_allowed'},{Allow:'GET'});
@@ -64,7 +74,7 @@ export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,revers
  hub.attach(server);
  const pendingCount=()=>hub.pendingCount?.()??0;
  return {server,hub,
-  async prepareDeploy(){if(closing)return {ready:false,pending:pendingCount(),activeJobs:0,unknownDevices:0};draining=true;hub.beginDrain?.();const pending=pendingCount();return {ready:pending===0,pending,activeJobs:0,unknownDevices:0,offlineDevices:hub.offlineCount?.()??0};},
+  async prepareDeploy(){if(closing)return {ready:false,pending:pendingCount(),activeJobs:0,unknownDevices:0};draining=true;hub.beginDrain?.();try{const offlineDevices=await hub.offlineCount?.()??0;const pending=pendingCount();return {ready:pending===0,pending,activeJobs:0,unknownDevices:0,offlineDevices};}catch{return {ready:false,pending:pendingCount(),activeJobs:0,unknownDevices:1,offlineDevices:0};}},
   resume(){if(!closing){draining=false;hub.resume?.();}},
   close(){
    if(closing)return closing;
@@ -83,14 +93,16 @@ export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,revers
 if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL(realpathSync(process.argv[1])).href){
  const port=Number(process.env.ARC_RELAY_PORT??8889);
  const publicBase=process.env.ARC_PUBLIC_ORIGIN??'https://relay.example.invalid';
- const dbPath='/data/relay.sqlite';
+ const socket=process.env.ARC_AUTH_SOCKET;
+ if(!socket)throw Error('ARC_AUTH_SOCKET required');
+ const query=arcAuthClient(socket);
  const catalog=JSON.parse(readFileSync(new URL('./android-tools.json',import.meta.url),'utf8'));
  const {WebSocketServer}=createRequire(import.meta.url)('ws');
  process.umask(0o077);
  const audit=createArcAudit(process.env.ARC_AUDIT_DB??'/run/arc-status/arc-audit.sqlite');
- const relay=createArcRelay({dbPath,publicBase,catalog,WebSocketServer,audit});
+ const relay=createArcRelay({publicBase,catalog,WebSocketServer,audit,query});
  const {server,hub}=relay;
- const stopStatus=publishArcStatus(dbPath,hub);
+ const stopStatus=publishArcStatus(undefined,hub);
  server.once('close',stopStatus);
  process.umask(0o077);
  let stopControl=()=>{};
