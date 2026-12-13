@@ -1,3 +1,4 @@
+import {mcpOriginAllowed,rpcError} from 'brc-shared/relay-transport';
 import { randomUUID } from 'node:crypto';
 import { allowedDevice } from 'brc-shared/client-access';
 const READ_TOOLS=new Set(['arc_list_devices','arc_select_device','arc_get_current_device','android_find_nodes','android_get_node_details','android_get_screen_state','android_get_clipboard','android_list_apps','android_list_files','android_list_storage_locations','android_notification_list','android_read_file','android_wait_for_idle','android_wait_for_node']);
@@ -40,16 +41,16 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
  const clean=()=>{for(const [key,s] of sessions)if(!s.active&&clock()-s.touched>=ttl)sessions.delete(key);};
  const json=(res,status,body,headers={})=>{if(res.destroyed)return;res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store',...headers});res.end(JSON.stringify(body));};
  const empty=(res,status)=>{if(!res.destroyed){res.writeHead(status,{'cache-control':'no-store'});res.end();}};
- const error=(res,id,code,message)=>json(res,200,{jsonrpc:'2.0',id, error:{code,message}});
+ const error=(res,id,code,message)=>json(res,200,rpcError(id,code,message));
  const result=(res,id,value,headers={})=>json(res,200,{jsonrpc:'2.0',id,result:value},headers);
  let reading=0;
  return async(req,res,route)=>{
   let auth;
-  try{auth=verify(route.audience,req.headers.authorization,clock());}catch{return json(res,503,{error:'authorization_unavailable'});}
+  try{auth=await verify(route.audience,req.headers.authorization,clock());}catch{return json(res,503,{error:'authorization_unavailable'});}
   if(auth.status!==200)return json(res,auth.status,{error:auth.error},{'WWW-Authenticate':'Bearer error="'+auth.error+'", scope="mcp:tools", resource_metadata="'+route.metadata+'"'});
   const policy=auth.policy??{mode:'full',deviceIds:null};
   const permits=id=>allowedDevice(policy,'arc',id);
-  if(req.headers.origin&&req.headers.origin!==new URL(route.audience).origin)return json(res,403,{error:'invalid_origin'});
+  if(!mcpOriginAllowed(req.headers.origin,new URL(route.audience).origin))return json(res,403,{error:'invalid_origin'});
   clean();
   const sid=req.headers['mcp-session-id'];
   let s=sid===undefined?undefined:sessions.get(sid);
@@ -91,7 +92,7 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
   if(policy.mode==='read'&&!READ_TOOLS.has(name))return result(res,id,textResult('READ_ONLY_CONNECTION: operation is not permitted.',true));
   try{
    if(name==='arc_list_devices'||name==='arc_select_device'||name==='arc_get_current_device'){
-    const devices=listDevices(auth.userId).filter(d=>permits(d.device_id));
+    const devices=(await listDevices(auth.userId)).filter(d=>permits(d.device_id));
     if(name==='arc_list_devices')return result(res,id,textResult({devices:devices.map(({device_id,name,enabled,online,lastSeen})=>({device_id,name,enabled,online,lastSeen})),instruction:'Pass device_id on every Android call. Choose an enabled, online device.'}));
     if(name==='arc_get_current_device'){
      const selected=devices.find(d=>d.device_id===s?.selected&&d.enabled!==false);
@@ -99,7 +100,7 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
     }
     if(!idOk(args.device_id))return result(res,id,textResult('device_id is required.',true));
     const d=devices.find(d=>d.device_id===args.device_id);
-    if(!d||!resolveDevice(auth.userId,d.device_id))return result(res,id,textResult('Device is not authorized or enabled.',true));
+    if(!d||!await resolveDevice(auth.userId,d.device_id))return result(res,id,textResult('Device is not authorized or enabled.',true));
     if(s?.active)return result(res,id,textResult('Session is busy; retry after the current call.',true));
     if(s)s.selected=d.device_id;
     return result(res,id,textResult({device_id:d.device_id,name:d.name,scope:s?'session':'stateless',instruction:'Include this device_id explicitly in Android tool calls.'}));
@@ -110,7 +111,7 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
    if(requested===undefined&&!s?.selected)return result(res,id,textResult('Select a device or supply device_id before controlling it.',true));
    const target=requested??s?.selected??undefined;
    if(!permits(target))return result(res,id,textResult('Device is not authorized by the client access policy.',true));
-   const b=resolveDevice(auth.userId,target);
+   const b=await resolveDevice(auth.userId,target);
    if(!b)return result(res,id,textResult('Device is not authorized, disabled, or not selected.',true));
    const key=JSON.stringify([auth.userId,b.deviceId]);
    if(busy.size>=maxActive||busy.has(key)||s?.active)return result(res,id,textResult('Device or session is busy; retry after the active call.',true));

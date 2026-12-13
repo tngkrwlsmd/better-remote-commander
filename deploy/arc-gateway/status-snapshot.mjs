@@ -7,17 +7,21 @@ export function publishArcStatus(_dbPath,hub,path='/run/arc-status/status.json',
    hub.restoreLastSeen(old.devices);
   }
  }catch{}
- const publish=()=>{
+ let busy=false,stopped=false;
+ const publish=async()=>{
+  if(busy||stopped)return;busy=true;
   try{
-   const devices=hub.statusSnapshot();
+   const value=hub.statusSnapshot();
+   const devices=value&&typeof value.then==="function"?await value:value;
+   if(stopped)return;
    const data=JSON.stringify({generatedAt:Date.now(),devices});
    if(Buffer.byteLength(data)>262144)throw Error('status_snapshot_too_large');
    writeFileSync(path+'.tmp',data,{mode:0o600});
    renameSync(path+'.tmp',path);
    warned=false;
-  }catch{if(!warned){console.warn('ARC status snapshot unavailable');warned=true;}}
+  }catch{if(!warned){console.warn('ARC status snapshot unavailable');warned=true;}}finally{busy=false;}
  };
  publish();
  const timer=setInterval(publish,interval);timer.unref();
- return ()=>clearInterval(timer);
+ return ()=>{stopped=true;clearInterval(timer);};
 }

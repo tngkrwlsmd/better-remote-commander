@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { WebSocket,WebSocketServer } from 'ws';
 import { buildRelay } from '../dist/app.js';
+import { startArcAuth } from '../dist/features/arc-auth.js';
+import { arcAuthClient } from 'brc-shared/arc-auth-rpc';
 import { issueArcCode,redeemArcCode } from '../dist/features/arc-owner.js';
 import { createReverseHub } from '../../../deploy/arc-gateway/reverse-hub.mjs';
 import { createArcRelay } from '../../../deploy/arc-gateway/arc-relay.mjs';
@@ -24,7 +26,7 @@ test('private operator ingress, BRC and ARC account ownership, one-use registrat
   const dir=mkdtempSync(join(tmpdir(),'multiuser-'));
   const dbPath=join(dir,'relay.sqlite');
   const relay=buildRelay({port:0,host:'127.0.0.1',publicUrl,trustProxy:false,dbFile:dbPath,sessionSecret:'isolated-test-session-secret',adminUser:'owner',adminPassword:'owner-test-password',relayVersion:'test',privateAdminPort:0,privateAdminOrigin:privateUrl},()=>{});
-  let gateway,hub,wa,wb;
+  let gateway,hub,wa,wb,auth;
   try{
     const a=relay.store.getUserByName('owner');
     const b=relay.store.createUser('second','second-test-password');
@@ -93,8 +95,10 @@ test('private operator ingress, BRC and ARC account ownership, one-use registrat
     const all=await(await get(priv+'/admin/arc',ca)).text();assert.match(all,/ARC_ALPHA/);assert.match(all,/ARC_BETA/);assert.doesNotMatch(all,/장치 등록<\/button>/);assert.ok(!all.includes(ea.body.token));assert.equal((await get(priv+'/admin/arc',cb)).status,403);
     assert.equal((await form(pub+'/arc/manage',{csrf:fb,device_id:ea.body.device_id,action:'revoke',confirm:'yes'},cb,publicUrl)).status,404);
     // Isolated, genuine websocket clients and real MCP HTTP dispatch.
-    hub=createReverseHub({dbPath,WebSocketServer,publicBase:publicUrl,authCheckMs:100,heartbeatMs:1000,callTimeoutMs:3000});
-    gateway=createArcRelay({dbPath,publicBase:publicUrl,catalog:cat,reverseHub:hub}).server;
+    const socket=join(dir,"auth.sock");auth=startArcAuth(relay.store.db,socket,publicUrl+"/arc/mcp");await once(auth,"listening");
+    const query=arcAuthClient(socket);
+    hub=createReverseHub({query,WebSocketServer,publicBase:publicUrl,authCheckMs:100,heartbeatMs:1000,callTimeoutMs:3000});
+    gateway=createArcRelay({query,publicBase:publicUrl,catalog:cat,reverseHub:hub}).server;
     const g=await listen(gateway);
     const wurl=g.replace('http:','ws:')+'/arc/connect';
     const wsReject=async(token,path=wurl)=>new Promise((resolve,reject)=>{const w=new WebSocket(path,{headers:{authorization:'Bearer '+token}});w.once('unexpected-response',(_q,r)=>{r.resume();resolve(r.statusCode);});w.once('error',()=>{});w.once('open',()=>{w.terminate();reject(Error('unexpected open'));});});
@@ -135,6 +139,7 @@ test('private operator ingress, BRC and ARC account ownership, one-use registrat
   }finally{
     wa?.terminate();wb?.terminate();hub?.close();
     if(gateway)await new Promise(r=>{gateway.close(r);gateway.closeAllConnections();});
+    if(auth)await new Promise(r=>{auth.close(r);auth.closeAllConnections();});
     relay.http.closeAllConnections();relay.privateHttp?.closeAllConnections();await relay.close();
     delete process.env.BRC_ARC_REVERSE;delete process.env.BRC_ARC_ADMIN;
     rmSync(dir,{recursive:true,force:true});
