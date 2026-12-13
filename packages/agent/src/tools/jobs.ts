@@ -18,6 +18,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
+import {mkdirSync,openSync,writeFileSync,fsyncSync,closeSync,renameSync,unlinkSync,readdirSync,readFileSync,chmodSync} from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
@@ -153,6 +154,8 @@ interface Job {
   endedAt?: number;
   /** true once a finished job's result has been returned to the AI. */
   reported: boolean;
+  recoveryNote?: string;
+  persistenceWarning?: boolean;
   // runtime only
   abort?: AbortController;
   cancelRequested?: boolean;
@@ -165,7 +168,7 @@ interface Job {
 const jobs = new Map<string, Job>();
 const queue: Job[] = [];
 let runningPooled = 0;
-let historyLoaded = false;
+let historyLoaded: Promise<void>|undefined;
 
 const isFinished = (j: Job) => j.status !== 'queued' && j.status !== 'running';
 const jobsDir = () => path.join(homeDir(), 'jobs');
@@ -240,10 +243,12 @@ async function runJob(job: Job): Promise<void> {
   const timer = setTimeout(() => { job.timedOut = true; job.abort!.abort(); }, job.timeoutMs);
   let anyFailed = false;
   try {
+    if (!persist(job)) throw Error('Job checkpoint unavailable; no step dispatched');
     const execute = async () => {
       for (let i = 0; i < job.steps.length; i++) {
         if (signal.aborted) break;
         job.currentStep = i;
+        if (!persist(job)) {anyFailed=true;job.recoveryNote='Checkpoint unavailable; remaining steps were not dispatched.';break;}
         const step = job.steps[i];
         const t0 = Date.now();
         let res: ServerResult;
@@ -257,6 +262,7 @@ async function runJob(job: Job): Promise<void> {
         }
         const ok = !res.isError;
         job.results.push({ index: i, name: stepName(step), ok, ms: Date.now() - t0, output: resultText(res) });
+        if(!persist(job)){anyFailed=true;job.recoveryNote='Step completed, but its checkpoint could not be saved; remaining steps were not dispatched.';break;}
         if (!ok) {
           anyFailed = true;
           if (!job.continueOnError) break;
@@ -267,13 +273,16 @@ async function runJob(job: Job): Promise<void> {
       try { await runExclusiveMutation(execute, signal); }
       catch (error) { if (!signal.aborted) throw error; }
     } else await execute();
+  } catch(e) {
+    anyFailed=true;
+    job.recoveryNote='Job stopped: '+(e instanceof Error?e.message:String(e)).slice(0,500);
   } finally {
     clearTimeout(timer);
     job.status = job.cancelRequested ? 'cancelled' : job.timedOut ? 'timed_out' : anyFailed ? 'failed' : 'succeeded';
     job.endedAt = Date.now();
     job.currentStep = -1;
+    persist(job);
     job.resolveDone!();
-    void persist(job);
     prune();
   }
 }
@@ -293,6 +302,7 @@ function markInternalJobFailure(job:Job,error:unknown):void {
   job.endedAt=Date.now();
   job.currentStep=-1;
   job.results.push({index:job.results.length,name:'internal job execution',ok:false,ms:0,output:'JOB_FAILED: '+message});
+  persist(job);
   job.resolveDone?.();
 }
 
@@ -312,8 +322,8 @@ function cancel(job: Job): boolean {
   if (job.status === 'queued') {
     job.status = 'cancelled';
     job.endedAt = Date.now();
+    persist(job);
     job.resolveDone?.();
-    void persist(job);
   } else {
     job.abort?.abort();
   }
@@ -328,37 +338,82 @@ function serialisable(job: Job) {
   return rest;
 }
 
-async function persist(job: Job): Promise<void> {
-  try {
-    const dir = jobsDir();
-    await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(path.join(dir, `${job.id}.json`), JSON.stringify(serialisable(job)), 'utf8');
-    const files = (await fs.readdir(dir)).filter((f) => f.endsWith('.json')).sort();
-    for (const f of files.slice(0, Math.max(0, files.length - KEEP_ON_DISK))) await fs.unlink(path.join(dir, f)).catch(() => {});
-  } catch { /* ignore */ }
+/** Atomically persist before acknowledgement and before each dispatch. */
+function persist(job: Job): boolean {
+  let tmp:string|undefined;
+  let fd:number|undefined;
+  try{
+    const dir=jobsDir();
+    mkdirSync(dir,{recursive:true,mode:0o700});
+    if(process.platform!=='win32')chmodSync(dir,0o700);
+    tmp=path.join(dir,job.id+'.'+process.pid+'.'+randomBytes(4).toString('hex')+'.tmp');
+    fd=openSync(tmp,'wx',0o600);
+    job.persistenceWarning=false;
+    writeFileSync(fd,JSON.stringify(serialisable(job)),'utf8');
+    fsyncSync(fd);closeSync(fd);fd=undefined;
+    renameSync(tmp,path.join(dir,job.id+'.json'));tmp=undefined;
+    if(process.platform!=='win32'){const dfd=openSync(dir,'r');try{fsyncSync(dfd);}finally{closeSync(dfd);}}
+    return true;
+  }catch{
+    job.persistenceWarning=true;
+    return false;
+  }finally{
+    if(fd!==undefined)try{closeSync(fd);}catch{}
+    if(tmp)try{unlinkSync(tmp);}catch{}
+  }
 }
-
-async function loadHistory(): Promise<void> {
-  if (historyLoaded) return;
-  historyLoaded = true;
-  try {
-    const files = (await fs.readdir(jobsDir())).filter((f) => f.endsWith('.json')).sort().slice(-100);
-    for (const f of files) {
-      try {
-        const j = JSON.parse(await fs.readFile(path.join(jobsDir(), f), 'utf8')) as Job;
-        if (!j?.id || jobs.has(j.id)) continue;
-        if (j.status === 'queued' || j.status === 'running') j.status = 'cancelled';
-        j.reported = true;
-        j.done = Promise.resolve();
-        jobs.set(j.id, j);
-      } catch { /* skip bad file */ }
+function recoverRecord(j:Job):Job {
+  if(j.status==='queued'||j.status==='running'){
+    j.status='failed';j.endedAt=Date.now();
+    j.recoveryNote='Agent restarted before the job finished. A dispatched step may still have side effects or be running; execution outcome is unknown. Check the actual state before retrying. No step was replayed.';
+    persist(j);
+  }
+  j.reported=true;j.done=Promise.resolve();
+  return j;
+}
+const validId=(id:string)=>/^j[a-z0-9]{8,64}$/.test(id);
+function restoreJobById(id:string):Job|undefined{
+  const live=jobs.get(id);if(live)return live;
+  if(!validId(id))return;
+  try{
+    const j=JSON.parse(readFileSync(path.join(jobsDir(),id+'.json'),'utf8')) as Job;
+    if(j.id!==id||!Array.isArray(j.steps)||!Array.isArray(j.results))return;
+    recoverRecord(j);jobs.set(id,j);return j;
+  }catch{return;}
+}
+function loadHistory():Promise<void>{
+  if(!historyLoaded)historyLoaded=(async()=>{
+    try{
+      const files=(await fs.readdir(jobsDir())).filter(f=>f.endsWith('.json')&&validId(f.slice(0,-5))).sort().slice(-KEEP_ON_DISK);
+      for(const f of files.slice(-100))restoreJobById(f.slice(0,-5));
+      for(const f of files.slice(0,Math.max(0,files.length-100))){
+        try{
+          const j=JSON.parse(await fs.readFile(path.join(jobsDir(),f),'utf8')) as Job;
+          if(j.id===f.slice(0,-5)&&(j.status==='queued'||j.status==='running'))recoverRecord(j);
+        }catch{}
+      }
+    }catch{}
+  })();
+  return historyLoaded;
+}
+function pruneDisk():void{
+  try{
+    const dir=jobsDir();
+    const files=readdirSync(dir).filter(f=>f.endsWith('.json')&&validId(f.slice(0,-5))).sort();
+    let excess=files.length-KEEP_ON_DISK;
+    for(const f of files){
+      if(excess<=0)break;
+      const j=jobs.get(f.slice(0,-5))??JSON.parse(readFileSync(path.join(dir,f),'utf8')) as Job;
+      if(j.status==='queued'||j.status==='running'||j.persistenceWarning)continue;
+      unlinkSync(path.join(dir,f));excess--;
     }
-  } catch { /* no dir yet */ }
+  }catch{}
 }
 
 function prune(): void {
   const finished = [...jobs.values()].filter(isFinished).sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0));
-  for (const j of finished.slice(0, Math.max(0, finished.length - KEEP_IN_MEMORY))) jobs.delete(j.id);
+  for (const j of finished.slice(0, Math.max(0, finished.length - KEEP_IN_MEMORY))) if(!j.persistenceWarning) jobs.delete(j.id);
+  pruneDisk();
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +444,8 @@ function headline(j: Job): string {
 
 function detail(j: Job, outputChars: number, stepOffset=0, stepLimit=10): string {
   let s = headline(j);
+  if(j.recoveryNote)s+="\n  "+j.recoveryNote;
+  if(j.persistenceWarning)s+="\n  WARNING: durable job checkpoint could not be saved; retrieve the result now.";
   const selected=j.results.slice(stepOffset,stepOffset+stepLimit);
   let rendered=0;
   for (const r of selected) {
@@ -406,6 +463,7 @@ function detail(j: Job, outputChars: number, stepOffset=0, stepLimit=10): string
 
 function select(a: { ids?: string[]; group?: string }): { picked: Job[]; missing: string[] } {
   if (a.ids?.length) {
+    for(const id of a.ids)restoreJobById(id);
     const missing = a.ids.filter((id) => !jobs.has(id));
     return { picked: a.ids.map((id) => jobs.get(id)).filter((j): j is Job => !!j), missing };
   }
@@ -468,6 +526,7 @@ export async function handleSpawnJob(args: unknown): Promise<ServerResult> {
   if (bad) return text(`Tool "${(bad as { tool: string }).tool}" cannot be used inside a job.`, true);
   await loadHistory();
   const job = createJob(steps, { label: a.label, group: a.group, continueOnError: a.continue_on_error, timeoutMs: a.timeout_ms });
+  if(!persist(job)){jobs.delete(job.id);return text("JOB_PERSISTENCE_FAILED: job was not dispatched",true);}
   enqueue(job);
   const pos = job.status === 'queued' ? ` (queued: ${MAX_CONCURRENT_JOBS} jobs run at once)` : '';
   const report = text(`Started job ${job.id}${job.label ? ` "${job.label}"` : ''}${job.group ? ` in group ${job.group}` : ''} with ${steps.length} step(s)${pos}.\nUse jobs with action=wait to collect the result.`);
@@ -492,7 +551,7 @@ export async function handleGetJob(args: unknown): Promise<ServerResult> {
   const parsed = GetJobArgsSchema.safeParse(args);
   if (!parsed.success) return text(`Invalid arguments for jobs get: ${parsed.error.message}`, true);
   await loadHistory();
-  const j = jobs.get(parsed.data.id);
+  const j = restoreJobById(parsed.data.id);
   if (!j) return text(`Unknown job id: ${parsed.data.id}`, true);
   const out = detail(j, parsed.data.output_chars,parsed.data.step_offset,parsed.data.step_limit);
   if (isFinished(j) && !out.includes('[MORE JOB STEPS:')) j.reported = true;
@@ -510,9 +569,9 @@ export async function handleListJobs(args: unknown): Promise<ServerResult> {
   else if (a.status === 'finished') list = list.filter(isFinished);
   else if (a.status) list = list.filter((j) => j.status === a.status);
   list.sort((x, y) => y.createdAt - x.createdAt);
-  if (!list.length) return text('No jobs.');
+  if (!list.length) return {...text('No jobs.'),structuredContent:{count:0}};
   const shown = list.slice(0, a.limit);
-  return text(`${list.length} job(s)${list.length > shown.length ? `, showing ${shown.length}` : ''}:\n${shown.map((j) => `  ${headline(j)}`).join('\n')}`);
+  return {...text(`${list.length} job(s)${list.length > shown.length ? `, showing ${shown.length}` : ''}:\n${shown.map((j) => `  ${headline(j)}`).join('\n')}`),structuredContent:{count:list.length}};
 }
 
 export async function handleCancelJob(args: unknown): Promise<ServerResult> {
@@ -520,6 +579,7 @@ export async function handleCancelJob(args: unknown): Promise<ServerResult> {
   if (!parsed.success) return text(`Invalid arguments for jobs cancel: ${parsed.error.message}`, true);
   const a = parsed.data;
   if (!a.all && !a.ids?.length && !a.group) return text('jobs cancel needs ids, group or all=true.', true);
+  await loadHistory();
   const picked = a.all ? [...jobs.values()] : select(a).picked;
   const cancelled = picked.filter(cancel);
   await Promise.race([Promise.all(cancelled.map((j) => j.done)), new Promise((r) => setTimeout(r, 5_000))]);
@@ -538,6 +598,11 @@ export async function handleRunParallel(args: unknown): Promise<ServerResult> {
 
   const group = `par-${Date.now().toString(36)}`;
   const batch = a.calls.map((c, i) => createJob([c], { label: c.label ?? `#${i + 1} ${stepName(c)}`, group }));
+  // Checkpoint the whole batch before dispatching anything.
+  if(!batch.every(j=>persist(j))){
+    for(const j of batch){j.status='failed';j.endedAt=Date.now();j.recoveryNote='Batch checkpoint failed; no step dispatched.';persist(j);j.resolveDone?.();}
+    return text('JOB_PERSISTENCE_FAILED: batch was not dispatched',true);
+  }
   // Own worker pool, separate from spawn_job's slots, so quick reads are never stuck behind long jobs.
   let next = 0;
   const worker = async () => {

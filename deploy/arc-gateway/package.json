@@ -1,0 +1,17 @@
+{
+  "name": "brc-arc-relay",
+  "private": true,
+  "version": "2.0.18",
+  "type": "module",
+  "files": [
+    "arc-relay.mjs",
+    "mcp.mjs",
+    "reverse-hub.mjs",
+    "status-snapshot.mjs",
+    "android-tools.json"
+  ],
+  "dependencies": {
+    "brc-shared": "workspace:*",
+    "ws": "8.21.3"
+  }
+}

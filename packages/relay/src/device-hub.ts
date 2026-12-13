@@ -54,6 +54,37 @@ export class DeviceHub {
   private pending = new Map<string, Pending>();
   private adminPending = new Map<string, { deviceId: string; resolve: (r: PluginAdminOutcome) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private heartbeat: NodeJS.Timeout;
+  private draining = false;
+  private closed = false;
+
+  beginDrain(): void { this.draining = true; }
+  resume(): void { if (!this.closed) this.draining = false; }
+  pendingCount(): number { return this.pending.size + this.adminPending.size; }
+
+  /** Query only active-job counts from connected agents. Unknown is never treated as idle. */
+  async deploymentCheck(): Promise<{ready:boolean; pending:number; activeJobs:number; unknownDevices:number}> {
+    this.beginDrain();
+    const pending = this.pendingCount();
+    if (pending) return {ready:false,pending,activeJobs:0,unknownDevices:0};
+    const devices = this.list();
+    if (devices.length > 64) return {ready:false,pending:0,activeJobs:0,unknownDevices:devices.length};
+    let activeJobs=0,unknownDevices=0;
+    await Promise.all(devices.map(async device => {
+      try {
+        const r = await this.call(device.deviceId,'jobs',{action:'list',status:'active',limit:1},{timeoutMs:4000,maintenanceProbe:true});
+        const output = r.content.filter(c=>c.type==='text').map(c=>c.text??'').join('\n').trim();
+        if(r.isError) throw Error('job query failed');
+        const count=r.structuredContent?.count;
+        if(typeof count==='number'&&Number.isSafeInteger(count)&&count>=0){activeJobs+=count;return;}
+        if(output==='No jobs.') return;
+        const m = /^(\d+) job\(s\)(?:, showing \d+)?:/.exec(output);
+        if(!m || !Number.isSafeInteger(Number(m[1]))) throw Error('unknown job response');
+        activeJobs+=Number(m[1]);
+      } catch { unknownDevices++; }
+    }));
+    const remaining=this.pendingCount();
+    return {ready:!remaining&&!activeJobs&&!unknownDevices,pending:remaining,activeJobs,unknownDevices};
+  }
 
   onHello?: (device: DeviceInfo, tools: ToolDefinition[]) => void;
   /** Called with every (sanitised) plugin report, e.g. to persist the last-known list. */
@@ -67,6 +98,7 @@ export class DeviceHub {
 
   /** Attach an authenticated socket; the agent must send `hello` as its first frame. */
   attach(socket: WebSocket, ownerId: string, expectedDeviceId?: string): void {
+    if (this.draining) { socket.close(1012, 'relay maintenance'); return; }
     let deviceId: string | null = null;
 
     socket.on('message', (raw) => {
@@ -74,6 +106,7 @@ export class DeviceHub {
       if (!msg) return;
 
       if (msg.type === 'hello') {
+        if(this.draining)return socket.close(1012,'relay maintenance');
         // Bound and validate the advertised catalog: a malformed or huge hello must not be stored or routed.
         if (!msg.device || typeof msg.device.deviceId !== 'string' || !Array.isArray(msg.tools) || msg.tools.length > 256
           || msg.tools.some((t) => !t || typeof t.name !== 'string' || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(t.name)
@@ -178,7 +211,8 @@ export class DeviceHub {
   }
 
   /** Route a tool call to a device. Throws if offline or timed out. */
-  call(deviceId: string, tool: string, args: Record<string, unknown>, opts: { client?: CallMessage['client']; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<ToolResult> {
+  call(deviceId: string, tool: string, args: Record<string, unknown>, opts: { client?: CallMessage['client']; timeoutMs?: number; signal?: AbortSignal; maintenanceProbe?: boolean } = {}): Promise<ToolResult> {
+    if (this.draining && !(opts.maintenanceProbe && tool==='jobs' && args.action==='list' && args.status==='active')) return Promise.reject(new Error('RELAY_DRAINING: request was not dispatched; retry after maintenance'));
     const dev = this.devices.get(deviceId);
     if (!dev) return Promise.reject(new Error(`DEVICE_OFFLINE: ${deviceId}`));
     if (!dev.tools.some((t) => t.name === tool)) return Promise.reject(new Error(`UNKNOWN_TOOL: ${tool}`));
@@ -219,6 +253,7 @@ export class DeviceHub {
    * Rejects with DEVICE_OFFLINE, PLUGINS_UNSUPPORTED (agent never sent `plugins`) or ADMIN_TIMEOUT.
    */
   pluginAdmin(deviceId: string, req: PluginAdminRequest, timeoutMs = 30_000): Promise<PluginAdminOutcome> {
+    if (this.draining) return Promise.reject(new Error('RELAY_DRAINING: request was not dispatched; retry after maintenance'));
     const dev = this.devices.get(deviceId);
     if (!dev) return Promise.reject(new Error(`DEVICE_OFFLINE: ${deviceId}`));
     if (!dev.plugins) return Promise.reject(new Error('PLUGINS_UNSUPPORTED: this agent version does not support plugins; update brc-agent'));
@@ -274,10 +309,14 @@ export class DeviceHub {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed=true;
+    this.beginDrain();
     clearInterval(this.heartbeat);
-    for (const d of this.devices.values()) d.socket.close(1001, 'relay shutdown');
-    for (const p of this.pending.values()) { clearTimeout(p.timer); p.cleanup(); p.reject(new Error('RELAY_SHUTDOWN')); }
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.cleanup(); p.reject(new Error('RELAY_SHUTDOWN: operation outcome may be unknown; query job status before retrying')); }
     this.pending.clear();
-    for (const p of this.adminPending.values()) { clearTimeout(p.timer); p.reject(new Error('RELAY_SHUTDOWN')); }
+    for (const p of this.adminPending.values()) { clearTimeout(p.timer); p.reject(new Error('RELAY_SHUTDOWN: operation outcome may be unknown')); }
+    this.adminPending.clear();
+    for (const d of this.devices.values()) d.socket.close(1001, 'relay shutdown');
   }
 }

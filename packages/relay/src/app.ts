@@ -13,6 +13,7 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import cookieParser from 'cookie-parser';
 import { createServer, type Server as HttpServer } from 'node:http';
+import { trackServerSockets, closeTrackedServer, waitForIdle, type DeploymentCheck } from './lifecycle.js';
 import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
 import { existsSync, statSync } from 'node:fs';
@@ -86,7 +87,7 @@ export function loadConfig(): RelayConfig {
 const DEVICE_CODE_TTL_MS = 15 * 60_000;
 const DEVICE_POLL_INTERVAL_S = 5;
 
-export interface Relay { http: HttpServer; privateHttp?: HttpServer; hub: DeviceHub; store: SqliteStore; close(): Promise<void> }
+export interface Relay { http: HttpServer; privateHttp?: HttpServer; hub: DeviceHub; store: SqliteStore; prepareDeploy(): Promise<DeploymentCheck>; resume(): void; close(): Promise<void> }
 
 export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) => void): Relay {
   const store = new SqliteStore(cfg.dbFile);
@@ -105,6 +106,8 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   const skillsOn = process.env.BRC_SKILLS === '1';
   const estimator = new McpTrafficEstimator(store, log, mcpEstimatesEnabled());
 
+  let draining=false;
+  let closing: Promise<void>|undefined;
   const app = express();
   app.set('trust proxy', cfg.trustProxy ? 1 : false);
   app.disable('x-powered-by');
@@ -120,6 +123,15 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     res.setHeader('Cache-Control', 'no-store');
     if (cfg.publicUrl.startsWith('https://')) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     next();
+  });
+
+  app.get('/health', (_req,res)=>res.json({ok:true}));
+  app.get('/ready', (_req,res)=>res.status(draining?503:200).json({ready:!draining}));
+  app.use((_req,res,next)=>{
+    if (!draining) return next();
+    res.setHeader('Connection','close');
+    res.setHeader('Retry-After','5');
+    return res.status(503).json({error:'relay_draining',message:'Request was not dispatched; retry after maintenance'});
   });
 
   const alerts = new SecurityAlerts(process.env.BRC_SECURITY_ALERT_WEBHOOK, log);
@@ -336,7 +348,6 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   });
 
   // Public liveness only; operational details stay behind authenticated interfaces.
-  app.get('/health', (_req, res) => res.json({ ok: true }));
 
   /* ---------- device pairing (OAuth device-authorization style) ---------- */
   app.post('/device/start', express.json({ limit: '4kb' }), (req, res) => {
@@ -786,9 +797,11 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   const http = createServer(app);
   const privateHttp = cfg.privateAdminPort === undefined ? undefined : createServer((req,res)=>{privateRequests.add(req);app(req,res);});
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
+  const sockets=trackServerSockets(http), privateSockets=privateHttp?trackServerSockets(privateHttp):undefined;
 
   const upgradeBudget = new RequestBudget(120, 1200);
   http.on('upgrade', (req, socket, head) => {
+    if(draining){socket.end('HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');return;}
     const url = new URL(req.url ?? '/', cfg.publicUrl);
     if (url.pathname !== '/ws') return socket.destroy();
     if (url.searchParams.has('token')) {
@@ -824,6 +837,32 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
 
   return {
     http, privateHttp, hub, store,
-    close: async () => { activityStreams.close(); alerts.close(); discord.close(); clearInterval(housekeeping); clearInterval(usagePrune); await estimator.close(); hub.close(); wss.close(); await new Promise<void>((r) => http.close(() => r())); if(privateHttp?.listening) await new Promise<void>(r=>privateHttp.close(()=>r())); store.close(); },
+    prepareDeploy: async () => {
+      if (closing) return {ready:false,pending:hub.pendingCount(),activeJobs:0,unknownDevices:0};
+      draining=true;
+      const check=await hub.deploymentCheck();
+      const online=new Set(hub.list().map(d=>d.deviceId));
+      const registered=store.db.prepare("SELECT device_id FROM devices").all() as {device_id:string}[];
+      return {...check,offlineDevices:registered.filter(d=>!online.has(d.device_id)).length};
+    },
+    resume: () => { if (!closing) {draining=false;hub.resume();} },
+    close: () => {
+      if(closing) return closing;
+      draining=true;hub.beginDrain();
+      closing=(async()=>{
+        activityStreams.close();alerts.close();discord.close();clearInterval(housekeeping);clearInterval(usagePrune);
+        const httpDone=closeTrackedServer(http,sockets);
+        const privateDone=privateHttp&&privateSockets?closeTrackedServer(privateHttp,privateSockets):Promise.resolve();
+        const estimatesDone=estimator.close();
+        await waitForIdle(()=>hub.pendingCount(),1500);
+        hub.close();
+        // Include upgraded sockets that did not complete agent hello.
+        const wsDone=new Promise<void>(r=>wss.close(()=>r()));
+        for(const ws of wss.clients) ws.terminate();
+        await Promise.all([httpDone,privateDone,estimatesDone,wsDone]);
+        store.close();
+      })();
+      return closing;
+    },
   };
 }

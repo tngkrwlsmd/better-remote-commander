@@ -5,6 +5,7 @@ applyLegacyEnv();
 // Keep database files, WAL and any newly generated credentials private.
 if (process.platform !== 'win32') process.umask(0o077);
 import { buildRelay, loadConfig } from './app.js';
+import { installMaintenanceControl } from './maintenance.js';
 
 const cfg = loadConfig();
 if (!cfg.adminPassword) { console.error('BRC_ADMIN_PASSWORD is required'); process.exit(2); }
@@ -26,6 +27,15 @@ relay.http.listen(cfg.port, cfg.host, () => {
 
 if (relay.privateHttp && cfg.privateAdminPort !== undefined) relay.privateHttp.listen(cfg.privateAdminPort,cfg.host,()=>log('info','private operator listener ready'));
 
-const stop = async () => { log('info', 'shutting down'); await relay.close(); process.exit(0); };
+const maintenancePath=process.env.BRC_MAINTENANCE_SOCKET;
+const stopControl=process.platform!=='win32'&&maintenancePath?installMaintenanceControl(relay,log,maintenancePath):()=>{};
+let stopping=false;
+const stop = async () => {
+  if(stopping)return;
+  stopping=true;log('info','shutting down: draining requests');
+  const deadline=setTimeout(()=>{log('error','shutdown deadline exceeded');process.exit(1);},8500);
+  try{stopControl();await relay.close();clearTimeout(deadline);log('info','shutdown complete');process.exit(0);}
+  catch{clearTimeout(deadline);log('error','shutdown failed');process.exit(1);}
+};
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);

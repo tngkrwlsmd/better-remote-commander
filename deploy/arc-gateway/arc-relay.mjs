@@ -4,6 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { validateOAuthAccess } from 'brc-shared/oauth-access';
+import { trackServerSockets,closeTrackedServer,waitForIdle } from 'brc-shared/lifecycle';
+import { installMaintenanceControl } from 'brc-shared/maintenance';
 import { createReverseHub } from './reverse-hub.mjs';
 import { createArcMcp } from './mcp.mjs';
 import { publishArcStatus } from './status-snapshot.mjs';
@@ -19,12 +22,11 @@ export function verifyToken(dbPath,audience,auth,now=Date.now()) {
   if (!match) return {status:401,error:'invalid_token'};
   const db = new DatabaseSync(dbPath,{readOnly:true,timeout:1000});
   try {
-    const row = db.prepare("SELECT user_id,client_id,scopes,resource,expires_at,revoked FROM tokens WHERE token_hash=? AND kind='access'").get(sha(match[1]));
-    if (!row || row.revoked !== 0 || !Number.isSafeInteger(row.expires_at) || row.expires_at <= now || row.resource !== audience)
-      return {status:401,error:'invalid_token'};
-    if (typeof row.user_id !== 'string' || !row.user_id || typeof row.client_id !== 'string' || !row.client_id ||
-        typeof row.scopes !== 'string' || !row.scopes.split(/\s+/).includes(SCOPE)) return {status:403,error:'insufficient_scope'};
-    return {status:200,userId:row.user_id,clientId:row.client_id};
+    const row = db.prepare("SELECT t.user_id,t.client_id,t.scopes,t.resource,t.expires_at,t.revoked FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.kind='access'").get(sha(match[1]));
+    const checked=validateOAuthAccess(row,audience,now);
+    if(!checked)return {status:401,error:'invalid_token'};
+    if(!checked.scopes.includes(SCOPE))return {status:403,error:'insufficient_scope'};
+    return {status:200,userId:checked.userId,clientId:checked.clientId};
   } finally { db.close(); }
 }
 
@@ -34,6 +36,7 @@ export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,revers
  const metadataPath='/.well-known/oauth-protected-resource/arc/mcp';
  const route={audience:base+'/arc/mcp',metadata:base+metadataPath};
  const mcp=createArcMcp({catalog,listDevices:hub.list,resolveDevice:hub.resolve,invoke:hub.invoke,verify:(audience,auth,now)=>verifyToken(dbPath,audience,auth,now),clock,...mcpOptions});
+ let draining=false,closing;
  const server=http.createServer({maxHeaderSize:16384},(req,res)=>{
   let path;
   try{path=new URL(req.url??'/','http://127.0.0.1').pathname;}catch{return json(res,400,{error:'invalid_request'});}
@@ -41,6 +44,8 @@ export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,revers
    if(req.method!=='GET')return json(res,405,{error:'method_not_allowed'},{Allow:'GET'});
    return json(res,200,{ok:true});
   }
+  if(path==='/ready')return json(res,draining?503:200,{ready:!draining});
+  if(draining)return json(res,503,{error:'relay_draining',message:'Request was not dispatched; retry after maintenance'},{'Retry-After':'5',Connection:'close'});
   if(path===metadataPath||path==='/arc'||path==='/arc/'){
    if(req.method!=='GET')return json(res,405,{error:'method_not_allowed'},{Allow:'GET'});
    return json(res,200,{resource:route.audience,authorization_servers:[base],scopes_supported:[SCOPE],resource_name:'Android Remote Control (ARC)'});
@@ -52,8 +57,24 @@ export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,revers
  server.requestTimeout=120000;
  server.maxConnections=maxConnections;
  server.on('clientError',(_err,socket)=>socket.destroy());
+ const sockets=trackServerSockets(server);
  hub.attach(server);
- return {server,hub};
+ const pendingCount=()=>hub.pendingCount?.()??0;
+ return {server,hub,
+  async prepareDeploy(){if(closing)return {ready:false,pending:pendingCount(),activeJobs:0,unknownDevices:0};draining=true;hub.beginDrain?.();const pending=pendingCount();return {ready:pending===0,pending,activeJobs:0,unknownDevices:0,offlineDevices:hub.offlineCount?.()??0};},
+  resume(){if(!closing){draining=false;hub.resume?.();}},
+  close(){
+   if(closing)return closing;
+   draining=true;hub.beginDrain?.();
+   closing=(async()=>{
+    const done=closeTrackedServer(server,sockets);
+    await waitForIdle(pendingCount,1500);
+    hub.close?.();
+    await done;
+   })();
+   return closing;
+  }
+ };
 }
 
 if(import.meta.url===pathToFileURL(process.argv[1]??'').href){
@@ -61,9 +82,21 @@ if(import.meta.url===pathToFileURL(process.argv[1]??'').href){
  const publicBase=process.env.ARC_PUBLIC_ORIGIN??'https://relay.example.invalid';
  const dbPath='/data/relay.sqlite';
  const catalog=JSON.parse(readFileSync(new URL('./android-tools.json',import.meta.url),'utf8'));
- const {WebSocketServer}=createRequire('/app/package.json')('ws');
- const {server,hub}=createArcRelay({dbPath,publicBase,catalog,WebSocketServer});
- const stop=publishArcStatus(dbPath,hub);
- server.once('close',stop);
+ const {WebSocketServer}=createRequire(import.meta.url)('ws');
+ const relay=createArcRelay({dbPath,publicBase,catalog,WebSocketServer});
+ const {server,hub}=relay;
+ const stopStatus=publishArcStatus(dbPath,hub);
+ server.once('close',stopStatus);
+ process.umask(0o077);
+ let stopControl=()=>{};
+ if(process.env.ARC_MAINTENANCE_SOCKET){stopControl=installMaintenanceControl(relay,(level,msg)=>console.log('ARC '+level+' '+msg),process.env.ARC_MAINTENANCE_SOCKET);}
+ let stopping=false;
+ async function stop(){
+  if(stopping)return;stopping=true;console.log('ARC shutting down: draining requests');
+  const timer=setTimeout(()=>{console.error('ARC shutdown deadline exceeded');process.exit(1);},8500);
+  try{stopControl();stopStatus();await relay.close();clearTimeout(timer);console.log('ARC shutdown complete');process.exit(0);}
+  catch{clearTimeout(timer);console.error('ARC shutdown failed');process.exit(1);}
+ }
+ process.on('SIGTERM',stop);process.on('SIGINT',stop);
  server.listen(port,'127.0.0.1',()=>console.log('ARC Relay listening on loopback:'+port));
 }

@@ -12,6 +12,7 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
   const base=new URL(publicBase).origin;
   const wss=new WebSocketServer({noServer:true,maxPayload:MAX_REPLY,perMessageDeflate:false});
   const sessions=new Map();
+  let draining=false,closed=false;
   const dbRead=fn=>{
     const db=new DatabaseSync(dbPath,{readOnly:true,timeout:1000});
     try{return reverseExists(db)?fn(db):null;}finally{db.close();}
@@ -43,6 +44,7 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
   const reject=(socket,status,reason)=>socket.end('HTTP/1.1 '+status+' '+reason+'\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
   const onUpgrade=(req,socket,head)=>{
     socket.on('error',()=>{});
+    if(draining)return reject(socket,503,'Service Unavailable');
     if(req.url!=='/arc/connect')return reject(socket,404,'Not Found');
     if(req.headers.origin&&req.headers.origin!==base)return reject(socket,403,'Forbidden');
     if(!allowUpgrade())return reject(socket,429,'Too Many Requests');
@@ -85,6 +87,7 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
   },authCheckMs);
   heartbeat.unref();check.unref();
   async function invoke(backend,name,args){
+    if(draining)throw Error('relay_draining_not_dispatched');
     const s=sessions.get(backend.deviceId);
     if(!s||s.userId!==backend.userId||s.ws.readyState!==1)throw Error('device_offline');
     if(!authorized(s)){retire(s,'device_revoked');throw Error('device_revoked');}
@@ -103,6 +106,11 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
   return {
     list,resolve,invoke,connectionStatus:()=>[...sessions.values()].filter(s=>s.ws.readyState===1).map(s=>({deviceId:s.deviceId,lastSeen:s.lastSeen})),online:(owner,id)=>sessions.get(id)?.userId===owner,
     attach(server){server.on('upgrade',onUpgrade);server.once('close',()=>this.close());},
-    close(){clearInterval(heartbeat);clearInterval(check);for(const s of sessions.values())retire(s,'gateway_closed');wss.close();}
+    beginDrain(){draining=true;},
+    resume(){if(!closed)draining=false;},
+    pendingCount(){return [...sessions.values()].filter(s=>s.pending).length;},
+    offlineCount(){return (dbRead(db=>db.prepare("SELECT device_id FROM arc_reverse_devices WHERE enabled=1").all())??[]).filter(d=>!sessions.has(d.device_id)).length;},
+    close(){if(closed)return;closed=true;draining=true;clearInterval(heartbeat);clearInterval(check);for(const s of sessions.values())retire(s,'gateway_closed_execution_unknown');for(const ws of wss.clients)ws.terminate();wss.close();}
+
   };
 }

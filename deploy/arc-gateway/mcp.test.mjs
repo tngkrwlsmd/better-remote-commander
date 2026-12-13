@@ -13,12 +13,14 @@ const close=s=>new Promise(r=>{s.close(r);s.closeAllConnections?.();});
 test('single ARC endpoint lists, selects and explicitly routes both devices, while isolating OAuth owners and sessions',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'arc-multiplex-')),dbPath=join(dir,'db.sqlite');
  const db=new DatabaseSync(dbPath);
+ db.exec("CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('A'),('B');");
  db.exec('CREATE TABLE tokens(token_hash TEXT PRIMARY KEY,kind TEXT,user_id TEXT,client_id TEXT,scopes TEXT,resource TEXT,expires_at INTEGER,revoked INTEGER)');
  let i=0,now=Date.now();
  function mint(user,client,resource='/arc/mcp',scopes='mcp:tools',revoked=0){
   const t='brc_at_'+String(++i).padStart(40,'x');
   db.prepare('INSERT INTO tokens VALUES(?,?,?,?,?,?,?,?)').run(createHash('sha256').update(t).digest('hex'),'access',user,client,scopes,base+resource,now+3600000,revoked);return t;
  }
+ const orphan=mint('missing','C');
  const a=mint('A','C'),other=mint('A','other'),b=mint('B','C'),old=mint('A','C','/arc-emulator/mcp'),bad=mint('A','C','/arc/mcp','other'),revoked=mint('A','C','/arc/mcp','mcp:tools',1);
  db.close();
  const hits=[],devices={A:[{device_id:'phone',name:'Phone'},{device_id:'emulator',name:'Emulator'}],B:[{device_id:'other-phone',name:'Other'}]};
@@ -33,7 +35,7 @@ test('single ARC endpoint lists, selects and explicitly routes both devices, whi
   }
   const call=(token,name,args={},sid)=>rpc(token,'tools/call',{name,arguments:args},sid);
   const value=r=>JSON.parse(r.body.result.content[0].text);
-  for(const [token,status] of [[undefined,401],[old,401],[bad,403],[revoked,401]])assert.equal((await rpc(token,'tools/list')).status,status);
+  for(const [token,status] of [[undefined,401],[orphan,401],[old,401],[bad,403],[revoked,401]])assert.equal((await rpc(token,'tools/list')).status,status);
   assert.equal((await rpc(a,'tools/list',{},undefined,{origin:'https://wrong.test'})).status,403);
   const init=await rpc(a,'initialize');assert.equal(init.status,200);assert.ok(init.sid);const sid=init.sid;
   const sid2=(await rpc(a,'initialize')).sid;
@@ -70,4 +72,19 @@ test('single ARC endpoint lists, selects and explicitly routes both devices, whi
   assert.equal((await call(a,'arc_list_devices',{},sid)).status,404);
   now+=60001;assert.equal((await call(a,'arc_list_devices',{},sid2)).status,404);
  }finally{if(gate)await close(gate);rmSync(dir,{recursive:true,force:true});}
+});
+
+test('ARC maintenance denies new requests, resumes and closes within budget',async()=>{
+ let pending=1,draining=false,closed=false;
+ const hub={list:()=>[],resolve:()=>null,invoke:async()=>{},attach:()=>{},pendingCount:()=>pending,beginDrain:()=>{draining=true;},resume:()=>{draining=false;},close:()=>{closed=true;pending=0;}};
+ const relay=createArcRelay({dbPath:':memory:',publicBase:'https://example.test',catalog,reverseHub:hub});
+ const port=await listen(relay.server);const base='http://127.0.0.1:'+port;
+ try{
+  assert.equal((await relay.prepareDeploy()).ready,false);assert.equal(draining,true);
+  assert.equal((await fetch(base+'/health')).status,200);
+  assert.equal((await fetch(base+'/ready')).status,503);
+  assert.equal((await fetch(base+'/arc/mcp')).status,503);
+  relay.resume();assert.equal((await fetch(base+'/ready')).status,200);
+  const start=Date.now();await relay.close();assert.ok(Date.now()-start<9000);assert.equal(closed,true);
+ }finally{await relay.close();}
 });

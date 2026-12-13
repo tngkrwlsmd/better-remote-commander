@@ -1,10 +1,14 @@
 # BRC relay image (multi-stage, pnpm workspace, node 24 for node:sqlite)
-FROM node:24-alpine AS build
+ARG NODE_BASE_IMAGE=node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4
+FROM ${NODE_BASE_IMAGE} AS build
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NODE_OPTIONS=--max-old-space-size=320
 RUN corepack enable
 WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/tsconfig.json packages/shared/
 COPY packages/relay/package.json packages/relay/tsconfig.json packages/relay/
+COPY packages/agent/package.json packages/agent/
+COPY deploy/arc-gateway/package.json deploy/arc-gateway/
 RUN pnpm install --frozen-lockfile --filter brc-relay... --config.confirmModulesPurge=false
 COPY packages/shared/src packages/shared/src
 COPY packages/relay/src packages/relay/src
@@ -12,7 +16,10 @@ RUN pnpm --filter brc-shared build && pnpm --filter brc-relay build
 RUN mkdir -p packages/relay/dist/release && cp -a packages/relay/src/release/. packages/relay/dist/release/
 RUN pnpm --filter brc-relay --prod deploy --legacy /out
 
-FROM node:24-alpine
+FROM ${NODE_BASE_IMAGE}
+ARG SOURCE_REVISION=unknown
+ARG SOURCE_TREE=unknown
+LABEL org.opencontainers.image.revision="${SOURCE_REVISION}" io.brc.source.tree="${SOURCE_TREE}"
 ENV NODE_ENV=production PORT=3000 HOST=0.0.0.0 BRC_DB=/data/relay.sqlite
 RUN addgroup -S rdp && adduser -S rdp -G rdp && mkdir -p /data && chown rdp:rdp /data
 WORKDIR /app

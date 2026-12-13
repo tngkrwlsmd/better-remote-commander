@@ -10,6 +10,7 @@ import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { OAuthClientInformationFull, OAuthTokens, OAuthTokenRevocationRequest } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { InvalidGrantError, InvalidRequestError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { SqliteStore, randomToken, sha256 } from '../store/sqlite.js';
+import { validateOAuthAccess } from 'brc-shared/oauth-access';
 
 export const SCOPES = ['mcp:tools'];
 const AUTH_CODE_TTL_MS = 10 * 60_000;
@@ -148,11 +149,13 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     const row = this.deps.store.getToken(token, 'access');
     if (!row) throw new InvalidTokenError('invalid or expired access token');
     if (row.resource !== this.resource) throw new InvalidTokenError('invalid resource audience');
+    const checked = validateOAuthAccess(row, this.resource);
+    if (!checked) throw new InvalidTokenError('invalid or expired access token');
     return {
-      token, clientId: row.client_id, scopes: row.scopes.split(' '),
-      expiresAt: row.expires_at ? Math.floor(row.expires_at / 1000) : undefined,
-      resource: row.resource ? new URL(row.resource) : undefined,
-      extra: { userId: row.user_id },
+      token, clientId: checked.clientId, scopes: checked.scopes,
+      expiresAt: Math.floor(checked.expiresAt / 1000),
+      resource: new URL(this.resource),
+      extra: { userId: checked.userId },
     };
   }
 
