@@ -225,7 +225,7 @@ def apply(service, revision, offline_review):
     name,key,_,path,_,_=SERVICES[service]
     if os.geteuid()!=0: raise Refused('apply requires root for the existing watchdog lock')
     if git('status','--porcelain'):raise Refused('worktree is not clean')
-    with locked(ROOT/'.git/brc-platform-build.lock'),locked(WATCHDOG_LOCK):
+    with locked(Path(git('rev-parse','--path-format=absolute','--git-common-dir'))/'brc-platform-build.lock'),locked(WATCHDOG_LOCK):
         tag,new_id,old,config,problems=assess(service,revision)
         if problems:raise Refused('; '.join(problems))
         BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True)

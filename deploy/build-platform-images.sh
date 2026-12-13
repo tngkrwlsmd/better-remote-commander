@@ -5,7 +5,7 @@ umask 077
 root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 cd "$root"
 test -z "$(git status --porcelain)" || { echo 'Commit/review the source changes before building.' >&2; exit 1; }
-exec 9>"$(git rev-parse --absolute-git-dir)/brc-platform-build.lock"
+exec 9>"$(git rev-parse --path-format=absolute --git-common-dir)/brc-platform-build.lock"
 flock -n 9 || { echo 'A platform build is already running.' >&2; exit 1; }
 revision="$(git rev-parse HEAD)"
 tree="$(git rev-parse HEAD^{tree})"
