@@ -57,7 +57,7 @@ test('live forget stops old reconnect and new pairing uses freshly entered URL, 
     child.stdin.write('3\n');
     await waitFor(()=>output.includes('[y/N]:'),'forget confirmation');
     child.stdin.write('yes\n');
-    await waitFor(()=>output.includes('Old relay disconnected.'),'old relay cleanup');
+    await waitFor(()=>output.includes('Registration removed from the relay'),'old relay cleanup');
     await waitFor(()=>old.relay.hub.list().length===0,'old WebSocket disconnected');
     await waitFor(()=>output.includes('Relay URL:'),'new URL prompt');
     assert.equal(await fs.stat(path.join(home,'device.json')).catch(()=>null),null,
@@ -75,7 +75,7 @@ test('live forget stops old reconnect and new pairing uses freshly entered URL, 
     const newUser=await next.relay.store.getUserByName('admin');
     await next.relay.store.approveDeviceCode(row.device_code,newUser.id,'');
     await waitFor(()=>next.relay.hub.list().length===1,'new WebSocket ready',17000);
-    assert.equal(old.relay.hub.list().length,0,'old relay did not reconnect');
+    assert.equal(old.relay.hub.list().length,0,'old relay did not reconnect'); assert.equal(old.relay.store.getDevice(oldDeviceId),undefined);
     const saved=JSON.parse(await fs.readFile(path.join(home,'device.json'),'utf8'));
     assert.equal(saved.relayUrl,next.base);
     assert.notEqual(saved.deviceToken,token);

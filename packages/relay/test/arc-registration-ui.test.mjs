@@ -29,7 +29,7 @@ test('rendered ARC form issues visible copyable code, reissues, and removes regi
   const one=await issue('갤럭시 S25 Ultra');assert.equal(one.status,200);const html=await one.text();const first=code(html);assert.ok(first);assert.match(html,/data-copy="arc-code"/);assert.match(html,/5분/);assert.equal(one.headers.get('cache-control'),'no-store');
   const two=await issue('갤럭시 S25 Ultra');assert.equal(two.status,200);const second=code(await two.text());assert.ok(second&&second!==first);
   const enroll=async v=>fetch(base+'/arc/enroll',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code:v})});
-  assert.equal((await enroll(first)).status,400);const enrolled=await enroll(second);assert.equal(enrolled.status,201);const dev=(await enrolled.json()).device_id;assert.equal((await enroll(second)).status,400);
+  assert.equal((await enroll(first)).status,400);const enrolled=await enroll(second);assert.equal(enrolled.status,201);const registration=await enrolled.json(),dev=registration.device_id;assert.equal((await enroll(second)).status,400);
   const a=await issue('A');assert.equal(a.status,200);const b=await issue('B');assert.equal(b.status,200);const c=await issue('C');assert.equal(c.status,200);const d=await issue('D');assert.equal(d.status,409);assert.match(await d.text(),/미사용 등록 코드가 3개/);
   assert.equal((await issue('B')).status,200);
   const updated=await (await get(base,'/arc/manage',cookie)).text();assert.doesNotMatch(updated,/name="transport"|기존 직접 연결/);assert.match(updated,/갤럭시 S25 Ultra/);
@@ -42,6 +42,10 @@ test('rendered ARC form issues visible copyable code, reissues, and removes regi
   assert.equal((await del(dev,token,cookie,'yes',{transport:'legacy'})).status,400);
   assert.equal((await del(dev,token,cookie,'yes',{transport:'reverse'})).status,303);
   assert.equal(r.store.db.prepare('SELECT COUNT(*) n FROM arc_reverse_devices WHERE user_id=?').get(other.id).n,1);
+  const pending=await (await get(base,'/arc/manage',cookie)).text();assert.match(pending,/등록 해제 대기/);
+  const removal=(action,auth,body)=>fetch(base+'/device/unregister/'+action,{method:'POST',headers:{authorization:'Bearer '+auth,'content-type':'application/json'},body:JSON.stringify(body)});
+  const offer=await (await removal('status',registration.token,{kind:'arc'})).json();assert.equal(offer.state,'pending');
+  assert.equal((await removal('ack',offer.receipt,{operation_id:offer.operation_id})).status,200);
   const final=await (await get(base,'/arc/manage',cookie)).text();assert.match(final,/등록된 기기 0대/);
  }finally{delete process.env.BRC_ARC_REVERSE;r.http.closeAllConnections();await r.close();}
 });

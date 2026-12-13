@@ -1,7 +1,7 @@
 /** Admin dashboard pages: devices (pause/rename/delete), audit log, client edit. */
 import { layout, esc, uiMessage } from './html.js';
 
-export interface DeviceView { device_id: string; name: string; platform: string | null; online: boolean; paused: number; last_seen: number | null; created_at: number }
+export interface DeviceView { device_id: string; name: string; platform: string | null; online: boolean; paused: number; unregisterPending?:boolean; last_seen: number | null; created_at: number }
 export interface AuditView { ts: number; device: string; client: string | null; tool: string; ok: number; ms: number | null; error: string | null }
 
 const ago = (t: number | null) => {
@@ -18,7 +18,7 @@ export function renderAuditRows(audit:AuditView[]):string {
 export function adminPage(publicUrl: string, devices: DeviceView[], audit: AuditView[], stats: { total: number; failed: number; last24h: number; arcAvailable?:boolean }, pluginHtml = '', flash = '', extraHtml = '', activityCursor = 0): string {
   const devRows = devices.length ? devices.map((d) => `<div class="device"><form method="post" action="/brc/device">
 <input type="hidden" name="device_id" value="${esc(d.device_id)}"><div class="device-top"><div><label for="dn-${esc(d.device_id)}" style="margin-top:0">기기 이름</label><input id="dn-${esc(d.device_id)}" name="name" value="${esc(d.name)}" maxlength="80"><p>${esc(d.platform ?? '알 수 없는 플랫폼')} · 최근 연결 ${ago(d.last_seen)}</p></div>${d.online ? '<span class="pill ok"><span class="dot"></span>온라인</span>' : '<span class="pill muted"><span class="dot"></span>오프라인</span>'}</div>
-<p><code>${esc(d.device_id)}</code>${d.paused ? ' <span class="pill err">일시 중지</span>' : ''}</p><div class="actions"><button class="secondary" name="action" value="rename">이름 저장</button><button class="secondary" name="action" value="${d.paused ? 'resume' : 'pause'}">${d.paused ? '재개' : '일시 중지'}</button><button class="secondary danger" name="action" value="delete" onclick="return confirm('기기를 삭제하고 인증 토큰을 폐기하시겠습니까?')">삭제</button></div></form></div>`).join('') : '<div class="empty">등록된 기기가 없습니다.</div>';
+<p><code>${esc(d.device_id)}</code>${d.unregisterPending ? ' <span class="pill err">등록 해제 대기</span>' : d.paused ? ' <span class="pill err">일시 중지</span>' : ''}</p><div class="actions">${d.unregisterPending ? '<label><input type="checkbox" name="confirm" value="yes" required> 클라이언트 정리 미확인 상태에서 강제 해제</label><button class="secondary danger" name="action" value="force-delete">강제 해제</button>' : `<button class="secondary" name="action" value="rename">이름 저장</button><button class="secondary" name="action" value="${d.paused ? 'resume' : 'pause'}">${d.paused ? '재개' : '일시 중지'}</button><button class="secondary danger" name="action" value="delete">등록 해제</button>`}</div></form></div>`).join('') : '<div class="empty">등록된 기기가 없습니다.</div>';
 
   const auditRows = renderAuditRows(audit);
 

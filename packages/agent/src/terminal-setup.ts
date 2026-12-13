@@ -2,7 +2,8 @@
 import { createInterface } from 'node:readline';
 import { waitForSavedConnection, type StartupChoice } from './terminal-shortcuts.js';
 import type { Readable, Writable } from 'node:stream';
-import { loadCredentials, clearCredentials, pairDevice, type DeviceCredentials, type PairOptions } from './transport/pairing.js';
+import { loadCredentials, pairDevice, type DeviceCredentials, type PairOptions } from './transport/pairing.js';
+import { synchronizeSavedRemoval } from './transport/unregister.js';
 import { normalizeRelayUrl, isUnencryptedRemoteRelay } from './transport/relay-url.js';
 
 export interface SetupIO {
@@ -25,11 +26,11 @@ export interface ConnectionOptions {
 }
 export interface ConnectionDependencies {
   load: () => DeviceCredentials | null;
-  clear: () => boolean;
+  clear: () => boolean | Promise<boolean>;
   pair: (options: PairOptions) => Promise<DeviceCredentials>;
   autostart?: (saved: DeviceCredentials, signal?: AbortSignal) => Promise<StartupChoice>;
 }
-const defaults: ConnectionDependencies = { load: loadCredentials, clear: clearCredentials, pair: pairDevice };
+const defaults: ConnectionDependencies = { load: loadCredentials, clear: async()=> (await synchronizeSavedRemoval(true))!=='none', pair: pairDevice };
 const display = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').slice(0, 180);
 const quit = (s: string | null) => s === null || /^(?:q|quit|exit|0)$/i.test(s.trim());
 
@@ -123,10 +124,9 @@ async function connectionMenu(options: ConnectionOptions, io: SetupIO, deps: Con
         const yes = await io.ask('Forget the saved URL and local device token? [y/N]: ');
         if (yes === null) return null;
         if (!/^(?:y|yes)$/i.test(yes.trim())) { io.write('Nothing forgotten.'); continue; }
-        deps.clear();
+        await deps.clear();
         saved = null;
-        io.write('Saved relay and local pairing forgotten. Projects and settings were not changed.');
-        io.write('This does not revoke the device on the old relay. Remove it there separately when needed.');
+        io.write('Registration removed from the relay and local storage. Projects and settings were not changed.');
         io.write('Enter a new URL below, or q to exit without a saved connection.');
       } else if (choice === '2' || choice === 'change') {
         io.write('Your current pairing stays saved until the new pairing succeeds.');

@@ -3,6 +3,7 @@
  * Tables: users, oauth_clients, auth_codes, tokens, devices, device_codes, audit.
  */
 import { DatabaseSync } from 'node:sqlite';
+import { createUnregisterSchema,pendingRemoval } from '../features/device-unregister.js';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -97,6 +98,7 @@ export class SqliteStore {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
     this.db.exec(PLUGIN_SCHEMA);
+    createUnregisterSchema(this.db);
   }
 
   /* ---------- users ---------- */
@@ -179,6 +181,7 @@ export class SqliteStore {
   }
   /** Creates (or re-keys) a device and returns the raw token once. */
   issueDeviceToken(deviceId: string, userId: string, name: string, platform: string | null): string {
+    if(pendingRemoval(this.db,'brc',deviceId))throw new DeviceOwnershipError();
     const raw = `brc_dev_${randomToken(32)}`;
     const existing = this.getDevice(deviceId);
     if (existing) {
@@ -194,6 +197,7 @@ export class SqliteStore {
     this.db.prepare('UPDATE devices SET last_seen = ? WHERE device_id = ?').run(Date.now(), deviceId);
   }
   setDevicePaused(deviceId: string, paused: boolean): void {
+    if(!paused&&pendingRemoval(this.db,'brc',deviceId))return;
     this.db.prepare('UPDATE devices SET paused = ? WHERE device_id = ?').run(paused ? 1 : 0, deviceId);
   }
   deleteDevice(deviceId: string): void {
@@ -438,6 +442,7 @@ export class SqliteStore {
 
   /* ---------- last-known plugin lists ---------- */
   saveDevicePlugins(deviceId: string, plugins: unknown[]): void {
+    if(!this.getDevice(deviceId)||pendingRemoval(this.db,'brc',deviceId))return;
     this.db.prepare('INSERT INTO device_plugins (device_id, plugins, updated_at) VALUES (?,?,?) ON CONFLICT(device_id) DO UPDATE SET plugins = excluded.plugins, updated_at = excluded.updated_at')
       .run(deviceId, JSON.stringify(plugins), Date.now());
   }

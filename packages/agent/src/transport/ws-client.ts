@@ -28,7 +28,7 @@ export interface WsClientOptions {
   callTool: (name: string, args: Record<string, unknown>) => Promise<unknown>;
   log?: (level: 'info' | 'warn' | 'error' | 'debug', msg: string) => void;
   /** Called when the relay rejects our token. Return true if the caller takes over (no further reconnects). */
-  onUnauthorized?: () => Promise<boolean>;
+  onUnauthorized?: (code:number) => Promise<boolean>;
   /** Called after each successful connect (hello sent). */
   onConnected?: () => void;
   /** Max tool calls executing at once (default 4, env BRC_MAX_CONCURRENCY, hard cap 16). */
@@ -120,7 +120,7 @@ export class WsClient {
     ws.on('message', (data) => void this.onMessage(data as Buffer));
 
     ws.on('unexpected-response', (_req, res) => {
-      if (res.statusCode === 401 || res.statusCode === 403) this.lastUnauthorized = true;
+      if (res.statusCode === 401 || res.statusCode === 403 || res.statusCode === 410) this.lastUnauthorized = true;
       this.log('error', `Relay refused connection: HTTP ${res.statusCode}`);
       ws.terminate();
     });
@@ -132,7 +132,7 @@ export class WsClient {
       this.welcomed = false;
       this.scheduler.cancelQueued('Relay disconnected before this call started.'); // results could not be delivered anyway
       if (this.stopped) return;
-      if (code === 4401 || code === 4403 || this.lastUnauthorized) {
+      if (code === 4401 || code === 4403 || code === 4410 || this.lastUnauthorized) {
         this.lastUnauthorized = false;
         void this.handleUnauthorized(code);
         return;
@@ -147,9 +147,9 @@ export class WsClient {
 
   private async handleUnauthorized(code: number): Promise<void> {
     this.unauthorizedCount++;
-    if (this.opts.onUnauthorized && this.unauthorizedCount <= 1) {
+    if (this.opts.onUnauthorized) {
       this.stopped = true;
-      const handled = await this.opts.onUnauthorized().catch((e) => { this.log('error', `re-pair failed: ${e instanceof Error ? e.message : String(e)}`); return false; });
+      const handled = await this.opts.onUnauthorized(code).catch((e) => { this.log('error', `registration check failed: ${e instanceof Error ? e.message : String(e)}`); return false; });
       if (handled) { this.plugins.stop(); return; }
       this.stopped = false;
     }

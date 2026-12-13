@@ -98,11 +98,12 @@ export class DeviceHub {
   }
 
   /** Attach an authenticated socket; the agent must send `hello` as its first frame. */
-  attach(socket: WebSocket, ownerId: string, expectedDeviceId?: string): void {
+  attach(socket: WebSocket, ownerId: string, expectedDeviceId?: string, registrationValid?:()=>boolean): void {
     if (this.draining) { socket.close(1012, 'relay maintenance'); return; }
     let deviceId: string | null = null;
 
     socket.on('message', (raw) => {
+      if(registrationValid&&!registrationValid()){socket.close(4410,'registration no longer valid');return;}
       const msg = parseMessage<AgentMessage>(raw as Buffer);
       if (!msg) return;
 

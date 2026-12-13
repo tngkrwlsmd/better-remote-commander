@@ -52,6 +52,11 @@ try{
  equal((await request('/admin/arc',{cookie:m.cookie,body:{csrf:m.csrf,password:pass,action:'reverse-delete',device_id:device,confirm:'yes'}})).status,403);
  equal(db.prepare('SELECT count(*) n FROM arc_reverse_devices').get().n,1);
  equal((await request('/admin/arc',{cookie:m.cookie,body:{csrf:m.csrf,password:pass,action:'reverse-delete',device_id:device,confirm:'yes',factor:recovery[1]}})).status,303);
+ equal(db.prepare('SELECT count(*) n FROM arc_reverse_devices').get().n,1);
+ equal(db.prepare('SELECT enabled FROM arc_reverse_devices WHERE device_id=?').get(device).enabled,0);
+ const offer=await (await fetch(base+'/device/unregister/status',{method:'POST',headers:{authorization:'Bearer '+enrollment.token,'content-type':'application/json'},body:JSON.stringify({kind:'arc'})})).json();
+ equal(offer.state,'pending');
+ equal((await fetch(base+'/device/unregister/ack',{method:'POST',headers:{authorization:'Bearer '+offer.receipt,'content-type':'application/json'},body:JSON.stringify({operation_id:offer.operation_id})})).status,200);
  equal(db.prepare('SELECT count(*) n FROM arc_reverse_devices').get().n,0);
  equal(db.prepare('PRAGMA foreign_key_check').all().length,0);
  assert.ok(db.prepare("SELECT count(*) n FROM security_events WHERE event='arc_admin_reverse_delete' AND ok=1").get().n>=1);checks++;

@@ -9,6 +9,7 @@ type ArcOptions = {
  crossSite:(req:Request)=>boolean;csrf:(req:Request)=>string;
  mfaEnabled:()=>boolean;reauth:(password:string,factor:string)=>boolean;audit:(kind:string,ip:string,ok:boolean)=>void;
 };
+import { createUnregisterSchema,pendingRemoval,requestRemoval,forceRemoval } from './device-unregister.js';
 const PATH='/admin/arc';
 const str=(v:unknown)=>typeof v==='string'?v:'';
 const e=esc;
@@ -19,10 +20,11 @@ function arcPage(db:DatabaseSync,csrf:string,mfa:boolean,notice='',error=false):
  const form=(action:string,id:string,fields:string,button:string,danger=false)=>'<form method="post" action="'+PATH+'">'+hidden(action,id)+fields+auth()+'<div class="row"><button type="submit" class="'+(danger?'secondary danger':'primary')+'">'+e(button)+'</button></div></form>';
  const confirm='<label><input type="checkbox" name="confirm" value="yes" required> 등록 정보 삭제 확인</label>';
  const rows=inventory.map(d=>{
-  const controls=
+  const pending=!!pendingRemoval(db,'arc',d.device_id);
+  const controls=pending?'<p>등록 해제 대기 · 앱의 정리 완료 응답을 기다립니다.</p><details><summary>강제 해제 (앱 정보 미확인)</summary>'+form('reverse-force-delete',d.device_id,confirm,'강제 해제',true)+'</details>':
    '<details><summary>등록 상태 변경</summary>'+form(d.enabled?'reverse-disable':'reverse-enable',d.device_id,'',d.enabled?'비활성화':'활성화',!!d.enabled)+'</details>'+
    '<details><summary>등록 삭제</summary><p>기기의 파일과 설정은 삭제하지 않습니다.</p>'+form('reverse-delete',d.device_id,confirm,'등록 삭제',true)+'</details>';
-  return '<tr><td>'+e(d.name)+'</td><td>'+e(d.username)+'</td><td>'+ (d.online===null?'<span class="pill muted">미확인</span>':pill(d.online,'온라인','오프라인'))+'</td><td>'+pill(!!d.enabled,'활성','비활성')+'</td><td>'+e(when(d.lastSeen))+'</td><td><details class="arc-manage"><summary>관리</summary>'+controls+'</details></td></tr>';
+  return '<tr><td>'+e(d.name)+'</td><td>'+e(d.username)+'</td><td>'+ (d.online===null?'<span class="pill muted">미확인</span>':pill(d.online,'온라인','오프라인'))+'</td><td>'+(pending?'<span class="pill muted">등록 해제 대기</span>':pill(!!d.enabled,'활성','비활성'))+'</td><td>'+e(when(d.lastSeen))+'</td><td><details class="arc-manage"><summary>관리</summary>'+controls+'</details></td></tr>';
  });
  const online=inventory.filter(d=>d.online===true).length,offline=inventory.filter(d=>d.online===false).length;
  return layout('ARC 기기 관리','<h1>ARC 기기 관리</h1>'+(notice?'<p class="'+(error?'err':'ok')+'" role="status">'+e(notice)+'</p>':'')+'<div class="grid admin-stats section"><div class="panel stat">등록 기기<strong>'+inventory.length+'</strong></div><div class="panel stat">온라인<strong>'+online+'</strong></div><div class="panel stat">오프라인<strong>'+offline+'</strong></div><div class="panel stat">연결 미확인<strong>'+(inventory.length-online-offline)+'</strong></div></div><div class="section"><h2>전체 등록 기기</h2><p class="muted">연결 상태는 확인된 ARC Relay 연결 정보입니다. 등록 상태는 접근 허용 여부입니다.</p>'+table(['기기 이름','소유 계정','연결 상태','등록 상태','최근 연결 확인','관리'],rows)+'</div>','wide');
@@ -30,10 +32,11 @@ function arcPage(db:DatabaseSync,csrf:string,mfa:boolean,notice='',error=false):
 function parseAction(body:Record<string,unknown>):{kind:string;id:string}|null{
  const kind=str(body.action),id=str(body.device_id);
  if(!/^[A-Za-z0-9_-]{1,80}$/.test(id))return null;
- if(kind==='reverse-enable'||kind==='reverse-disable'||(kind==='reverse-delete'&&body.confirm==='yes'))return {kind,id};
+ if(kind==='reverse-enable'||kind==='reverse-disable'||(['reverse-delete','reverse-force-delete'].includes(kind)&&body.confirm==='yes'))return {kind,id};
  return null;
 }
 export function registerArcAdminRoutes(o:ArcOptions):void {
+ createUnregisterSchema(o.db);
  const failures=new LoginLimiter(5,5*60_000);
  const render=(req:Request,res:Response,notice='',status=200)=>{
   try{return res.status(status).type('html').send(arcPage(o.db,o.csrf(req),o.mfaEnabled(),notice,status>=400));}
@@ -55,9 +58,14 @@ export function registerArcAdminRoutes(o:ArcOptions):void {
   failures.ok(rateKey);failures.ok('global');
   try{
    const {kind,id}=action;
-   const result=kind==='reverse-delete'?o.db.prepare('DELETE FROM arc_reverse_devices WHERE device_id=?').run(id):
-     o.db.prepare('UPDATE arc_reverse_devices SET enabled=? WHERE device_id=?').run(kind==='reverse-enable'?1:0,id);
-   if(!result.changes)throw Error('device_missing');
+   const d=o.db.prepare('SELECT user_id FROM arc_reverse_devices WHERE device_id=?').get(id) as {user_id:string}|undefined;
+   if(!d)throw Error('device_missing');
+   if(kind==='reverse-delete'){if(!requestRemoval(o.db,'arc',id,d.user_id))throw Error('device_missing');}
+   else if(kind==='reverse-force-delete'){if(!forceRemoval(o.db,'arc',id,d.user_id))throw Error('device_missing');}
+   else{
+    if(pendingRemoval(o.db,'arc',id))throw Error('unregister_pending');
+    o.db.prepare('UPDATE arc_reverse_devices SET enabled=? WHERE device_id=?').run(kind==='reverse-enable'?1:0,id);
+   }
   }catch{
    o.audit('arc_admin_change_failed',req.ip??'',false);
    return render(req,res,'변경하지 못했습니다. 장치 정보, 권한 또는 중복 등록을 확인하세요.',400);

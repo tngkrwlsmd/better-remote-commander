@@ -2,6 +2,7 @@ import type { Express,Request,Response,RequestHandler } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { randomBytes,randomUUID,createHash } from 'node:crypto';
 import { layout,esc } from '../pages/html.js';
+import { createUnregisterSchema,pendingRemoval,requestRemoval,forceRemoval } from './device-unregister.js';
 import { createAccountSchema,accountBrowser,accountApi } from './arc-account.js';
 
 const PATH='/arc/manage';
@@ -53,14 +54,16 @@ const rows=(db:DatabaseSync,userId:string):Row[]=>db.prepare('SELECT device_id,n
 
 export function registerArcOwnerRoutes(o:Options):void{
   createReverseSchema(o.db);
+  createUnregisterSchema(o.db);
   createAccountSchema(o.db);
   const enabled=()=>process.env.BRC_ARC_REVERSE==='1';
   const render=(req:Request,res:Response,code?:string,status=200,notice='',formName='',registration=false)=>{
     const userId=o.currentUser(req)!;
     const devices=rows(o.db,userId);
     const cards=devices.map(d=>{
+      const pending=!!pendingRemoval(o.db,'arc',d.device_id);
       const id='<input type="hidden" name="device_id" value="'+esc(d.device_id)+'">';
-      return '<div class="device"><form method="post" action="'+PATH+'">'+id+'<div class="device-top"><div><label style="margin-top:0" for="arc-dn-'+esc(d.device_id)+'">기기 이름</label><input id="arc-dn-'+esc(d.device_id)+'" name="name" value="'+esc(d.name)+'" maxlength="128" required></div><span class="pill '+(d.enabled?'ok':'muted')+'"><span class="dot"></span>'+(d.enabled?'등록 활성':'비활성')+'</span></div><p><code>'+esc(d.device_id)+'</code></p><div class="actions"><button name="action" value="rename" class="secondary">이름 저장</button><button name="action" value="revoke" class="secondary danger" formnovalidate>삭제</button></div></form></div>';
+      return '<div class="device"><form method="post" action="'+PATH+'">'+id+'<div class="device-top"><div><label style="margin-top:0" for="arc-dn-'+esc(d.device_id)+'">기기 이름</label><input id="arc-dn-'+esc(d.device_id)+'" name="name" value="'+esc(d.name)+'" maxlength="128" required></div><span class="pill '+(d.enabled?'ok':'muted')+'"><span class="dot"></span>'+(pending?'등록 해제 대기':d.enabled?'등록 활성':'비활성')+'</span></div><p><code>'+esc(d.device_id)+'</code></p><div class="actions"><button name="action" value="rename" class="secondary">이름 저장</button><button name="action" value="revoke" class="secondary danger" formnovalidate>등록 해제</button></div></form></div>';
     }).join('');
     const enroll=enabled()?'<div class="panel" id="arc-register"><h2>Android 기기 등록</h2><p class="muted">ARC 앱에 입력할 일회용 코드를 발급합니다.</p><form method="post" action="'+PATH+'"><input type="hidden" name="action" value="issue"><label for="arc-name">기기 이름</label><input id="arc-name" name="name" value="'+esc(formName)+'" maxlength="128" required placeholder="예: Galaxy S25 Ultra"><div class="row"><button class="primary">등록 코드 발급</button></div></form></div>':'';
     const issued=code?'<div class="panel" id="arc-issued"><h2>등록 코드 발급 완료</h2><p>ARC 앱에 아래 코드를 입력하세요. 발급 후 5분 동안 한 번만 사용할 수 있습니다.</p><label for="arc-code">일회용 등록 코드</label><input class="mono" id="arc-code" readonly value="'+esc(code)+'" autocomplete="off" spellcheck="false"><div class="row"><button type="button" class="primary" data-copy="arc-code">코드 복사</button></div><p class="muted">같은 이름으로 다시 발급하면 이전 미사용 코드는 무효화됩니다.</p></div>':'';
@@ -84,14 +87,17 @@ export function registerArcOwnerRoutes(o:Options):void{
       const id=String(req.body?.device_id??'');
       // Accept the previous reverse-only form field during refresh; no legacy transport is allowed.
       if(req.body?.transport!==undefined&&req.body.transport!=='reverse')return res.sendStatus(400);
+      if(pendingRemoval(o.db,'arc',id)&&!['revoke','force-revoke'].includes(action))return res.sendStatus(409);
       if(action==='rename'&&name&&name.length<=128){
         if(!o.db.prepare('UPDATE arc_reverse_devices SET name=? WHERE device_id=? AND user_id=?').run(name,id,userId).changes)return res.sendStatus(404);
       }else if(action==='revoke'&&req.body?.confirm!=='yes'){
         const d=rows(o.db,userId).find(d=>d.device_id===id);
         if(!d)return res.sendStatus(404);
-        return res.type('html').send(layout('기기 삭제','<h1>기기 삭제</h1><p>'+esc(d.name)+' 기기의 등록 정보를 삭제하시겠습니까?</p><p>삭제하면 이 연결을 통해 제어할 수 없습니다.</p><form method="post" action="'+PATH+'"><input type="hidden" name="device_id" value="'+esc(id)+'"><input type="hidden" name="confirm" value="yes"><div class="row"><button name="action" value="revoke" class="danger secondary">삭제</button><a class="btn secondary" href="'+PATH+'">취소</a></div></form>','auth'));
+        return res.type('html').send(layout('기기 삭제','<h1>기기 삭제</h1><p>'+esc(d.name)+' 기기의 등록 정보를 삭제하시겠습니까?</p><p>요청 즉시 원격 제어를 차단하고 앱의 등록 정보 정리 응답을 기다립니다.</p><form method="post" action="'+PATH+'"><input type="hidden" name="device_id" value="'+esc(id)+'"><input type="hidden" name="confirm" value="yes"><div class="row"><button name="action" value="revoke" class="danger secondary">삭제</button><a class="btn secondary" href="'+PATH+'">취소</a></div></form>','auth'));
       }else if(action==='revoke'&&req.body?.confirm==='yes'){
-        if(!o.db.prepare('DELETE FROM arc_reverse_devices WHERE device_id=? AND user_id=?').run(id,userId).changes)return res.sendStatus(404);
+        if(!requestRemoval(o.db,'arc',id,userId))return res.sendStatus(404);
+      }else if(action==='force-revoke'&&req.body?.confirm==='yes'){
+        if(!forceRemoval(o.db,'arc',id,userId))return res.sendStatus(404);
       }else return res.sendStatus(400);
       return res.redirect(303,PATH);
     }catch(e){

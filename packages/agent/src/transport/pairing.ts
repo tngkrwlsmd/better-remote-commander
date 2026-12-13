@@ -1,5 +1,5 @@
 /** Device pairing and operational credentials. No activity logs are persisted. */
-import { mkdirSync, readFileSync, writeFileSync, chmodSync, unlinkSync, renameSync, lstatSync, realpathSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, chmodSync, unlinkSync, renameSync, lstatSync, realpathSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -11,6 +11,7 @@ const longPath = (p: string): string => { try { return realpathSync.native(p); }
 /** Windows long paths avoid the libuv watcher issue with 8.3 short names. */
 export const homeDir = () => longPath(process.env.BRC_HOME ?? path.join(os.homedir(), '.brc'));
 const credFile = () => path.join(homeDir(), 'device.json');
+export const hasPendingRemoval = () => existsSync(path.join(homeDir(), 'unregister.json'));
 
 function validatedCredentials(value: unknown): DeviceCredentials {
   if (!value || typeof value !== 'object') throw new Error('Saved pairing is invalid.');
@@ -25,6 +26,7 @@ export function loadCredentials(): DeviceCredentials | null {
   catch { return null; }
 }
 export function saveCredentials(value: DeviceCredentials): void {
+  if(hasPendingRemoval())throw Error('Complete pending registration removal before pairing.');
   const c = validatedCredentials(value), file = credFile();
   mkdirSync(homeDir(), { recursive: true });
   try { const s = lstatSync(file); if (!s.isFile() || s.isSymbolicLink()) throw new Error('Saved pairing must be a regular file.'); }
@@ -72,6 +74,7 @@ function verificationUrl(raw: string): string {
 
 /** Pair until approved/denied/expired/cancelled; persist only the successfully approved credentials. */
 export async function pairDevice(opts: PairOptions): Promise<DeviceCredentials> {
+  if(hasPendingRemoval())throw Error('Complete pending registration removal before pairing.');
   const base = normalizeRelayUrl(opts.relayUrl), deviceId = opts.deviceId ?? randomUUID();
   opts.signal?.throwIfAborted();
   const { status, json: start } = await postJson<StartResponse>(`${base}/device/start`, { client_name: opts.name }, opts.signal);

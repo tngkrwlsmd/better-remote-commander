@@ -52,7 +52,9 @@ export async function invokeTool(
   }
   const dev = hub.get(deviceId);
   if (!dev || dev.ownerId !== ctx.userId) return { ok: false, status: 404, message: `Device ${deviceId} is not online or not yours.` };
-  if (store.getDevice(deviceId)?.paused) return { ok: false, status: 423, message: `Device ${dev.info.name} is paused by its owner.` };
+  const registration=store.getDevice(deviceId);
+  if(!registration||registration.user_id!==ctx.userId)return {ok:false,status:404,message:"Device registration no longer valid."};
+  if (registration.paused) return { ok: false, status: 423, message: `Device ${dev.info.name} is paused by its owner.` };
   if (isRemotePluginTool(tool) && !dev.tools.some(t => t.name === tool && t.annotations?.brcRemotePluginOptIn === true)) {
     return { ok: false, status: 404, message: 'UNKNOWN_TOOL: Plugin gateway not opted in on this device.' };
   }

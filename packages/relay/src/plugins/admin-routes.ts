@@ -100,6 +100,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
   const ownedOnline = (userId: string, deviceId: string) => {
     const dev = store.getDevice(deviceId);
     if (!dev || dev.user_id !== userId) return { error: '등록되지 않은 기기입니다.' } as const;
+    if(dev.paused)return {error:'제어가 중지된 기기입니다.'} as const;
     const live = hub.get(deviceId);
     if (!live || live.ownerId !== userId) return { error: `${dev.name} 기기가 오프라인입니다.` } as const;
     return { dev } as const;
@@ -237,6 +238,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
       return fail(400, `${errMsg(e)}.`);
     }
 
+    for(const target of targets){const t=ownedOnline(userId,target.id);if('error' in t)return fail(409,t.error??'등록 상태가 변경되었습니다.');}
     if (request) {
       if (!store.setPluginRequestStatus(request.id, 'approved', null, ['pending'])) return fail(409, '요청이 이미 처리되었습니다.');
       audit(userId, request.device_id, `plugin.approve(${definition.id})`, true, 0, null, request.id);

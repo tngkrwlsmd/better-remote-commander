@@ -40,6 +40,7 @@ import * as adminPages from './pages/admin.js';
 import { workspace } from './pages/workspace.js';
 import { arcInventory, inventoryTable, dashboard, accountTable } from './pages/console.js';
 import { registerArcAdminRoutes } from './features/arc-admin.js';
+import { registerUnregisterRoutes,pendingRemoval,requestRemoval,forceRemoval,pruneRemovalReceipts } from './features/device-unregister.js';
 import { registerArcOwnerRoutes } from './features/arc-owner.js';
 import { registerInviteSignup } from './features/invite-signup.js';
 import { LoginLimiter } from './auth/rate-limit.js';
@@ -188,6 +189,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.use('/register', limit('register', 10, 100));
   app.use('/token', limit('token', 60, 600));
   app.use('/revoke', limit('revoke', 30, 300));
+  registerUnregisterRoutes(app,store.db,limit('device_unregister',120,1200),(kind,id)=>{if(kind==='brc')hub.get(id)?.socket.close(4410,'registration removal pending');});
   app.use('/device/start', limit('device_start', 10, 100));
   app.use('/device/poll', limit('device_poll', 180, 1200, true));
   const crossSite = (req: Request) => {
@@ -371,6 +373,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if (row.denied) { store.deleteDeviceCode(row.device_code); return res.status(400).json({ error: 'access_denied' }); }
     if (!row.approved || !row.user_id) return res.status(400).json({ error: 'authorization_pending', interval: DEVICE_POLL_INTERVAL_S });
     const deviceId = device_id || row.device_id || `dev_${row.user_code.replace('-', '').toLowerCase()}`;
+    if(pendingRemoval(store.db,'brc',deviceId))return res.status(409).json({error:'unregister_pending'});
     const existing=store.getDevice(deviceId);
     if(existing && existing.user_id!==row.user_id){event('pairing_owner_mismatch',req.ip??'',false);return res.status(403).json({error:'access_denied'});}
     let token: string;
@@ -574,7 +577,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.get('/brc', requireLogin, (req, res) => {
     const userId = currentUser(req)!;
     const online = new Set(hub.list(userId).map((d) => d.deviceId));
-    const devices = store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id) }));
+    const devices = store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id), unregisterPending:!!pendingRemoval(store.db,'brc',d.device_id) }));
     const audit = auditViews(userId);
     res.type('html').send(adminPages.adminPage(cfg.publicUrl, devices, audit, store.auditStats(userId), pluginUi.adminSections(req, userId), pluginUi.flash(req), usageSection(store, userId), store.activityState(userId).latestId));
   });
@@ -583,11 +586,13 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const { device_id, action, name } = req.body as Record<string, string>;
     const dev = store.getDevice(String(device_id ?? ''));
     if (!dev || dev.user_id !== userId) return res.status(404).type('html').send(pages.messagePage('기기 없음', '등록되지 않은 기기입니다.', false));
+    if(pendingRemoval(store.db,'brc',dev.device_id)&&!['delete','force-delete'].includes(action))return res.status(409).type('html').send(pages.messagePage('등록 해제 대기','클라이언트 정리 완료를 기다리는 중입니다.',false));
     switch (action) {
       case 'rename': store.renameDevice(dev.device_id, String(name ?? '').trim().slice(0, 80) || dev.name); break;
       case 'pause': store.setDevicePaused(dev.device_id, true); break;
       case 'resume': store.setDevicePaused(dev.device_id, false); break;
-      case 'delete': store.deleteDevice(dev.device_id); hub.get(dev.device_id)?.socket.close(4401, 'device removed'); break;
+      case 'delete': requestRemoval(store.db,'brc',dev.device_id,userId); hub.get(dev.device_id)?.socket.close(4410,'registration removal pending'); break;
+      case 'force-delete': if(req.body.confirm!=='yes'||!forceRemoval(store.db,'brc',dev.device_id,userId))return res.sendStatus(400); hub.get(dev.device_id)?.socket.close(4410,'registration forcibly removed'); break;
     }
     log('info', `admin: ${action} device ${dev.device_id}`);
     res.redirect('/brc');
@@ -839,13 +844,17 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const token = typeof h === 'string' && /^Bearer\s+/i.test(h) ? h.replace(/^Bearer\s+/i, '').trim() : undefined;
     const dev = token ? store.getDeviceByToken(token) : undefined;
     if (!dev || !store.getUser(dev.user_id)) { const now=Date.now(); if(now-(rateEventAt.get('agent_auth')??0)>=60_000){rateEventAt.set('agent_auth',now);event('agent_auth_failed',ip,false);} socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); return socket.destroy(); }
+    if(pendingRemoval(store.db,'brc',dev.device_id)){socket.end('HTTP/1.1 410 Gone\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');return;}
     wss.handleUpgrade(req, socket, head, (ws) => {
-      hub.attach(ws, dev.user_id, dev.device_id);
+      hub.attach(ws, dev.user_id, dev.device_id,()=>{
+        const current=store.getDevice(dev.device_id);
+        return !!current&&current.user_id===dev.user_id&&current.token_hash===dev.token_hash&&!pendingRemoval(store.db,'brc',dev.device_id);
+      });
       store.touchDevice(dev.device_id);
     });
   });
 
-  const housekeeping = setInterval(() => { store.vacuumExpired(); sessions.prune(); }, 10 * 60_000);
+  const housekeeping = setInterval(() => { store.vacuumExpired(); sessions.prune(); pruneRemovalReceipts(store.db); }, 10 * 60_000);
   housekeeping.unref();
   const usagePrune = setInterval(() => { try { store.pruneUsage(); } catch { /* best effort */ } }, 6 * 3_600_000);
   usagePrune.unref();

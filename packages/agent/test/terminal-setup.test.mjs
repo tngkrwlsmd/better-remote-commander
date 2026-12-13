@@ -55,7 +55,7 @@ test('failed changes can return to the saved connection without deleting it', as
 });
 test('forget asks for confirmation, clears only pairing, then accepts a new URL', async () => {
   const f = fixture(['3', 'yes', 'new.example', ''], old); const next = await f.run();
-  assert.equal(f.clears, 1); assert.equal(f.calls[0].previouslySaved, null); assert.equal(next.relayUrl, 'https://new.example'); assert.ok(f.output.some(s => s.includes('does not revoke')));
+  assert.equal(f.clears, 1); assert.equal(f.calls[0].previouslySaved, null); assert.equal(next.relayUrl, 'https://new.example'); assert.ok(f.output.some(s => s.includes('Registration removed from the relay')));
 });
 test('declining forget keeps pairing, and exiting after confirmed forget leaves it absent', async () => {
   const decline = fixture(['forget', 'n', '1'], old); assert.equal(await decline.run(), old); assert.equal(decline.clears, 0);
@@ -127,9 +127,9 @@ test('compiled CLI missing unattended configuration exits instead of waiting for
 test('compiled setup EOF exits cleanly without starting an agent', { timeout: 10000 }, async () => {
   const child = childCli(path.join(scratch, 'eof-cli'), ['--setup', '--no-browser']); await until(() => child.output.includes('Relay URL:'), child); child.stdin.end(); assert.equal(await exited(child), 0); assert.ok(!child.output.includes('Connected')); assert.ok(!child.output.includes('Unhandled'));
 });
-test('compiled forget command deletes only the local pairing file', { timeout: 10000 }, async () => {
+test('compiled forget command preserves pending removal while offline', { timeout: 10000 }, async () => {
   const home = path.join(scratch, 'forget-cli'); await fs.mkdir(home); await fs.writeFile(path.join(home, 'device.json'), JSON.stringify(old)); await fs.writeFile(path.join(home, 'config.json'), 'leave-alone');
-  const child = childCli(home, ['--forget-relay']); assert.equal(await exited(child), 0); assert.equal(await fs.stat(path.join(home, 'device.json')).catch(() => null), null); assert.equal(await fs.readFile(path.join(home, 'config.json'), 'utf8'), 'leave-alone'); assert.ok(!child.output.includes(old.deviceToken));
+  await fs.writeFile(path.join(home,'device.json'),JSON.stringify({...old,relayUrl:'http://127.0.0.1:1'})); const child = childCli(home, ['--forget-relay']); assert.equal(await exited(child), 1); assert.ok(await fs.stat(path.join(home,'device.json'))); assert.ok(await fs.stat(path.join(home,'unregister.json'))); assert.equal(await fs.readFile(path.join(home, 'config.json'), 'utf8'), 'leave-alone'); assert.ok(!child.output.includes(old.deviceToken));
 });
 test('real CLI change failure preserves the old saved URL and token', { timeout: 15000 }, async () => {
   const home = path.join(scratch, 'failed-change'); await fs.mkdir(home); const before = JSON.stringify(old); await fs.writeFile(path.join(home, 'device.json'), before);
@@ -151,6 +151,6 @@ test('first-run UI pairs with a loopback relay; saved connect and confirmed forg
     await until(() => child.output.includes('Ready: relay'), child); const saved = JSON.parse(await fs.readFile(path.join(home, 'device.json'), 'utf8')); assert.equal(saved.relayUrl, url); assert.equal(saved.name, 'Menu integration PC'); assert.ok(!child.output.includes(saved.deviceToken)); assert.equal(relay.hub.list().length, 1); await stop(child);
     child = childCli(home, ['--setup', '--no-browser']); await until(() => child.output.includes('Choose [1]:'), child); child.stdin.write('\n'); await until(() => child.output.includes('Ready: relay'), child); assert.ok(!child.output.includes('Pairing required')); await stop(child);
     child = childCli(home, ['--setup', '--no-browser']); await until(() => child.output.includes('Choose [1]:'), child); child.stdin.write('3\n'); await until(() => child.output.includes('[y/N]:'), child); child.stdin.write('yes\n'); await until(() => child.output.includes('Relay URL:'), child); child.stdin.write('q\n'); assert.equal(await exited(child), 0);
-    assert.equal(await fs.stat(path.join(home, 'device.json')).catch(() => null), null); assert.ok(relay.store.getDevice(saved.deviceId), 'local forgetting does not revoke the server device'); assert.deepEqual(JSON.parse(await fs.readFile(path.join(home, 'config.json'), 'utf8')).allowedDirectories, [home]); assert.deepEqual(await fs.readdir(path.join(home, 'logs')).catch(() => []), []);
+    assert.equal(await fs.stat(path.join(home, 'device.json')).catch(() => null), null); assert.equal(relay.store.getDevice(saved.deviceId),undefined,'server registration removed after local cleanup'); assert.deepEqual(JSON.parse(await fs.readFile(path.join(home, 'config.json'), 'utf8')).allowedDirectories, [home]); assert.deepEqual(await fs.readdir(path.join(home, 'logs')).catch(() => []), []);
   } finally { await stop(child); relay.http.closeAllConnections(); await relay.close(); }
 });

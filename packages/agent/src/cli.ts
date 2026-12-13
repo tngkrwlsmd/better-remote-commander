@@ -25,7 +25,8 @@ import os from 'node:os';
 import { applyLegacyEnv } from 'brc-shared';
 applyLegacyEnv();
 import { WsClient } from './transport/ws-client.js';
-import { pairDevice, loadCredentials, clearCredentials, type DeviceCredentials } from './transport/pairing.js';
+import { pairDevice, loadCredentials, type DeviceCredentials } from './transport/pairing.js';
+import { synchronizeSavedRemoval,hasPendingRemoval } from './transport/unregister.js';
 import { callTool, listTools } from './dispatcher.js';
 import { closeCommandSessions } from './tools/command-session.js';
 import { VERSION as CORE_VERSION } from './core/version.js';
@@ -71,12 +72,12 @@ if (flag('help')) {
 
 if (flag('logout') || flag('forget-relay')) {
   try {
-    console.log(clearCredentials() ? 'Saved relay URL and local pairing forgotten. Projects and settings were not changed.' : 'No saved relay or pairing.');
-    console.log('This does not revoke the device on the old relay; remove it there separately.');
+    const result=await synchronizeSavedRemoval(true);
+    console.log(result==='none'?'No saved relay or pairing.':'Registration removed from relay and local storage. Projects and settings were not changed.');
     if (process.env.BRC_RELAY || process.env.BRC_TOKEN) console.log('BRC_RELAY/BRC_TOKEN environment values are unchanged.');
     process.exit(0);
   } catch {
-    console.error('Could not forget the saved pairing. Check permissions on the agent state directory.');
+    console.error('Registration removal not completed. Pending work is preserved; retry --logout after connectivity returns.');
     process.exit(1);
   }
 }
@@ -122,6 +123,11 @@ const connection: ConnectionOptions = {
   name: arg('name', 'BRC_NAME', os.hostname())!,
   noBrowser: flag('no-browser'),
 };
+// Pending local cleanup must finish before any automatic reconnect or re-pair.
+if(hasPendingRemoval()){
+  try{await synchronizeSavedRemoval();console.log('Pending registration removal completed.');process.exit(0);}
+  catch{console.error('Registration removal pending; retry after connectivity returns.');process.exit(1);}
+}
 const startupAbort = new AbortController();
 connection.signal = startupAbort.signal;
 const stopStartup = () => startupAbort.abort(new DOMException('Startup cancelled.', 'AbortError'));
@@ -212,17 +218,17 @@ function start(c: DeviceCredentials): void {
     relayUrl: c.relayUrl, token: c.deviceToken, deviceId: c.deviceId, name: c.name,
     agentVersion: AGENT_VERSION, coreVersion: CORE_VERSION, tools, callTool, log,
     onConnected: () => { if (!pluginSetupStarted) setImmediate(startPluginSetup); },
-    onUnauthorized: async () => {
+    onUnauthorized: async (code) => {
       if (shuttingDown || client !== next) return true;
-      if (c.pairedAt === 'manual') return false;
-      log('warn', 'Relay rejected our device token; re-pairing');
-      // The old pairing is replaced only when the new one is approved (pairDevice saves it).
-      const fresh = await pairDevice({ relayUrl: c.relayUrl, name: c.name, deviceId: c.deviceId, openBrowser: !connection.noBrowser, log: (m) => console.log(m), signal: runningAbort.signal });
-      if (shuttingDown || client !== next) return true;
-      next.stop();
-      await closeCommandSessions();
-      if (!shuttingDown && client === next) start(fresh);
-      return true;
+      if (c.pairedAt === 'manual') { log('warn','Externally supplied credentials must be removed by their owner.'); return false; }
+      try{
+        const result=await synchronizeSavedRemoval(false,c,async()=>{next.stop();await closeCommandSessions();});
+        if(result==='complete'||result==='forced'||(result==='none'&&code===4410)){shutdown('Registration removed');return true;}
+      }catch{
+        if(hasPendingRemoval()){shutdown('Registration removal pending; restart to retry');return true;}
+      }
+      log('warn','Relay rejected the credential. Use explicit setup to re-register; no automatic re-pair.');
+      return false;
     },
   });
   client = next;
@@ -246,12 +252,14 @@ async function openSettings(): Promise<void> {
       {
         // Fall back to the live credentials only until the owner forgets them.
         load: () => loadCredentials() ?? (forgotten ? null : activeCredentials),
-        clear: () => {
-          const removed = clearCredentials();
-          forgotten = true;
-          paused.stop(); // stop the old socket and its reconnect timer right away
-          livePrompts?.write('Old relay disconnected. Enter the new relay URL below.');
-          return removed;
+        clear: async () => {
+          if(activeCredentials.pairedAt==='manual')throw Error('Remove externally supplied credentials at their source.');
+          forgotten=true;
+          paused.stop();
+          await closeCommandSessions();
+          const result=await synchronizeSavedRemoval(true,activeCredentials);
+          if(result==='none')throw Error('No saved registration to remove');
+          return true;
         },
         pair: pairDevice,
       },
