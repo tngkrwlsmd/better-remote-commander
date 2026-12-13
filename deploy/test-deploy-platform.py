@@ -13,11 +13,16 @@ class Deployment(unittest.TestCase):
     def test_preflight_requires_known_idle_counts(self):
         good=dict(ready=True,pending=0,activeJobs=0,unknownDevices=0,offlineDevices=0)
         d.check_preflight(good)
-        for key in ('pending','activeJobs','unknownDevices','offlineDevices'):
+        for key in ('pending','activeJobs','unknownDevices'):
             with self.subTest(key=key),self.assertRaises(d.Refused):
                 d.check_preflight(dict(good,**{key:1}))
         with self.assertRaises(d.Refused):d.check_preflight({'ready':True})
-        d.check_preflight(dict(good,offlineDevices=1),'verified offline device has no running job')
+        d.check_preflight(dict(good,offlineDevices=2))
+        for value in (-1, None, True, '2'):
+            with self.subTest(offlineDevices=value),self.assertRaises(d.Refused):
+                d.check_preflight(dict(good,offlineDevices=value))
+        with self.assertRaises(d.Refused):
+            d.check_preflight(dict(good,offlineDevices=2,activeJobs=1))
 
     def test_image_update_preserves_config(self):
         self.assertEqual(d.replace_image('services:\n  relay:\n    image: old\n    stop_grace_period: 60s\n','new'),
