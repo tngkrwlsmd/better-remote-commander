@@ -3,17 +3,17 @@ ARG NODE_BASE_IMAGE=node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6
 FROM ${NODE_BASE_IMAGE} AS build
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NODE_OPTIONS=--max-old-space-size=320
 RUN corepack enable
-WORKDIR /app
+WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/tsconfig.json packages/shared/
 COPY packages/relay/package.json packages/relay/tsconfig.json packages/relay/
 COPY packages/agent/package.json packages/agent/
 COPY deploy/arc-gateway/package.json deploy/arc-gateway/
-RUN pnpm install --frozen-lockfile --filter brc-relay... --config.confirmModulesPurge=false
+RUN pnpm install --frozen-lockfile --filter brc-relay... --filter brc-arc-relay... --config.confirmModulesPurge=false
 COPY packages/shared/src packages/shared/src
+RUN pnpm --filter brc-shared build
 COPY packages/relay/src packages/relay/src
-RUN pnpm --filter brc-shared build && pnpm --filter brc-relay build
-RUN mkdir -p packages/relay/dist/release && cp -a packages/relay/src/release/. packages/relay/dist/release/
+RUN pnpm --filter brc-relay build
 # Reuse the frozen install store, without re-resolving the complete workspace.
 RUN mkdir -p /out/packages/shared /out/packages/relay /out/packages/agent /out/deploy/arc-gateway \
  && cp package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc /out/ \
@@ -22,8 +22,8 @@ RUN mkdir -p /out/packages/shared /out/packages/relay /out/packages/agent /out/d
  && cp packages/agent/package.json /out/packages/agent/ \
  && cp deploy/arc-gateway/package.json /out/deploy/arc-gateway/ \
  && cd /out && pnpm install --prod --offline --frozen-lockfile --filter brc-relay... --config.confirmModulesPurge=false \
- && cp -a /app/packages/shared/dist packages/shared/ \
- && cp -a /app/packages/relay/dist packages/relay/ \
+ && cp -a /src/packages/shared/dist packages/shared/ \
+ && cp -a /src/packages/relay/dist packages/relay/ \
  && ln -s packages/relay/dist dist
 
 FROM ${NODE_BASE_IMAGE}

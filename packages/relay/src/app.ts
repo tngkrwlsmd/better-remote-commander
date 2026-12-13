@@ -509,7 +509,8 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const userId = String(auth.extra?.userId ?? '');
     if (!userId) return res.status(401).json({ error: 'invalid_token' });
     if(!store.getUser(userId))return res.sendStatus(401);
-    const policy=userId===admin.id?security.clientAccess(auth.clientId):{mode:'full' as const,deviceIds:null};
+    const storedPolicy=security.clientAccess(auth.clientId);
+    const policy={...storedPolicy,deviceIds:storedPolicy.deviceIds?.filter(id=>!id.startsWith("arc:"))??null};
     await handleMcp(req, res, userId, auth.clientId, policy.mode, policy.deviceIds);
   });
 
@@ -559,6 +560,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const online = new Set(hub.list(userId).map((d) => d.deviceId));
     const devices = store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id) }));
     const names = new Map(devices.map((d) => [d.device_id, d.name]));
+    if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arc_reverse_devices'").get())for(const d of store.db.prepare("SELECT device_id,name FROM arc_reverse_devices WHERE user_id=?").all(userId) as {device_id:string;name:string}[])names.set("arc:"+d.device_id,"ARC · "+d.name);
     const audit = store.recentAudit(userId, 100).map((a) => ({ ts: a.ts, device: names.get(a.device_id ?? '') ?? (a.device_id ?? '?').slice(0, 8), client: a.client, tool: a.tool, ok: a.ok, ms: a.ms, error: a.error }));
     res.type('html').send(adminPages.adminPage(cfg.publicUrl, devices, audit, store.auditStats(userId), pluginUi.adminSections(req, userId), pluginUi.flash(req), usageSection(store, userId), store.activityState(userId).latestId));
   });
@@ -710,9 +712,10 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if(result===true)return res.redirect('/auth/security');
     return res.type('html').send(recoveryPage(result,true));
   });
+  const policyDevices=()=>[...store.listDevices(admin.id).map(d=>({id:d.device_id,name:"BRC · "+d.name})), ...((store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arc_reverse_devices'").get()?store.db.prepare("SELECT device_id,name FROM arc_reverse_devices WHERE user_id=?").all(admin.id):[]) as {device_id:string;name:string}[]).map(d=>({id:"arc:"+d.device_id,name:"ARC · "+d.name}))];
   const renderAccess = (req:Request,res:Response,notice='',status=200) => res.status(status).type('html').send(accessPage(
     store.listClients().map(c => ({id:c.client_id,name:(JSON.parse(c.metadata) as {client_name?:string}).client_name ?? c.client_id,policy:security.clientAccess(c.client_id)})),
-    store.listDevices(admin.id).map(d=>({id:d.device_id,name:d.name})),sessions.csrfToken(req),notice));
+    policyDevices(),sessions.csrfToken(req),notice));
   app.get('/auth/security/access',requireLogin,requireSecurityAdmin,(req,res)=>renderAccess(req,res));
   app.post('/auth/security/access',requireLogin,requireSecurityAdmin,requireCsrf,(req,res)=>{
     if(crossSite(req)){event('security_origin_rejected',req.ip??'',false);return renderAccess(req,res,'요청 출처를 확인할 수 없습니다. 페이지를 새로고침하세요.',403);}
@@ -724,7 +727,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if(!store.getClient(id)||!['read','full'].includes(mode))return renderAccess(req,res,'클라이언트 또는 접근 수준을 확인하세요.',400);
     if(!['all','selected'].includes(req.body?.device_scope))return renderAccess(req,res,'기기 범위를 확인하세요.',400);
     const raw=req.body?.device_ids; const ids=req.body.device_scope==='all'?null:(Array.isArray(raw)?raw.map(String):raw?[String(raw)]:[]);
-    const owned=new Set(store.listDevices(admin.id).map(d=>d.device_id));
+    const owned=new Set(policyDevices().map(d=>d.id));
     if(ids!==null&&ids.some(id=>!owned.has(id)))return renderAccess(req,res,'기기 선택을 확인하세요.',400);
     security.setClientAccess(id,mode,ids);setupFailures.ok(key);event('access_policy_changed',req.ip??'',true);
     return renderAccess(req,res,'접근 정책을 저장했습니다.');

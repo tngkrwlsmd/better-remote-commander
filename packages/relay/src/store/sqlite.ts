@@ -248,8 +248,16 @@ export class SqliteStore {
       } catch { /* live activity is secondary; preserve the primary audit write */ }
     }
   }
+  private readArcAudit<T>(fn:(db:DatabaseSync)=>T):T|undefined {
+    const path=process.env.BRC_ARC_AUDIT_DB;
+    if(!path)return;
+    try{const db=new DatabaseSync(path,{readOnly:true,timeout:100});try{return fn(db);}finally{db.close();}}
+    catch{return;}
+  }
   recentAudit(userId: string, limit = 100): AuditRow[] {
-    return this.db.prepare('SELECT * FROM audit WHERE user_id = ? ORDER BY id DESC LIMIT ?').all(userId, limit) as unknown as AuditRow[];
+    const rows=this.db.prepare('SELECT * FROM audit WHERE user_id = ? ORDER BY ts DESC,id DESC LIMIT ?').all(userId, limit) as unknown as AuditRow[];
+    const arc=this.readArcAudit(db=>db.prepare('SELECT -id AS id,ts,user_id,device_id,client,tool,NULL AS args_hash,ok,ms,error FROM audit WHERE user_id=? AND ts>=? ORDER BY ts DESC,id DESC LIMIT ?').all(userId,Date.now()-7*DAY_MS,limit) as unknown as AuditRow[])??[];
+    return [...rows,...arc].sort((a,b)=>b.ts-a.ts||b.id-a.id).slice(0,limit);
   }
   onActivity(listener: (event: ActivityEvent) => void): () => void {
     this.activityListeners.add(listener);
@@ -327,9 +335,10 @@ export class SqliteStore {
   renameDevice(deviceId: string, name: string): void {
     this.db.prepare('UPDATE devices SET name = ? WHERE device_id = ?').run(name, deviceId);
   }
-  auditStats(userId: string): { total: number; failed: number; last24h: number } {
+  auditStats(userId: string): { total: number; failed: number; last24h: number; arcAvailable?:boolean } {
     const row = this.db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS failed, SUM(CASE WHEN ts > ? THEN 1 ELSE 0 END) AS last24h FROM audit WHERE user_id = ?').get(Date.now() - 86_400_000, userId) as { total: number; failed: number | null; last24h: number | null };
-    return { total: row.total, failed: row.failed ?? 0, last24h: row.last24h ?? 0 };
+    const arc=this.readArcAudit(db=>db.prepare('SELECT COUNT(*) AS total,SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END) AS failed,SUM(CASE WHEN ts>? THEN 1 ELSE 0 END) AS last24h FROM audit WHERE user_id=? AND ts>=?').get(Date.now()-DAY_MS,userId,Date.now()-7*DAY_MS) as {total:number;failed:number|null;last24h:number|null});
+    return { total: row.total+(arc?.total??0), failed: (row.failed??0)+(arc?.failed??0), last24h: (row.last24h??0)+(arc?.last24h??0), ...(process.env.BRC_ARC_AUDIT_DB?{arcAvailable:!!arc}:{}) };
   }
 
   /* ---------- API keys (static bearer tokens) ---------- */

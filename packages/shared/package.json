@@ -22,6 +22,10 @@
         "./oauth-access": {
             "types": "./dist/oauth-access.d.ts",
             "import": "./dist/oauth-access.js"
+        },
+        "./client-access": {
+            "types": "./dist/client-access.d.ts",
+            "import": "./dist/client-access.js"
         }
     },
     "files": [

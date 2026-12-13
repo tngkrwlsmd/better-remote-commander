@@ -12,6 +12,8 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
   const base=new URL(publicBase).origin;
   const wss=new WebSocketServer({noServer:true,maxPayload:MAX_REPLY,perMessageDeflate:false});
   const sessions=new Map();
+  const lastSeen=new Map();
+  const remember=s=>lastSeen.set(s.deviceId,s.lastSeen);
   let draining=false,closed=false;
   const dbRead=fn=>{
     const db=new DatabaseSync(dbPath,{readOnly:true,timeout:1000});
@@ -19,7 +21,22 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
   };
   const byToken=hash=>dbRead(db=>db.prepare('SELECT d.device_id,d.user_id,d.token_hash FROM arc_reverse_devices d JOIN users u ON u.id=d.user_id WHERE d.token_hash=? AND d.enabled=1').get(hash));
   const byId=(owner,id)=>dbRead(db=>db.prepare('SELECT d.device_id,d.user_id,d.token_hash FROM arc_reverse_devices d JOIN users u ON u.id=d.user_id WHERE d.user_id=? AND d.device_id=? AND d.enabled=1').get(owner,id));
-  const list=owner=>dbRead(db=>db.prepare('SELECT device_id,name FROM arc_reverse_devices WHERE user_id=? AND enabled=1 ORDER BY name').all(owner))??[];
+  const status=row=>{
+    const s=sessions.get(row.device_id);
+    const online=!!(row.enabled&&s&&s.userId===row.user_id&&s.tokenHash===row.token_hash&&s.ws.readyState===1);
+    return {device_id:row.device_id,name:row.name,enabled:!!row.enabled,online,lastSeen:lastSeen.get(row.device_id)??null};
+  };
+  const list=owner=>(dbRead(db=>db.prepare('SELECT device_id,name,user_id,enabled,token_hash FROM arc_reverse_devices WHERE user_id=? ORDER BY name,device_id').all(owner))??[]).map(status);
+  const statusSnapshot=()=>{
+    const rows=dbRead(db=>db.prepare('SELECT device_id,name,user_id,enabled,token_hash FROM arc_reverse_devices').all())??[];
+    const ids=new Set(rows.map(d=>d.device_id));
+    for(const id of lastSeen.keys())if(!ids.has(id))lastSeen.delete(id);
+    return rows.map(row=>{const d=status(row);return {deviceId:d.device_id,online:d.online,lastSeen:d.lastSeen};});
+  };
+  const restoreLastSeen=devices=>{
+    if(!Array.isArray(devices)||devices.length>2000)return;
+    for(const d of devices)if(idOk(d?.deviceId)&&Number.isSafeInteger(d.lastSeen)&&d.lastSeen>=0&&d.lastSeen<=Date.now()&&!lastSeen.has(d.deviceId))lastSeen.set(d.deviceId,d.lastSeen);
+  };
   const resolve=(owner,id)=>{
     if(!idOk(id))return null;
     const row=byId(owner,id);
@@ -59,8 +76,8 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
     if(sessions.size>=maxConnections||[...sessions.values()].filter(s=>s.userId===row.user_id).length>=perUser)return reject(socket,503,'Service Unavailable');
     wss.handleUpgrade(req,socket,head,ws=>{
       const s={ws,deviceId:row.device_id,userId:row.user_id,tokenHash:row.token_hash,pending:null,alive:true,lastSeen:Date.now()};
-      sessions.set(s.deviceId,s);
-      ws.on('pong',()=>{s.alive=true;s.lastSeen=Date.now();});
+      sessions.set(s.deviceId,s);remember(s);
+      ws.on('pong',()=>{s.alive=true;s.lastSeen=Date.now();remember(s);});
       ws.on('error',()=>retire(s,'connection_lost'));
       ws.on('close',()=>{if(sessions.get(s.deviceId)===s)sessions.delete(s.deviceId);failPending(s,'connection_lost');});
       ws.on('message',(raw,isBinary)=>{
@@ -69,7 +86,7 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
         const p=s.pending;
         if(!p||!object(msg)||msg.id!==p.id||!['result','error'].includes(msg.type))return retire(s,'invalid_response');
         if(msg.type==='result'&&(!object(msg.result)||(!Array.isArray(msg.result.content)&&!object(msg.result.structuredContent))))return retire(s,'invalid_response');
-        s.pending=null;clearTimeout(p.timer);s.lastSeen=Date.now();
+        s.pending=null;clearTimeout(p.timer);s.lastSeen=Date.now();remember(s);
         if(msg.type==='error')p.reject(Error('device_request_failed'));else p.resolve(msg.result);
       });
     });
@@ -104,7 +121,7 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
     });
   }
   return {
-    list,resolve,invoke,connectionStatus:()=>[...sessions.values()].filter(s=>s.ws.readyState===1).map(s=>({deviceId:s.deviceId,lastSeen:s.lastSeen})),online:(owner,id)=>sessions.get(id)?.userId===owner,
+    list,resolve,invoke,statusSnapshot,restoreLastSeen,connectionStatus:()=>[...sessions.values()].filter(s=>s.ws.readyState===1).map(s=>({deviceId:s.deviceId,lastSeen:s.lastSeen})),online:(owner,id)=>sessions.get(id)?.userId===owner,
     attach(server){server.on('upgrade',onUpgrade);server.once('close',()=>this.close());},
     beginDrain(){draining=true;},
     resume(){if(!closed)draining=false;},

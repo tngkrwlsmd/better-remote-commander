@@ -1,3 +1,4 @@
+import { parseClientAccess } from 'brc-shared/client-access';
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -95,10 +96,7 @@ export class SecurityState {
   recoveryRemaining(userId:string):number { const row=this.row(userId);return row?JSON.parse(row.recovery_hashes).length:0; }
   clientAccess(clientId:string): ClientAccess {
     const row=this.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(clientId) as {mode:string;device_ids:string|null}|undefined;
-    if(!row)return {mode:'full',deviceIds:null};
-    const ids=row.device_ids===null?null:JSON.parse(row.device_ids);
-    if(!['read','full'].includes(row.mode) || (ids!==null&&(!Array.isArray(ids)||ids.some(id=>typeof id!=='string'))))throw Error('Invalid client access policy');
-    return {mode:row.mode as ClientAccess['mode'],deviceIds:ids};
+    return parseClientAccess(row);
   }
   setClientAccess(clientId:string,mode:ClientAccess['mode'],deviceIds:string[]|null):void {
     if(!['read','full'].includes(mode) || (deviceIds!==null&&(!Array.isArray(deviceIds)||deviceIds.length>100||deviceIds.some(id=>typeof id!=='string'||!id))))throw Error('Invalid access policy');

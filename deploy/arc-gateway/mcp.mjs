@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { allowedDevice } from 'brc-shared/client-access';
+const READ_TOOLS=new Set(['arc_list_devices','arc_select_device','arc_get_current_device','android_find_nodes','android_get_node_details','android_get_screen_state','android_get_clipboard','android_list_apps','android_list_files','android_list_storage_locations','android_notification_list','android_read_file','android_wait_for_idle','android_wait_for_node']);
 
 const MAX_BODY=4*1024*1024;
 const PROTOCOL='2025-03-26';
@@ -19,7 +21,7 @@ async function readLimited(stream,max) {
  return Buffer.concat(chunks).toString('utf8');
 }
 
-export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,clock=Date.now,ttl=3600000,maxSessions=1024,perUser=64,maxActive=2}){
+export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,clock=Date.now,ttl=3600000,maxSessions=1024,perUser=64,maxActive=2,audit}){
  if(!Array.isArray(catalog)||!catalog.length||typeof listDevices!=='function'||typeof resolveDevice!=='function'||typeof invoke!=='function')throw Error('missing ARC catalog');
  const names=new Set();
  const android=catalog.map(t=>{
@@ -29,7 +31,7 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
    inputSchema:{...t.inputSchema,properties:{...t.inputSchema.properties,device_id:deviceField},required:[...new Set([...(t.inputSchema.required??[]),'device_id'])]}};
  });
  const tools=[
-  {name:'arc_list_devices',description:'List Android devices authorized for this account. Use the returned device_id for every Android tool call.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:readOnly},
+  {name:'arc_list_devices',description:'List this account’s registered Android devices, including offline and disabled devices. Returns enabled, online and lastSeen (Unix epoch milliseconds, or null if never observed). Use an enabled, online device_id for Android tool calls.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:readOnly},
   {name:'arc_select_device',description:'Validate the intended device and return its device_id. Selection is local to this MCP session; include device_id in every Android tool call.',inputSchema:{type:'object',properties:{device_id:deviceField},required:['device_id'],additionalProperties:false},annotations:{...readOnly,readOnlyHint:false}},
   {name:'arc_get_current_device',description:'Return the explicitly selected device in this MCP session, if any.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:readOnly},
   ...android
@@ -45,6 +47,8 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
   let auth;
   try{auth=verify(route.audience,req.headers.authorization,clock());}catch{return json(res,503,{error:'authorization_unavailable'});}
   if(auth.status!==200)return json(res,auth.status,{error:auth.error},{'WWW-Authenticate':'Bearer error="'+auth.error+'", scope="mcp:tools", resource_metadata="'+route.metadata+'"'});
+  const policy=auth.policy??{mode:'full',deviceIds:null};
+  const permits=id=>allowedDevice(policy,'arc',id);
   if(req.headers.origin&&req.headers.origin!==new URL(route.audience).origin)return json(res,403,{error:'invalid_origin'});
   clean();
   const sid=req.headers['mcp-session-id'];
@@ -80,16 +84,17 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
    return result(res,id,{protocolVersion:PROTOCOL,capabilities:{tools:{listChanged:false}},serverInfo:{name:'arc-relay',version:'1.0.0'},instructions:'List devices and always supply the intended device_id. A session without a selected device must supply device_id.'},{'mcp-session-id':newId});
   }
   if(msg.method==='ping')return result(res,id,{});
-  if(msg.method==='tools/list')return result(res,id,{tools});
+  if(msg.method==='tools/list')return result(res,id,{tools:policy.mode==='read'?tools.filter(t=>READ_TOOLS.has(t.name)):tools});
   if(msg.method!=='tools/call')return error(res,id,-32601,'Method not found');
   const name=msg.params?.name,args=msg.params?.arguments??{};
   if(typeof name!=='string'||!obj(args))return error(res,id,-32602,'Invalid tool arguments');
+  if(policy.mode==='read'&&!READ_TOOLS.has(name))return result(res,id,textResult('READ_ONLY_CONNECTION: operation is not permitted.',true));
   try{
    if(name==='arc_list_devices'||name==='arc_select_device'||name==='arc_get_current_device'){
-    const devices=listDevices(auth.userId);
-    if(name==='arc_list_devices')return result(res,id,textResult({devices:devices.map(({device_id,name})=>({device_id,name})),instruction:'Pass device_id on every Android call.'}));
+    const devices=listDevices(auth.userId).filter(d=>permits(d.device_id));
+    if(name==='arc_list_devices')return result(res,id,textResult({devices:devices.map(({device_id,name,enabled,online,lastSeen})=>({device_id,name,enabled,online,lastSeen})),instruction:'Pass device_id on every Android call. Choose an enabled, online device.'}));
     if(name==='arc_get_current_device'){
-     const selected=devices.find(d=>d.device_id===s?.selected);
+     const selected=devices.find(d=>d.device_id===s?.selected&&d.enabled!==false);
      return result(res,id,textResult({device:selected?{device_id:selected.device_id,name:selected.name}:null,scope:s?'session':'stateless'}));
     }
     if(!idOk(args.device_id))return result(res,id,textResult('device_id is required.',true));
@@ -104,14 +109,18 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
    if(requested!==undefined&&!idOk(requested))return result(res,id,textResult('Invalid device_id.',true));
    if(requested===undefined&&!s?.selected)return result(res,id,textResult('Select a device or supply device_id before controlling it.',true));
    const target=requested??s?.selected??undefined;
+   if(!permits(target))return result(res,id,textResult('Device is not authorized by the client access policy.',true));
    const b=resolveDevice(auth.userId,target);
    if(!b)return result(res,id,textResult('Device is not authorized, disabled, or not selected.',true));
    const key=JSON.stringify([auth.userId,b.deviceId]);
    if(busy.size>=maxActive||busy.has(key)||s?.active)return result(res,id,textResult('Device or session is busy; retry after the active call.',true));
    const forwarded={...args};delete forwarded.device_id;
+   let finishAudit;
+   try{finishAudit=audit?.begin(auth,b.deviceId,name);}catch{return result(res,id,textResult("Audit storage unavailable; request was not dispatched.",true));}
+   const record=(ok,error=null)=>{try{finishAudit?.(ok,error);}catch{console.error("ARC audit completion unavailable");}};
    busy.add(key);if(s)s.active++;
-   try{return result(res,id,await invoke(b,name,forwarded));}
-   catch(e){const msg=e.message;if(msg==='relay_draining_not_dispatched')return result(res,id,textResult('Relay maintenance: request was not dispatched. Retry after maintenance.',true));if(['gateway_closed_execution_unknown','request_timeout_execution_unknown','connection_lost'].includes(msg))return result(res,id,textResult('Android operation outcome is unknown. Check device state before retrying. No other device was used.',true));return result(res,id,textResult('Android device request failed: '+(/^(device_offline|device_revoked|device_busy|device_request_failed|request_too_large)$/.test(msg)?msg:'connection or timeout')+'. No other device was used.',true));}
+   try{const value=await invoke(b,name,forwarded);record(!value?.isError,value?.isError?"device_error":null);return result(res,id,value);}
+   catch(e){const msg=e.message;record(false,["gateway_closed_execution_unknown","request_timeout_execution_unknown","connection_lost"].includes(msg)?"execution_unknown":msg==="relay_draining_not_dispatched"?"not_dispatched":"device_request_failed");if(msg==='relay_draining_not_dispatched')return result(res,id,textResult('Relay maintenance: request was not dispatched. Retry after maintenance.',true));if(['gateway_closed_execution_unknown','request_timeout_execution_unknown','connection_lost'].includes(msg))return result(res,id,textResult('Android operation outcome is unknown. Check device state before retrying. No other device was used.',true));return result(res,id,textResult('Android device request failed: '+(/^(device_offline|device_revoked|device_busy|device_request_failed|request_too_large)$/.test(msg)?msg:'connection or timeout')+'. No other device was used.',true));}
    finally{busy.delete(key);if(s){s.active--;s.touched=clock();}}
   }catch{return result(res,id,textResult('Device configuration is unavailable.',true));}
  };

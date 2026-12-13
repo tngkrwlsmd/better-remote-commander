@@ -6,13 +6,13 @@ RUN corepack enable
 WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/tsconfig.json packages/shared/
-COPY packages/relay/package.json packages/relay/
+COPY packages/relay/package.json packages/relay/tsconfig.json packages/relay/
 COPY packages/agent/package.json packages/agent/
 COPY deploy/arc-gateway/package.json deploy/arc-gateway/
-RUN pnpm install --frozen-lockfile --filter brc-arc-relay... --config.confirmModulesPurge=false
+RUN pnpm install --frozen-lockfile --filter brc-relay... --filter brc-arc-relay... --config.confirmModulesPurge=false
 COPY packages/shared/src packages/shared/src
-COPY deploy/arc-gateway/arc-relay.mjs deploy/arc-gateway/mcp.mjs deploy/arc-gateway/reverse-hub.mjs deploy/arc-gateway/status-snapshot.mjs deploy/arc-gateway/android-tools.json deploy/arc-gateway/
 RUN pnpm --filter brc-shared build
+COPY deploy/arc-gateway/arc-relay.mjs deploy/arc-gateway/mcp.mjs deploy/arc-gateway/reverse-hub.mjs deploy/arc-gateway/status-snapshot.mjs deploy/arc-gateway/audit.mjs deploy/arc-gateway/android-tools.json deploy/arc-gateway/
 RUN mkdir -p /out/packages/shared /out/packages/relay /out/packages/agent /out/deploy/arc-gateway \
  && cp package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc /out/ \
  && cp packages/shared/package.json /out/packages/shared/ \

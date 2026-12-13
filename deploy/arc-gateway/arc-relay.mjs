@@ -2,7 +2,8 @@ import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { readFileSync } from 'node:fs';
+import { readFileSync,realpathSync,existsSync } from 'node:fs';
+import { parseClientAccess } from 'brc-shared/client-access';
 import { createRequire } from 'node:module';
 import { validateOAuthAccess } from 'brc-shared/oauth-access';
 import { trackServerSockets,closeTrackedServer,waitForIdle } from 'brc-shared/lifecycle';
@@ -10,6 +11,7 @@ import { installMaintenanceControl } from 'brc-shared/maintenance';
 import { createReverseHub } from './reverse-hub.mjs';
 import { createArcMcp } from './mcp.mjs';
 import { publishArcStatus } from './status-snapshot.mjs';
+import { createArcAudit } from './audit.mjs';
 
 const SCOPE = 'mcp:tools';
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -26,16 +28,17 @@ export function verifyToken(dbPath,audience,auth,now=Date.now()) {
     const checked=validateOAuthAccess(row,audience,now);
     if(!checked)return {status:401,error:'invalid_token'};
     if(!checked.scopes.includes(SCOPE))return {status:403,error:'insufficient_scope'};
-    return {status:200,userId:checked.userId,clientId:checked.clientId};
+    const policy=parseClientAccess(db.prepare("SELECT mode,device_ids FROM security_client_access WHERE client_id=?").get(checked.clientId));
+    return {status:200,userId:checked.userId,clientId:checked.clientId,policy};
   } finally { db.close(); }
 }
 
-export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={}}){
+export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={},audit}){
  const base=new URL(publicBase).origin;
  const hub=reverseHub??createReverseHub({dbPath,WebSocketServer,publicBase:base});
  const metadataPath='/.well-known/oauth-protected-resource/arc/mcp';
  const route={audience:base+'/arc/mcp',metadata:base+metadataPath};
- const mcp=createArcMcp({catalog,listDevices:hub.list,resolveDevice:hub.resolve,invoke:hub.invoke,verify:(audience,auth,now)=>verifyToken(dbPath,audience,auth,now),clock,...mcpOptions});
+ const mcp=createArcMcp({catalog,listDevices:hub.list,resolveDevice:hub.resolve,invoke:hub.invoke,verify:(audience,auth,now)=>verifyToken(dbPath,audience,auth,now),clock,audit,...mcpOptions});
  let draining=false,closing;
  const server=http.createServer({maxHeaderSize:16384},(req,res)=>{
   let path;
@@ -77,13 +80,15 @@ export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,revers
  };
 }
 
-if(import.meta.url===pathToFileURL(process.argv[1]??'').href){
+if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL(realpathSync(process.argv[1])).href){
  const port=Number(process.env.ARC_RELAY_PORT??8889);
  const publicBase=process.env.ARC_PUBLIC_ORIGIN??'https://relay.example.invalid';
  const dbPath='/data/relay.sqlite';
  const catalog=JSON.parse(readFileSync(new URL('./android-tools.json',import.meta.url),'utf8'));
  const {WebSocketServer}=createRequire(import.meta.url)('ws');
- const relay=createArcRelay({dbPath,publicBase,catalog,WebSocketServer});
+ process.umask(0o077);
+ const audit=createArcAudit(process.env.ARC_AUDIT_DB??'/run/arc-status/arc-audit.sqlite');
+ const relay=createArcRelay({dbPath,publicBase,catalog,WebSocketServer,audit});
  const {server,hub}=relay;
  const stopStatus=publishArcStatus(dbPath,hub);
  server.once('close',stopStatus);
@@ -94,7 +99,7 @@ if(import.meta.url===pathToFileURL(process.argv[1]??'').href){
  async function stop(){
   if(stopping)return;stopping=true;console.log('ARC shutting down: draining requests');
   const timer=setTimeout(()=>{console.error('ARC shutdown deadline exceeded');process.exit(1);},8500);
-  try{stopControl();stopStatus();await relay.close();clearTimeout(timer);console.log('ARC shutdown complete');process.exit(0);}
+  try{stopControl();stopStatus();await relay.close();audit.close();clearTimeout(timer);console.log('ARC shutdown complete');process.exit(0);}
   catch{clearTimeout(timer);console.error('ARC shutdown failed');process.exit(1);}
  }
  process.on('SIGTERM',stop);process.on('SIGINT',stop);

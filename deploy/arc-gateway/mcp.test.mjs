@@ -6,6 +6,7 @@ import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createArcRelay} from './arc-relay.mjs';
+import {createArcAudit} from './audit.mjs';
 const base='https://arc.example.test';
 const catalog=JSON.parse(readFileSync(new URL('./android-tools.json',import.meta.url),'utf8'));
 const listen=s=>new Promise(r=>s.listen(0,'127.0.0.1',()=>r(s.address().port)));
@@ -13,7 +14,7 @@ const close=s=>new Promise(r=>{s.close(r);s.closeAllConnections?.();});
 test('single ARC endpoint lists, selects and explicitly routes both devices, while isolating OAuth owners and sessions',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'arc-multiplex-')),dbPath=join(dir,'db.sqlite');
  const db=new DatabaseSync(dbPath);
- db.exec("CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('A'),('B');");
+ db.exec("CREATE TABLE users(id TEXT PRIMARY KEY); INSERT INTO users VALUES('A'),('B'); CREATE TABLE security_client_access(client_id TEXT PRIMARY KEY,mode TEXT,device_ids TEXT);");
  db.exec('CREATE TABLE tokens(token_hash TEXT PRIMARY KEY,kind TEXT,user_id TEXT,client_id TEXT,scopes TEXT,resource TEXT,expires_at INTEGER,revoked INTEGER)');
  let i=0,now=Date.now();
  function mint(user,client,resource='/arc/mcp',scopes='mcp:tools',revoked=0){
@@ -24,10 +25,11 @@ test('single ARC endpoint lists, selects and explicitly routes both devices, whi
  const a=mint('A','C'),other=mint('A','other'),b=mint('B','C'),old=mint('A','C','/arc-emulator/mcp'),bad=mint('A','C','/arc/mcp','other'),revoked=mint('A','C','/arc/mcp','mcp:tools',1);
  db.close();
  const hits=[],devices={A:[{device_id:'phone',name:'Phone'},{device_id:'emulator',name:'Emulator'}],B:[{device_id:'other-phone',name:'Other'}]};
+ const audit=createArcAudit(join(dir,'audit.sqlite'));
  let gate;
  try{
   const hub={list:u=>devices[u]??[],resolve:(u,id)=>{const d=(devices[u]??[]).find(x=>x.device_id===id);return d?{deviceId:d.device_id,userId:u}:null;},invoke:async(b,name,args)=>{hits.push({id:b.deviceId,args});return {content:[{type:'text',text:b.deviceId}]};},attach:()=>{}};
-  gate=createArcRelay({dbPath,publicBase:base,catalog,reverseHub:hub,clock:()=>now,mcpOptions:{ttl:60000}}).server;
+  gate=createArcRelay({dbPath,publicBase:base,catalog,reverseHub:hub,clock:()=>now,audit,mcpOptions:{ttl:60000}}).server;
   const url='http://127.0.0.1:'+await listen(gate)+'/arc/mcp';
   async function rpc(token,method,params={},sid,extra={}){
    const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{}),...(sid?{'mcp-session-id':sid}:{}),...extra},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
@@ -67,11 +69,24 @@ test('single ARC endpoint lists, selects and explicitly routes both devices, whi
   assert.equal((await callAndroid('emulator',sid)).body.result.isError,true);
   assert.equal((await call(a,'android_list_apps',{},sid)).body.result.isError,true);
   assert.equal(hits.length,n);
+  const policyDb=new DatabaseSync(dbPath);
+  try{
+   policyDb.prepare('INSERT INTO security_client_access VALUES(?,?,?)').run('C','read',JSON.stringify(['arc:phone']));
+   const visible=(await rpc(a,'tools/list')).body.result.tools;
+   assert.ok(visible.some(t=>t.name==='android_list_apps'));
+   assert.ok(!visible.some(t=>t.name==='android_write_file'));
+   assert.deepEqual(value(await call(a,'arc_list_devices')).devices,devices.A);
+   assert.equal((await call(a,'android_write_file',{device_id:'phone'})).body.result.isError,true);
+   assert.equal((await callAndroid('phone')).body.result.content[0].text,'phone');
+   assert.equal((await call(b,'arc_list_devices')).body.result.content[0].text.includes('other-phone'),false);
+   policyDb.prepare('UPDATE security_client_access SET device_ids=? WHERE client_id=?').run(JSON.stringify(['phone']),'C');
+   assert.deepEqual(value(await call(a,'arc_list_devices')).devices,[]);
+  }finally{policyDb.close();}
   const del=await fetch(url,{method:'DELETE',headers:{authorization:'Bearer '+a,'mcp-session-id':sid}});
   assert.equal(del.status,204);
   assert.equal((await call(a,'arc_list_devices',{},sid)).status,404);
   now+=60001;assert.equal((await call(a,'arc_list_devices',{},sid2)).status,404);
- }finally{if(gate)await close(gate);rmSync(dir,{recursive:true,force:true});}
+ }finally{if(gate)await close(gate);audit.close();rmSync(dir,{recursive:true,force:true});}
 });
 
 test('ARC maintenance denies new requests, resumes and closes within budget',async()=>{
