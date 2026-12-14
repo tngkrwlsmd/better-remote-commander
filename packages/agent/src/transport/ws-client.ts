@@ -16,6 +16,9 @@ import { isMutatingTool, runExclusiveMutation } from '../runtime/mutations.js';
 
 import { PluginAdmin } from './plugin-admin.js';
 import { boundedAgentFrame } from './result-budget.js';
+import type { PrivacyLock } from '../runtime/privacy-lock.js';
+import type { ApprovedCommand } from '../runtime/approved-command.js';
+import type { ProtectedMaintenance } from '../runtime/protected-maintenance.js';
 
 export interface WsClientOptions {
   relayUrl: string;          // https://host or wss://host
@@ -35,6 +38,9 @@ export interface WsClientOptions {
   concurrency?: number;
   /** Max calls waiting for a slot before BUSY is returned (default 32). */
   queueLimit?: number;
+  privacyLock?: PrivacyLock;
+  protectedMaintenance?: ProtectedMaintenance;
+  approvedCommand?: ApprovedCommand;
 }
 
 export const MAX_CONCURRENCY_CAP = 16;
@@ -61,6 +67,7 @@ export class WsClient {
   private readonly plugins: PluginAdmin;
 
   constructor(private readonly opts: WsClientOptions) {
+    if ((opts.protectedMaintenance || opts.approvedCommand) && !opts.privacyLock) throw Error('Protected maintenance requires the privacy lock');
     this.log = opts.log ?? (() => {});
     const wanted = Math.floor(opts.concurrency ?? (Number(process.env.BRC_MAX_CONCURRENCY) || 4));
     this.scheduler = new OperationScheduler(Math.min(MAX_CONCURRENCY_CAP, Math.max(1, wanted)), Math.max(0, opts.queueLimit ?? 32));
@@ -84,7 +91,7 @@ export class WsClient {
   pauseForSettings(): boolean { if (this.callsInFlight > 0) return false; this.settingsPaused = true; return true; }
   resumeAfterSettings(): void { this.settingsPaused = false; }
 
-  start(): void { this.stopped = false; this.plugins.start(); this.connect(); }
+  start(): void { this.stopped = false; if (!this.opts.privacyLock) this.plugins.start(); this.connect(); }
 
   stop(): void {
     this.stopped = true;
@@ -111,7 +118,7 @@ export class WsClient {
     ws.on('open', () => {
       this.backoff = DEFAULTS.reconnectMinMs;
       this.unauthorizedCount = 0;
-      this.send({ type: 'hello', protocol: BRC_PROTOCOL_VERSION, device: this.deviceInfo(), tools: this.opts.tools });
+      this.send({ type: 'hello', protocol: BRC_PROTOCOL_VERSION, device: this.deviceInfo(), tools: this.opts.privacyLock ? this.opts.tools.filter(tool => tool.name === 'read_files' || ((this.opts.protectedMaintenance || this.opts.approvedCommand) && tool.name === 'run_command')) : this.opts.tools });
       this.armPongTimer();
       this.log('info', 'Connected, hello sent');
       try { this.opts.onConnected?.(); } catch { /* listener errors must not break the socket */ }
@@ -170,7 +177,7 @@ export class WsClient {
       case 'welcome':
         this.welcomed = true;
         this.log('info', `Ready: relay ${msg.relayVersion} (protocol ${msg.protocol}); ${this.opts.tools.length} tools`);
-        this.plugins.sendStatus();
+        if (!this.opts.privacyLock) this.plugins.sendStatus();
         return;
       case 'ping':
         this.armPongTimer();
@@ -182,6 +189,10 @@ export class WsClient {
       case 'call':
         return this.handleCall(msg);
       case 'plugin_admin':
+        if (this.opts.privacyLock) {
+          this.send({ type: 'plugin_admin_result', id: msg.id, ok: false, error: 'PRIVACY_LOCKED' });
+          return;
+        }
         return this.plugins.handle(msg);
       case 'error':
         this.log('error', `Relay error ${msg.code}: ${msg.message}`);
@@ -232,7 +243,17 @@ export class WsClient {
       const deadline = Date.now() + timeout;
       const run = (signal: AbortSignal) => {
         started = performance.now();
-        return withCallContext({ id: msg.id, client: msg.client ?? null, remote: true, signal, deadline }, () => this.opts.callTool(msg.tool, msg.args ?? {}));
+        return withCallContext({ id: msg.id, client: msg.client ?? null, remote: true, signal, deadline }, async () => {
+          const args = msg.args && typeof msg.args === 'object' && !Array.isArray(msg.args) ? msg.args : {};
+          if (this.opts.privacyLock) {
+            if (msg.tool === 'run_command') {
+              if (args.program === 'brc-maintenance' && this.opts.protectedMaintenance) return this.opts.protectedMaintenance.call(args, this.opts.callTool, msg.id, signal);
+              if (this.opts.approvedCommand) return this.opts.approvedCommand.call(args, this.opts.callTool, signal);
+            }
+            return this.opts.privacyLock.call(msg.tool, args, msg.id);
+          }
+          return this.opts.callTool(msg.tool, msg.args ?? {});
+        });
       };
       const execute = (signal: AbortSignal) => isMutatingTool(msg.tool, msg.args ?? {})
         ? runExclusiveMutation(() => run(signal), signal)

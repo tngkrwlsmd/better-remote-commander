@@ -25,6 +25,9 @@ import os from 'node:os';
 import { applyLegacyEnv } from 'brc-shared';
 applyLegacyEnv();
 import { WsClient } from './transport/ws-client.js';
+import { PrivacyLock, loadReviewedCopy } from './runtime/privacy-lock.js';
+import { ApprovedCommand, type LocalApproval } from './runtime/approved-command.js';
+import { ProtectedMaintenance } from './runtime/protected-maintenance.js';
 import { pairDevice, loadCredentials, type DeviceCredentials } from './transport/pairing.js';
 import { synchronizeSavedRemoval,hasPendingRemoval } from './transport/unregister.js';
 import { callTool, listTools } from './dispatcher.js';
@@ -61,6 +64,10 @@ if (flag('help')) {
     '  --forget-relay|--logout   forget the saved relay URL and local pairing, then exit',
     '  --non-interactive      never prompt or wait; use saved credentials or --relay',
     '  --allow-dir <path>     restrict tools to a directory (repeatable)',
+    '  --privacy-lock        block all remote host access; restart locally to change',
+    '  --privacy-share <file> with --privacy-lock or --privacy-maintenance, share a reviewed UTF-8 copy (64 KiB)',
+    '  --privacy-maintenance <file>  protect personal content; metadata scans and approved tasks',
+    '  --approve-commands   require local approval for each new command in protected maintenance',
     '  --compact | --verbose | --debug   console detail',
     '  --install-service [--service-log] | --uninstall-service   run in the background (--service-log keeps an agent.log)',
     '  --list-plugins | --add-plugin <id> | --remove-plugin <id> | --enable-plugin <id> | --disable-plugin <id> | --update-plugins | --no-plugins',
@@ -87,18 +94,20 @@ if (process.argv.some((a) => /^--(list-plugins|add-plugin|remove-plugin|enable-p
   if (code !== null) process.exit(code);
 }
 if (flag('install-service') || flag('uninstall-service')) {
+  if (flag('approve-commands')) { console.error('Interactive command approval cannot run as a background service.'); process.exit(2); }
+  if (flag('privacy-share')) { console.error('Reviewed copies are foreground-only. Do not persist them in a service.'); process.exit(2); }
   const { installService, uninstallService } = await import('./service.js');
   try {
     if (flag('uninstall-service')) { console.log(uninstallService()); process.exit(0); }
     if (!loadCredentials()) { console.error('Pair first: run the agent once interactively (or with --relay <url>), then --install-service.'); process.exit(2); }
     // Service uses saved credentials; only pass through policy/debug flags.
-    const keep = new Set(['--debug', '--allow-dir', '--no-plugins']);
+    const keep = new Set(['--debug', '--allow-dir', '--no-plugins', '--privacy-lock', '--privacy-maintenance']);
     const passthrough: string[] = [];
     const argv = process.argv.slice(2);
     for (let i = 0; i < argv.length; i++) {
       if (!keep.has(argv[i])) continue;
       passthrough.push(argv[i]);
-      if (argv[i] === '--allow-dir' && argv[i + 1]) passthrough.push(argv[++i]);
+      if (['--allow-dir', '--privacy-maintenance'].includes(argv[i]) && argv[i + 1]) passthrough.push(argv[++i]);
     }
     console.log(installService(passthrough, flag('service-log')));
   } catch (e) { console.error(`Service setup failed: ${e instanceof Error ? e.message : String(e)}`); process.exit(1); }
@@ -111,6 +120,27 @@ if (allowDirs.length) {
   const { configManager } = await import('./core/config-manager.js');
   await configManager.setValue('allowedDirectories', allowDirs);
   console.log(`allowedDirectories set to: ${allowDirs.join(', ')}`);
+}
+
+if (flag('approve-commands') && (!flag('privacy-maintenance') || flag('non-interactive') || !process.stdin.isTTY || !process.stdout.isTTY)) {
+  console.error('Command approval requires protected maintenance in a local interactive terminal.'); process.exit(2);
+}
+if (flag('privacy-share') && (!(flag('privacy-lock') || flag('privacy-maintenance')) || !arg('privacy-share'))) {
+  console.error('--privacy-share requires a protected mode and an explicit reviewed file.'); process.exit(2);
+}
+let privacyLock: PrivacyLock | undefined;
+let protectedMaintenance: ProtectedMaintenance | undefined;
+if (flag('privacy-maintenance')) {
+  try {
+    const file = arg('privacy-maintenance');
+    if (!file) throw Error('Missing local configuration');
+    protectedMaintenance = await ProtectedMaintenance.load(file);
+  } catch { console.error('Invalid local maintenance configuration; no connection was started.'); process.exit(2); }
+}
+if (flag('privacy-lock') || protectedMaintenance) {
+  try { privacyLock = new PrivacyLock(arg('privacy-share') ? await loadReviewedCopy(arg('privacy-share')!) : undefined); }
+  catch { console.error('Could not load reviewed copy; no connection was started.'); process.exit(2); }
+  console.log(protectedMaintenance ? 'Protected maintenance: metadata and locally approved fixed tasks only.' : 'Private mode: all host access blocked. Only an explicitly reviewed local copy may be read.');
 }
 
 const ambientEnv = (explicitFlag: string) => !(flag('auto-connect') && !flag('non-interactive') && !process.argv.includes(explicitFlag));
@@ -162,10 +192,10 @@ if (!creds) {
 }
 
 const { registerInstaller } = await import('./plugins/installer.js');
-registerInstaller();
-const pluginsOff = flag('no-plugins') || (process.env.BRC_PLUGINS ?? '').toLowerCase() === 'none';
+if (!privacyLock) registerInstaller();
+const pluginsOff = !!privacyLock || flag('no-plugins') || (process.env.BRC_PLUGINS ?? '').toLowerCase() === 'none';
 setCurrentClient({ name: 'brc-agent', version: AGENT_VERSION });
-const tools = listTools();
+const tools = privacyLock ? listTools().filter(tool => tool.name === 'read_files' || (protectedMaintenance && tool.name === 'run_command')) : listTools();
 const terminalInfo: AgentTerminal = { name: creds.name, relay: creds.relayUrl, deviceId: creds.deviceId, version: AGENT_VERSION, coreVersion: CORE_VERSION, tools: tools.length };
 const visualConsole = !!process.stdout.isTTY && !connection.nonInteractive;
 console.log(visualConsole ? consoleBanner(terminalInfo) : `brc-agent ${AGENT_VERSION} (core ${CORE_VERSION}) - ${tools.length} tools - "${creds.name}" [${creds.deviceId}] -> ${creds.relayUrl}`);
@@ -194,6 +224,7 @@ let client: WsClient;
 let shortcuts: ReturnType<typeof listenForTerminalShortcuts> | undefined;
 let livePrompts: ReturnType<typeof createTerminalPrompts> | undefined;
 let settingsOpen = false;
+let approvalOpen = false;
 let shuttingDown = false;
 
 function armShortcuts(): void {
@@ -212,11 +243,26 @@ function armShortcuts(): void {
   }, { signal: runningAbort.signal, liveCommands: true });
 }
 
+const approveLocally: LocalApproval = async (message, challenge, signal) => {
+  if (approvalOpen || settingsOpen || shuttingDown || !process.stdin.isTTY || !process.stdout.isTTY || signal.aborted) return false;
+  approvalOpen = true;
+  shortcuts?.close(); shortcuts = undefined;
+  const resumeLogs = activity.pauseConsole();
+  const timeout = AbortSignal.timeout(60000);
+  const prompt = createTerminalPrompts(process.stdin, process.stdout, AbortSignal.any([signal, runningAbort.signal, timeout]));
+  try {
+    prompt.write(message);
+    const response = await prompt.ask('Approve by typing '+challenge+' (anything else rejects): ');
+    return response === challenge && !prompt.signal?.aborted && !signal.aborted;
+  } finally { prompt.close(); approvalOpen = false; resumeLogs(); if (!shuttingDown) armShortcuts(); }
+};
+const approvedCommand = flag('approve-commands') ? new ApprovedCommand(approveLocally, approveLocally) : undefined;
+
 function start(c: DeviceCredentials): void {
   activeCredentials = c;
   const next: WsClient = new WsClient({
     relayUrl: c.relayUrl, token: c.deviceToken, deviceId: c.deviceId, name: c.name,
-    agentVersion: AGENT_VERSION, coreVersion: CORE_VERSION, tools, callTool, log,
+    agentVersion: AGENT_VERSION, coreVersion: CORE_VERSION, tools, callTool, log, privacyLock, protectedMaintenance, approvedCommand,
     onConnected: () => { if (!pluginSetupStarted) setImmediate(startPluginSetup); },
     onUnauthorized: async (code) => {
       if (shuttingDown || client !== next) return true;
