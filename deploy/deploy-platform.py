@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import shutil
+import stat
 import sqlite3
 import tempfile
 import time
@@ -180,6 +182,63 @@ try{if(b.prepare('PRAGMA quick_check').get().quick_check!=='ok')process.exitCode
     finally:
         docker('exec',name,'rm','-f',remote)
 
+def verified_backup_record(directory, service):
+    """Accept only an intact, private backup of the known deployment format."""
+    if directory.parent != BACKUPS or not re.fullmatch(re.escape(service)+r'-[a-z0-9_]{8}',directory.name):
+        raise Refused('unexpected backup path')
+    ds=directory.lstat()
+    if not stat.S_ISDIR(ds.st_mode) or ds.st_uid!=os.geteuid() or ds.st_mode & 0o077:
+        raise Refused('backup directory is not private')
+    allowed={'compose.original','images.json','relay.sqlite','relay.sqlite.sha256','relay.sqlite-shm',
+             'relay.sqlite-wal','before.log','stopped.log','after.log','retention.json'}
+    entries={p.name for p in directory.iterdir()}
+    if not {'compose.original','images.json','relay.sqlite','relay.sqlite.sha256','after.log'}<=entries or entries-allowed:
+        raise Refused('unknown or incomplete backup contents')
+    for p in directory.iterdir():
+        st=p.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_nlink!=1:
+            raise Refused('unexpected backup file')
+    wal=directory/'relay.sqlite-wal'
+    if wal.exists() and wal.stat().st_size:
+        raise Refused('backup has an unapplied WAL')
+    db=directory/'relay.sqlite'
+    digest=hashlib.sha256(db.read_bytes()).hexdigest()
+    if digest!=(directory/'relay.sqlite.sha256').read_text().strip():
+        raise Refused('backup hash mismatch')
+    with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro&immutable=1',uri=True)) as con:
+        if con.execute('PRAGMA quick_check').fetchone()[0]!='ok':
+            raise Refused('backup integrity check failed')
+    images=json.loads((directory/'images.json').read_text())
+    for k in ('old','new'):
+        if not re.fullmatch(r'sha256:[0-9a-f]{64}',images.get(k,'')):
+            raise Refused('unknown backup image identity')
+    return {'schema':1,'service':service,'old':images['old'],'new':images['new'],
+            'dbSha256':digest,'composeSha256':hashlib.sha256((directory/'compose.original').read_bytes()).hexdigest()}
+
+def rotate_verified_backups(service, directory, new_id):
+    # Only successful, explicitly marked deployments enter retention. Never
+    # remove legacy/unmarked or failed backups, and keep two verified generations.
+    current=verified_backup_record(directory,service)
+    if current['new']!=new_id:raise Refused('backup does not match deployed image')
+    current['verifiedAt']=time.time_ns()
+    with (directory/'retention.json').open('x') as f:
+        json.dump(current,f,sort_keys=True)
+    prior=[]
+    for p in BACKUPS.iterdir():
+        if p==directory or not p.name.startswith(service+'-') or p.is_symlink():continue
+        try:
+            actual=verified_backup_record(p,service)
+            saved=json.loads((p/'retention.json').read_text())
+            stamp=saved.pop('verifiedAt')
+            if type(stamp) is not int or stamp<=0 or saved!=actual:continue
+            prior.append((stamp,p))
+        except (OSError,ValueError,KeyError,TypeError,sqlite3.Error,Refused):
+            continue
+    for _,p in sorted(prior,reverse=True)[1:]:
+        shutil.rmtree(p)
+        if p.exists():raise Refused('backup cleanup incomplete')
+        print('removed superseded verified backup:',p,flush=True)
+
 @contextlib.contextmanager
 def locked(path):
     with path.open('a') as f:
@@ -284,6 +343,12 @@ def apply(service, revision, offline_review):
                     try:control(name,'resume')
                     except Exception:pass
             raise
+        # Retention is deliberately outside rollback handling: cleanup failure
+        # cannot roll back an otherwise healthy deployment.
+        try:
+            rotate_verified_backups(service,directory,new_id)
+        except (OSError,ValueError,KeyError,TypeError,sqlite3.Error,Refused) as exc:
+            print('backup retention incomplete; preserved remaining recovery data:',str(exc),flush=True)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)

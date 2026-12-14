@@ -1,6 +1,9 @@
 import importlib.util
 from pathlib import Path
 import tempfile
+import hashlib
+import json
+import sqlite3
 import unittest
 from unittest.mock import patch
 from contextlib import nullcontext
@@ -44,6 +47,44 @@ class Deployment(unittest.TestCase):
             path=Path(tmp)/'lock'
             with d.locked(path):
                 with self.assertRaises(d.Refused),d.locked(path):pass
+
+    def test_retention_keeps_two_verified_and_protects_unmarked_or_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            new='sha256:'+'a'*64
+            old='sha256:'+'b'*64
+            def fixture(name):
+                p=root/name
+                p.mkdir(mode=0o700)
+                (p/'compose.original').write_text('services:\n  relay:\n    image: previous\n')
+                (p/'images.json').write_text(json.dumps({'old':old,'new':new}))
+                with sqlite3.connect(p/'relay.sqlite') as c:
+                    c.execute('CREATE TABLE fixture(x)')
+                (p/'relay.sqlite.sha256').write_text(hashlib.sha256((p/'relay.sqlite').read_bytes()).hexdigest())
+                (p/'after.log').write_text('ok')
+                return p
+            with patch.object(d,'BACKUPS',root):
+                unknown=fixture('brc-unknown0')
+                first=fixture('brc-first000')
+                second=fixture('brc-second00')
+                third=fixture('brc-third000')
+                d.rotate_verified_backups('brc',first,new)
+                d.rotate_verified_backups('brc',second,new)
+                d.rotate_verified_backups('brc',third,new)
+                self.assertFalse(first.exists())
+                self.assertTrue(second.exists())
+                self.assertTrue(third.exists())
+                self.assertTrue(unknown.exists())
+                (second/'compose.original').write_text('changed')
+                fourth=fixture('brc-fourth00')
+                fifth=fixture('brc-fifth000')
+                d.rotate_verified_backups('brc',fourth,new)
+                d.rotate_verified_backups('brc',fifth,new)
+                self.assertTrue(second.exists())
+                self.assertFalse(third.exists())
+                self.assertTrue(fourth.exists())
+                self.assertTrue(fifth.exists())
+                self.assertTrue(unknown.exists())
 
     def test_success_and_guarded_rollback(self):
         for fail in (False,True):
