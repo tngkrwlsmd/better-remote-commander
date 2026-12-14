@@ -43,6 +43,10 @@ export class DeviceOwnershipError extends Error {
 export interface DeviceCodeRow { device_code: string; user_code: string; client_name: string; user_id: string | null; approved: number; denied: number; device_id: string | null; expires_at: number; created_at: number }
 export interface AuditRow { id: number; ts: number; user_id: string | null; device_id: string | null; client: string | null; tool: string; args_hash: string | null; ok: number; ms: number | null; error: string | null }
 
+export interface AuditFilter {
+  service?:'brc'|'arc'; auth?:'oauth'|'apikey'|'link'|'admin'; ok?:0|1;
+  since?:number; until?:number; query?:string; deviceIds?:string[];
+}
 export type ActivityKind = 'mcp_call' | 'security_event';
 export type ActivityPayload =
   | { ts: number; device: string; tool: string; ok: boolean; ms: number | null }
@@ -99,6 +103,8 @@ export class SqliteStore {
     this.db.exec(SCHEMA);
     this.db.exec(PLUGIN_SCHEMA);
     createUnregisterSchema(this.db);
+    this.ensureApiKeys();
+    this.ensureOAuthGrants();
   }
 
   /* ---------- users ---------- */
@@ -158,7 +164,7 @@ export class SqliteStore {
   getToken(raw: string, kind: 'access' | 'refresh'): TokenRow | undefined {
     const row = this.db.prepare('SELECT * FROM tokens WHERE token_hash = ? AND kind = ? AND revoked = 0').get(sha256(raw), kind) as TokenRow | undefined;
     if (!row) return undefined;
-    if (row.expires_at && row.expires_at < Date.now()) return undefined;
+    if (row.expires_at !== null && row.expires_at <= Date.now()) return undefined;
     return row;
   }
   revokeToken(raw: string): void {
@@ -241,6 +247,7 @@ export class SqliteStore {
   audit(row: Omit<AuditRow, 'id'>): void {
     this.db.prepare('INSERT INTO audit (ts,user_id,device_id,client,tool,args_hash,ok,ms,error) VALUES (?,?,?,?,?,?,?,?,?)')
       .run(row.ts, row.user_id, row.device_id, row.client, row.tool, row.args_hash, row.ok, row.ms, row.error);
+    if(row.user_id && row.client) this.db.prepare("UPDATE oauth_grants SET last_used=MAX(COALESCE(last_used,0),?) WHERE user_id=? AND client_id=? AND resource LIKE '%/mcp' AND resource NOT LIKE '%/arc/mcp'").run(row.ts,row.user_id,row.client);
     if (row.user_id) {
       const device = row.device_id
         ? (this.db.prepare('SELECT name FROM devices WHERE device_id=? AND user_id=?').get(row.device_id, row.user_id) as {name:string}|undefined)?.name
@@ -262,10 +269,24 @@ export class SqliteStore {
     const row=this.readArcAudit(db=>db.prepare("SELECT COUNT(*) n,COALESCE(MAX(id),0) last,SUM(CASE WHEN error='execution_pending_or_unknown' THEN 1 ELSE 0 END) pending,SUM(ok) ok,SUM(CASE WHEN ts>? THEN 1 ELSE 0 END) recent FROM audit WHERE user_id=? AND ts>=?").get(Date.now()-DAY_MS,userId,Date.now()-7*DAY_MS));
     return row?JSON.stringify(row):'unavailable';
   }
-  recentAudit(userId: string, limit = 100): AuditRow[] {
-    const rows=this.db.prepare('SELECT * FROM audit WHERE user_id = ? ORDER BY ts DESC,id DESC LIMIT ?').all(userId, limit) as unknown as AuditRow[];
-    const arc=this.readArcAudit(db=>db.prepare('SELECT -id AS id,ts,user_id,device_id,client,tool,NULL AS args_hash,ok,ms,error FROM audit WHERE user_id=? AND ts>=? ORDER BY ts DESC,id DESC LIMIT ?').all(userId,Date.now()-7*DAY_MS,limit) as unknown as AuditRow[])??[];
-    return [...rows,...arc].sort((a,b)=>b.ts-a.ts||b.id-a.id).slice(0,limit);
+  recentAudit(userId: string|null, limit = 100, filter:AuditFilter={}): AuditRow[] {
+    const where=['ts>=?'],params:(string|number)[]=[Math.max(Date.now()-7*DAY_MS,filter.since??0)];
+    if(userId!==null){where.push('user_id=?');params.push(userId);}
+    if(filter.until!==undefined){where.push('ts<=?');params.push(filter.until);}
+    if(filter.ok!==undefined){where.push('ok=?');params.push(filter.ok);}
+    if(filter.auth==='apikey')where.push("client LIKE 'apikey:%'");
+    if(filter.auth==='link')where.push("client LIKE 'link:%'");
+    if(filter.auth==='admin')where.push("client='admin'");
+    if(filter.auth==='oauth')where.push("client IS NOT NULL AND client NOT LIKE 'apikey:%' AND client NOT LIKE 'link:%' AND client<>'admin'");
+    if(filter.query){
+      const ids=filter.deviceIds??[];
+      where.push("(instr(lower(tool),lower(?))>0 OR instr(lower(COALESCE(device_id,'')),lower(?))>0"+(ids.length?' OR device_id IN ('+ids.map(()=>'?').join(',')+')':'')+')');
+      params.push(filter.query,filter.query,...ids);
+    }
+    const suffix=' WHERE '+where.join(' AND ')+' ORDER BY ts DESC,id DESC LIMIT ?';
+    const rows=filter.service==='arc'?[]:this.db.prepare('SELECT * FROM audit'+suffix).all(...params,limit) as unknown as AuditRow[];
+    const arc=filter.service==='brc'?[]:(this.readArcAudit(db=>db.prepare('SELECT -id AS id,ts,user_id,device_id,client,tool,NULL AS args_hash,ok,ms,error FROM audit'+suffix).all(...params,limit) as unknown as AuditRow[])??[]);
+    return [...rows,...arc].sort((a,b)=>b.ts-a.ts||Math.abs(b.id)-Math.abs(a.id)).slice(0,limit);
   }
   onActivity(listener: (event: ActivityEvent) => void): () => void {
     this.activityListeners.add(listener);
@@ -336,7 +357,7 @@ export class SqliteStore {
     this.db.prepare('UPDATE oauth_clients SET metadata = ? WHERE client_id = ?').run(metadata, clientId);
   }
   deleteClient(clientId: string): void {
-    this.db.prepare('UPDATE tokens SET revoked = 1 WHERE client_id = ?').run(clientId);
+    this.setOAuthClientDisabled(clientId,true);
     this.db.prepare('DELETE FROM oauth_clients WHERE client_id = ?').run(clientId);
   }
 
@@ -351,28 +372,79 @@ export class SqliteStore {
 
   /* ---------- API keys (static bearer tokens) ---------- */
   private ensureApiKeys(): void {
-    this.db.exec('CREATE TABLE IF NOT EXISTS api_keys (key_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, prefix TEXT NOT NULL, created_at INTEGER NOT NULL, last_used INTEGER, revoked INTEGER NOT NULL DEFAULT 0)');
+    this.db.exec("CREATE TABLE IF NOT EXISTS api_keys (key_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, prefix TEXT NOT NULL, created_at INTEGER NOT NULL, last_used INTEGER, revoked INTEGER NOT NULL DEFAULT 0, service TEXT NOT NULL DEFAULT 'brc', expires_at INTEGER)");
+    const cols = new Set(this.db.prepare('PRAGMA table_info(api_keys)').all().map(c=>c.name));
+    if (!cols.has('service')) this.db.exec("ALTER TABLE api_keys ADD COLUMN service TEXT NOT NULL DEFAULT 'brc'");
+    if (!cols.has('expires_at')) this.db.exec('ALTER TABLE api_keys ADD COLUMN expires_at INTEGER');
   }
-  createApiKey(userId: string, name: string): { raw: string; prefix: string } {
-    this.ensureApiKeys();
-    const raw = `brc_ak_${randomToken(32)}`;
-    const prefix = raw.slice(0, 18);
-    this.db.prepare('INSERT INTO api_keys (key_hash, user_id, name, prefix, created_at) VALUES (?,?,?,?,?)').run(sha256(raw), userId, name, prefix, Date.now());
-    return { raw, prefix };
+  createApiKey(userId: string, name: string, service: 'brc'|'arc' = 'brc', expiresAt: number|null = null): { raw: string; prefix: string } {
+    if (!this.getUser(userId) || !['brc','arc'].includes(service) || (expiresAt!==null&&(!Number.isSafeInteger(expiresAt)||expiresAt<=Date.now()))) throw Error('invalid API key parameters');
+    const raw = service + '_ak_' + randomToken(32);
+    const prefix = raw.slice(0,18);
+    this.db.prepare('INSERT INTO api_keys (key_hash,user_id,name,prefix,created_at,service,expires_at) VALUES (?,?,?,?,?,?,?)').run(sha256(raw),userId,name,prefix,Date.now(),service,expiresAt);
+    return { raw,prefix };
   }
-  getApiKey(raw: string): { user_id: string; name: string; prefix: string } | undefined {
-    this.ensureApiKeys();
-    const row = this.db.prepare('SELECT user_id, name, prefix FROM api_keys WHERE key_hash = ? AND revoked = 0').get(sha256(raw)) as { user_id: string; name: string; prefix: string } | undefined;
-    if (row) this.db.prepare('UPDATE api_keys SET last_used = ? WHERE key_hash = ?').run(Date.now(), sha256(raw));
+  getApiKey(raw: string): {user_id:string;name:string;prefix:string}|undefined {
+    const now=Date.now(),hash=sha256(raw);
+    const row=this.db.prepare("SELECT k.user_id,k.name,k.prefix FROM api_keys k JOIN users u ON u.id=k.user_id WHERE k.key_hash=? AND k.service='brc' AND k.revoked=0 AND (k.expires_at IS NULL OR k.expires_at>?)").get(hash,now) as {user_id:string;name:string;prefix:string}|undefined;
+    if(row)this.db.prepare('UPDATE api_keys SET last_used=? WHERE key_hash=?').run(now,hash);
     return row;
   }
-  listApiKeys(userId: string): { prefix: string; name: string; created_at: number; last_used: number | null }[] {
-    this.ensureApiKeys();
-    return this.db.prepare('SELECT prefix, name, created_at, last_used FROM api_keys WHERE user_id = ? AND revoked = 0 ORDER BY created_at DESC').all(userId) as unknown as { prefix: string; name: string; created_at: number; last_used: number | null }[];
+  listApiKeys(userId: string, service:'brc'|'arc'='brc') {
+    return this.db.prepare('SELECT prefix,name,created_at,last_used FROM api_keys WHERE user_id=? AND service=? AND revoked=0 ORDER BY created_at DESC').all(userId,service) as unknown as {prefix:string;name:string;created_at:number;last_used:number|null}[];
   }
-  revokeApiKey(userId: string, prefix: string): void {
-    this.ensureApiKeys();
-    this.db.prepare('UPDATE api_keys SET revoked = 1 WHERE user_id = ? AND prefix = ?').run(userId, prefix);
+  managedApiKeys(userId?:string) {
+    const sql='SELECT k.prefix,k.name,k.created_at,k.last_used,k.expires_at,k.revoked,k.service,k.user_id,u.username FROM api_keys k JOIN users u ON u.id=k.user_id';
+    return (userId?this.db.prepare(sql+' WHERE k.user_id=? ORDER BY k.created_at DESC').all(userId):this.db.prepare(sql+' ORDER BY k.created_at DESC').all()) as unknown as {prefix:string;name:string;created_at:number;last_used:number|null;expires_at:number|null;revoked:number;service:string;user_id:string;username:string}[];
+  }
+  revokeApiKey(userId:string,prefix:string,service:'brc'|'arc'='brc'):void {
+    this.db.prepare('UPDATE api_keys SET revoked=1 WHERE user_id=? AND prefix=? AND service=?').run(userId,prefix,service);
+  }
+
+  private ensureOAuthGrants():void {
+    this.db.exec("CREATE TABLE IF NOT EXISTS oauth_grants (user_id TEXT NOT NULL,client_id TEXT NOT NULL,resource TEXT NOT NULL,first_connected INTEGER,last_authenticated INTEGER,last_used INTEGER,revoked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(user_id,client_id,resource)); CREATE TABLE IF NOT EXISTS oauth_disabled_clients(client_id TEXT PRIMARY KEY); CREATE INDEX IF NOT EXISTS tokens_grant ON tokens(user_id,client_id,resource,revoked)");
+    // Historical issuance/refresh rows do not establish the original consent date.
+    this.db.exec("INSERT OR IGNORE INTO oauth_grants(user_id,client_id,resource,last_authenticated) SELECT t.user_id,t.client_id,t.resource,MAX(t.created_at) FROM tokens t JOIN users u ON u.id=t.user_id JOIN oauth_clients c ON c.client_id=t.client_id WHERE t.resource IS NOT NULL GROUP BY t.user_id,t.client_id,t.resource");
+    for(const g of this.db.prepare('SELECT user_id,client_id,resource FROM oauth_grants WHERE last_used IS NULL').all()){
+      const resource=String(g.resource),user=String(g.user_id),client=String(g.client_id);
+      const recent=(resource.endsWith('/arc/mcp')?this.readArcAudit(db=>db.prepare('SELECT MAX(ts) AS ts FROM audit WHERE user_id=? AND client=?').get(user,client)):this.db.prepare('SELECT MAX(ts) AS ts FROM audit WHERE user_id=? AND client=?').get(user,client))?.ts;
+      if(typeof recent==='number')this.db.prepare('UPDATE oauth_grants SET last_used=? WHERE user_id=? AND client_id=? AND resource=?').run(recent,user,client,resource);
+    }
+  }
+  recordOAuthConnection(userId:string,clientId:string,resource:string):void {
+    const now=Date.now();
+    this.db.prepare('INSERT INTO oauth_grants(user_id,client_id,resource,first_connected,last_authenticated) VALUES(?,?,?,?,?) ON CONFLICT(user_id,client_id,resource) DO UPDATE SET last_authenticated=excluded.last_authenticated,revoked=0').run(userId,clientId,resource,now,now);
+  }
+  recordOAuthRefresh(userId:string,clientId:string,resource:string):void {
+    this.db.prepare('UPDATE oauth_grants SET last_authenticated=? WHERE user_id=? AND client_id=? AND resource=? AND revoked=0').run(Date.now(),userId,clientId,resource);
+  }
+  oauthClientDisabled(clientId:string):boolean {
+    return !!this.db.prepare('SELECT 1 FROM oauth_disabled_clients WHERE client_id=?').get(clientId);
+  }
+  setOAuthClientDisabled(clientId:string,disabled:boolean):void {
+    if(!this.getClient(clientId))return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {if(disabled){
+      this.db.prepare('INSERT OR IGNORE INTO oauth_disabled_clients VALUES(?)').run(clientId);
+      this.db.prepare('UPDATE tokens SET revoked=1 WHERE client_id=?').run(clientId);
+      this.db.prepare('DELETE FROM auth_codes WHERE client_id=?').run(clientId);
+      this.db.prepare('UPDATE oauth_grants SET revoked=1 WHERE client_id=?').run(clientId);
+    }else this.db.prepare('DELETE FROM oauth_disabled_clients WHERE client_id=?').run(clientId);
+    this.db.exec('COMMIT');}catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
+  revokeOAuthGrant(userId:string,clientId:string,resource:string):void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('UPDATE oauth_grants SET revoked=1 WHERE user_id=? AND client_id=? AND resource=?').run(userId,clientId,resource);
+      this.db.prepare('UPDATE tokens SET revoked=1 WHERE user_id=? AND client_id=? AND resource=?').run(userId,clientId,resource);
+      this.db.prepare('DELETE FROM auth_codes WHERE user_id=? AND client_id=? AND resource=?').run(userId,clientId,resource);
+      this.db.exec('COMMIT');
+    } catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
+  oauthGrants(userId?:string){
+    const sql="SELECT g.*,u.username,c.metadata,EXISTS(SELECT 1 FROM oauth_disabled_clients d WHERE d.client_id=g.client_id) AS disabled,EXISTS(SELECT 1 FROM tokens t WHERE t.user_id=g.user_id AND t.client_id=g.client_id AND t.resource=g.resource AND t.revoked=0 AND t.kind IN ('access','refresh') AND (' '||t.scopes||' ') LIKE '% mcp:tools %' AND t.expires_at>?) AS active,EXISTS(SELECT 1 FROM tokens t WHERE t.user_id=g.user_id AND t.client_id=g.client_id AND t.resource=g.resource AND t.revoked=0 AND t.expires_at<=?) AS expired,(SELECT MAX(t.expires_at) FROM tokens t WHERE t.user_id=g.user_id AND t.client_id=g.client_id AND t.resource=g.resource AND t.revoked=0 AND t.kind='access') AS access_expires,(SELECT GROUP_CONCAT(DISTINCT t.scopes) FROM tokens t WHERE t.user_id=g.user_id AND t.client_id=g.client_id AND t.resource=g.resource AND t.revoked=0 AND t.expires_at>?) AS scopes FROM oauth_grants g JOIN users u ON u.id=g.user_id JOIN oauth_clients c ON c.client_id=g.client_id";
+    const now=Date.now();
+    return (userId?this.db.prepare(sql+' WHERE g.user_id=? ORDER BY g.last_authenticated DESC').all(now,now,now,userId):this.db.prepare(sql+' ORDER BY u.username,g.last_authenticated DESC').all(now,now,now)) as unknown as {user_id:string;client_id:string;resource:string;username:string;metadata:string;first_connected:number|null;last_authenticated:number|null;last_used:number|null;revoked:number;disabled:number;active:number;expired:number;access_expires:number|null;scopes:string|null}[];
   }
 
   /* ---------- private MCP connection links (capability URLs, hashed at rest) ---------- */

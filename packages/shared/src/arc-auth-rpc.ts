@@ -2,15 +2,15 @@ import { request, createServer, type Server } from 'node:http';
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
 import { createConnection } from 'node:net';
 
-export type ArcAuthOperation = 'ping'|'access'|'deviceToken'|'device'|'devices'|'allDevices';
+export type ArcAuthOperation = 'ping'|'access'|'oauthUsed'|'apiKey'|'deviceToken'|'device'|'devices'|'allDevices';
 export type ArcAuthQuery = {op:ArcAuthOperation; args:string[]};
-const lengths:Record<ArcAuthOperation,number>={ping:0,access:1,deviceToken:1,device:2,devices:1,allDevices:0};
+const lengths:Record<ArcAuthOperation,number>={ping:0,access:1,oauthUsed:1,apiKey:1,deviceToken:1,device:2,devices:1,allDevices:0};
 export function validArcAuthQuery(v:unknown):v is ArcAuthQuery {
   if(!v||typeof v!=='object')return false;
   const q=v as ArcAuthQuery;
   if(!Object.hasOwn(lengths,q.op)||!Array.isArray(q.args)||q.args.length!==lengths[q.op])return false;
   return q.args.every(x=>typeof x==='string'&&x.length>0&&x.length<=256) &&
-    (!['access','deviceToken'].includes(q.op)||/^[a-f0-9]{64}$/.test(q.args[0]));
+    (!['access','oauthUsed','apiKey','deviceToken'].includes(q.op)||/^[a-f0-9]{64}$/.test(q.args[0]));
 }
 // A private Unix socket, not a public HTTP route. No arbitrary SQL accepted.
 export function serveArcAuth(path:string,query:(q:ArcAuthQuery)=>unknown):Server {

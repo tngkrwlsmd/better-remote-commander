@@ -198,6 +198,7 @@ test('OAuth audience is required, allowlisted at issuance, and exact at BRC veri
     await assert.rejects(provider.verifyAccessToken(mintForTest(resource, id)), /invalid resource audience/);
   }
   const client = { client_id: 'arc-client' };
+  store.insertClient({client_id:client.client_id,client_secret:null,metadata:JSON.stringify(client),created_at:Date.now()});
   const params = { resource: new URL(phone), redirectUri: 'https://client.example/callback', codeChallenge: 'pkce-challenge', scopes: ['mcp:tools'], state: 's' };
   await provider.authorize(client, params, {});
   const pendingId = [...provider.pending.keys()][0];

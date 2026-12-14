@@ -30,6 +30,11 @@ test('authenticated ARC audit refresh signals and owner-scoped snapshots', {time
   const finish=audit.begin({userId:id,clientId:'fixture'},'phone','android_list_apps');
   audit.begin({userId:other.id,clientId:'other'},'other','android_write_file')(true);
   await refresh();
+  const filter=await (await get('/api/activity/audit?service=brc')).json();
+  assert.doesNotMatch(filter.rows,/android_list_apps/);
+  const onlyArc=await (await get('/api/activity/audit?service=arc&q=android_list_apps')).json();
+  assert.match(onlyArc.rows,/android_list_apps/);
+  assert.doesNotMatch(onlyArc.rows,/android_write_file/);
   let snapshot=await (await get('/api/activity/audit')).json();
   assert.match(snapshot.rows,/android_list_apps/);assert.doesNotMatch(snapshot.rows,/android_write_file/);assert.equal(snapshot.stats.total,1);assert.equal(snapshot.stats.failed,1);
   finish(true);

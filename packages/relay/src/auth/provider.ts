@@ -74,6 +74,7 @@ export class RelayOAuthProvider implements OAuthServerProvider {
   }
 
   async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
+    if(this.deps.store.oauthClientDisabled(client.client_id))throw new InvalidRequestError("client disabled");
     this.requireAllowedResource(params.resource);
     const pendingId = randomToken(16);
     this.pending.set(pendingId, { client, params, createdAt: Date.now() });
@@ -85,7 +86,7 @@ export class RelayOAuthProvider implements OAuthServerProvider {
   /** Called by the consent POST handler after the user approved. Returns the redirect URL. */
   issueCode(pendingId: string, userId: string): string {
     const p = this.pending.get(pendingId);
-    if (!p) throw new InvalidRequestError('authorization request expired');
+    if (!p || this.deps.store.oauthClientDisabled(p.client.client_id) || !this.deps.store.getClient(p.client.client_id)) throw new InvalidRequestError('authorization request expired');
     const resource = this.requireAllowedResource(p.params.resource);
     this.pending.delete(pendingId);
     const code = randomToken(32);
@@ -125,19 +126,24 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     const requestedResource = resource?.toString() ?? null;
     if (!row.resource || !this.allowedResources.has(row.resource)) throw new InvalidGrantError('invalid resource audience');
     if (requestedResource && requestedResource !== row.resource) throw new InvalidGrantError('resource mismatch');
-    return this.mint(client.client_id, row.user_id, row.scopes.split(' '), row.resource);
+    if(!this.deps.store.getUser(row.user_id)||this.deps.store.oauthClientDisabled(client.client_id))throw new InvalidGrantError("connection unavailable");
+    const tokens=this.mint(client.client_id, row.user_id, row.scopes.split(' '), row.resource);
+    this.deps.store.recordOAuthConnection(row.user_id,client.client_id,row.resource);
+    return tokens;
   }
 
   async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string, scopes?: string[], resource?: URL): Promise<OAuthTokens> {
     const row = this.deps.store.getToken(refreshToken, 'refresh');
-    if (!row || row.client_id !== client.client_id) throw new InvalidGrantError('invalid refresh token');
+    if (!row || row.client_id !== client.client_id || !this.deps.store.getUser(row.user_id) || this.deps.store.oauthClientDisabled(client.client_id)) throw new InvalidGrantError('invalid refresh token');
     const requestedResource = resource?.toString() ?? null;
     if (!row.resource || !this.allowedResources.has(row.resource)) throw new InvalidGrantError('invalid refresh token audience');
     if (requestedResource && requestedResource !== row.resource) throw new InvalidGrantError('resource mismatch');
     this.deps.store.revokeToken(refreshToken);
     const granted = row.scopes.split(' ');
     const wanted = scopes?.length ? scopes.filter((s) => granted.includes(s)) : granted;
-    return this.mint(client.client_id, row.user_id, wanted, row.resource);
+    const tokens=this.mint(client.client_id,row.user_id,wanted,row.resource);
+    this.deps.store.recordOAuthRefresh(row.user_id,client.client_id,row.resource);
+    return tokens;
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
@@ -147,7 +153,7 @@ export class RelayOAuthProvider implements OAuthServerProvider {
       return { token, clientId: `apikey:${key.name}`, scopes: SCOPES, expiresAt: Math.floor(Date.now() / 1000) + 3600, extra: { userId: key.user_id, apiKey: key.prefix } };
     }
     const row = this.deps.store.getToken(token, 'access');
-    if (!row) throw new InvalidTokenError('invalid or expired access token');
+    if (!row || this.deps.store.oauthClientDisabled(row.client_id)) throw new InvalidTokenError('invalid or expired access token');
     if (row.resource !== this.resource) throw new InvalidTokenError('invalid resource audience');
     const checked = validateOAuthAccess(row, this.resource);
     if (!checked) throw new InvalidTokenError('invalid or expired access token');

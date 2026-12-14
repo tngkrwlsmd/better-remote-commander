@@ -106,7 +106,7 @@ export function messagePage(title: string, text: string, ok = true): string {
 
 export function homePage(publicUrl: string, loggedIn: boolean, devices: { device_id: string; name: string; platform: string | null; online: boolean; paused: number }[], signup = false): string {
   if (!loggedIn) {
-    return layout('Relay', '<h1>원격 기기 관리</h1><div class="row auth-actions"><a class="btn primary" href="/auth/login?returnTo=/brc">로그인</a>' + (signup ? '<a class="btn secondary" href="/signup">회원가입</a>' : '') + '</div>', 'auth');
+    return layout('Relay', '<div class="row auth-actions"><a class="btn primary" href="/auth/login?returnTo=/brc">로그인</a>' + (signup ? '<a class="btn secondary" href="/signup">회원가입</a>' : '') + '</div>', 'auth');
   }
   const cards = devices.length
     ? `<div class="device-grid">${devices.map((d) => `<div class="device"><div class="device-top"><div><h3><code>${esc(d.name)}</code></h3><p>${esc(d.platform ?? '알 수 없는 플랫폼')}</p></div>${d.online ? '<span class="pill ok"><span class="dot"></span>온라인</span>' : '<span class="pill muted"><span class="dot"></span>오프라인</span>'}</div>${d.paused ? '<p><span class="pill err">일시 중지</span></p>' : ''}</div>`).join('')}</div>`
@@ -128,7 +128,7 @@ export function oauthClientRecoveryPage(clientId: string, redirectUri: string, r
 <div class="row"><a class="btn primary" href="${esc(recoveryPath)}">관리자로 요청 검토</a></div>`, 'auth');
 }
 
-export function clientsPage(clients: { client_id: string; name: string; redirect_uris: string[]; hasSecret: boolean; created_at: number }[], recovery?: { authorizeUrl: string; clientId: string; redirectUri: string }, feedback?: { ok: boolean; message: string }): string {
+export function clientsPage(clients: { client_id: string; name: string; redirect_uris: string[]; hasSecret: boolean; created_at: number; disabled?:boolean }[], recovery?: { authorizeUrl: string; clientId: string; redirectUri: string }, feedback?: { ok: boolean; message: string }, grants=''): string {
   let recoveryHost = '';
   if (recovery) { try { recoveryHost = new URL(recovery.redirectUri).host; } catch { recoveryHost = recovery.redirectUri; } }
   const review = recovery ? `<div class="panel" role="status"><h2>이 콜백 주소를 승인하시겠습니까?</h2>
@@ -142,10 +142,10 @@ export function clientsPage(clients: { client_id: string; name: string; redirect
   const note = feedback ? `<div class="panel" role="status"><p class="${feedback.ok ? 'ok' : 'err'}" style="margin:0">${esc(uiMessage(feedback.message))}</p></div>` : '';
   const rows = clients.length
     ? `<div class="device-grid">${clients.map((c) => `<div class="device"><div class="device-top"><div><h3>${esc(c.name)}</h3><p><code>${esc(c.client_id)}</code></p></div><span class="pill">${c.hasSecret ? '비밀키 사용' : '공개 클라이언트 (PKCE)'}</span></div>
-<p><small>${c.redirect_uris.map(esc).join('<br>')}</small></p>
+<p><small>${c.redirect_uris.map(esc).join('<br>')}</small></p><p>${c.disabled?'비활성화':'등록 활성'}</p><form method="post" data-confirm="이 클라이언트의 등록 상태를 변경하시겠습니까?" action="/auth/clients/status"><input type="hidden" name="client_id" value="${esc(c.client_id)}"><button class="secondary" name="status" value="${c.disabled?'enable':'disable'}">${c.disabled?'활성화':'비활성화'}</button></form>
 <form method="post" action="/auth/clients/delete"><input type="hidden" name="client_id" value="${esc(c.client_id)}"><div class="actions"><button class="secondary danger" onclick="return confirm('클라이언트를 삭제하고 토큰을 폐기하시겠습니까?')">삭제</button></div></form></div>`).join('')}</div>`
     : '<div class="empty">등록된 OAuth 클라이언트가 없습니다. ChatGPT와 Claude는 MCP 연결 시 자동 등록됩니다.</div>';
-  return layout('OAuth clients', `<div class="section-head"><div><h1>OAuth 클라이언트</h1>
-<p>클라이언트는 OAuth 동적 등록으로 자동 생성됩니다. 별도 콜백 URL 입력은 필요하지 않습니다.</p></div><a class="btn secondary" href="/brc">돌아가기</a></div>
-${note}${review}${rows}`);
+  return layout('OAuth clients', `<div class="section-head"><div><h1>OAuth 클라이언트 관리</h1>
+<p>클라이언트 등록 상태와 사용자별 연결을 구분하여 관리합니다. 비활성화하면 해당 클라이언트의 모든 사용자 연결이 철회됩니다.</p></div><a class="btn secondary" href="/brc">돌아가기</a></div>
+${note}${review}${rows}${grants}`, 'wide');
 }

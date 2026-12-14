@@ -20,11 +20,17 @@ function json(res,status,body,headers={}) {
   res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store',...headers});
   res.end(JSON.stringify(body));
 }
-export async function verifyToken(dbPath,audience,auth,now=Date.now(),query) {
+export async function verifyToken(dbPath,audience,auth,now=Date.now(),query,used=false) {
+  const staticKey=typeof auth==='string'&&/^Bearer (arc_ak_[A-Za-z0-9_-]{43})$/i.exec(auth);
+  if(staticKey){
+    const key=query?await query('apiKey',sha(staticKey[1])):null;
+    if(!key||typeof key.userId!=='string'||typeof key.clientId!=='string')return {status:401,error:'invalid_token'};
+    return {status:200,userId:key.userId,clientId:key.clientId,policy:parseClientAccess(null)};
+  }
   const match = typeof auth === 'string' && /^Bearer (brc_at_[A-Za-z0-9_-]{32,256})$/i.exec(auth);
   if (!match) return {status:401,error:'invalid_token'};
   let record;
-  if(query)record=await query('access',sha(match[1]));
+  if(query)record=await query(used?'oauthUsed':'access',sha(match[1]));
   else{
     const db=openArcAccess(dbPath);
     try{
@@ -44,7 +50,7 @@ export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,revers
  const hub=reverseHub??createReverseHub({dbPath,WebSocketServer,publicBase:base,query});
  const metadataPath='/.well-known/oauth-protected-resource/arc/mcp';
  const route={audience:base+'/arc/mcp',metadata:base+metadataPath};
- const mcp=createArcMcp({catalog,listDevices:hub.list,resolveDevice:hub.resolve,invoke:hub.invoke,verify:(audience,auth,now)=>verifyToken(dbPath,audience,auth,now,query),clock,audit,...mcpOptions});
+ const mcp=createArcMcp({catalog,listDevices:hub.list,resolveDevice:hub.resolve,invoke:hub.invoke,verify:(audience,auth,now)=>verifyToken(dbPath,audience,auth,now,query),clock,audit,beforeInvoke:query?async auth=>{const checked=await verifyToken(dbPath,route.audience,auth,clock(),query,true);return checked.status===200?checked:null;}:undefined,...mcpOptions});
  let draining=false,closing;
  const server=http.createServer({maxHeaderSize:16384},(req,res)=>{
   let path;

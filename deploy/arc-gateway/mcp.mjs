@@ -22,7 +22,7 @@ async function readLimited(stream,max) {
  return Buffer.concat(chunks).toString('utf8');
 }
 
-export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,clock=Date.now,ttl=3600000,maxSessions=1024,perUser=64,maxActive=2,audit}){
+export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,clock=Date.now,ttl=3600000,maxSessions=1024,perUser=64,maxActive=2,audit,beforeInvoke}){
  if(!Array.isArray(catalog)||!catalog.length||typeof listDevices!=='function'||typeof resolveDevice!=='function'||typeof invoke!=='function')throw Error('missing ARC catalog');
  const names=new Set();
  const android=catalog.map(t=>{
@@ -113,6 +113,7 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
    if(!permits(target))return result(res,id,textResult('Device is not authorized by the client access policy.',true));
    const b=await resolveDevice(auth.userId,target);
    if(!b)return result(res,id,textResult('Device is not authorized, disabled, or not selected.',true));
+   if(beforeInvoke){const checked=await beforeInvoke(req.headers.authorization);if(!checked)return json(res,401,{error:'invalid_token'});if(checked.userId!==auth.userId||checked.clientId!==auth.clientId||!allowedDevice(checked.policy,'arc',target)||(checked.policy.mode==='read'&&!READ_TOOLS.has(name)))return result(res,id,textResult('Device is not authorized by the client access policy.',true));}
    const key=JSON.stringify([auth.userId,b.deviceId]);
    if(busy.size>=maxActive||busy.has(key)||s?.active)return result(res,id,textResult('Device or session is busy; retry after the active call.',true));
    const forwarded={...args};delete forwarded.device_id;

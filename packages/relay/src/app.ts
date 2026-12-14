@@ -30,13 +30,14 @@ import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middlew
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { DeviceHub } from './device-hub.js';
-import { DeviceOwnershipError, SqliteStore, verifyPassword, type ConnectionLinkRow } from './store/sqlite.js';
+import { DeviceOwnershipError, SqliteStore, verifyPassword, type ConnectionLinkRow, type AuditFilter } from './store/sqlite.js';
 import { parseAuthorizeRequest, approveCallback } from './auth/client-recovery.js';
 import { RelayOAuthProvider, SCOPES } from './auth/provider.js';
 import { Sessions } from './auth/sessions.js';
 import { createMcpServer } from './mcp/server.js';
 import * as pages from './pages/html.js';
 import * as adminPages from './pages/admin.js';
+import { grantSection,connectionsPage,managedKeysPage } from './pages/credentials.js';
 import { workspace } from './pages/workspace.js';
 import { arcInventory, inventoryTable, dashboard, accountTable } from './pages/console.js';
 import { registerArcAdminRoutes } from './features/arc-admin.js';
@@ -420,7 +421,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     }
     next();
   };
-  for (const p of ['/admin', '/brc', '/arc/manage', '/auth/clients', '/auth/apikeys', '/auth/links', '/device/verify']) app.use(p, withCsrfFields);
+  for (const p of ['/admin', '/brc', '/arc/manage', '/auth/clients', '/auth/connections', '/auth/apikeys', '/auth/links', '/device/verify']) app.use(p, withCsrfFields);
 
   // Local, private release artifact. Never serve an arbitrary requested path or operating data.
   const securityAgentName='brc-agent-2.0.18-security.20261211.2.tgz';
@@ -452,7 +453,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   /* ---------- OAuth clients registered automatically via DCR ---------- */
   const clientRows = () => store.listClients().map((c) => {
     const m = JSON.parse(c.metadata) as { client_name?: string; redirect_uris?: string[] };
-    return { client_id: c.client_id, name: m.client_name ?? c.client_id, redirect_uris: m.redirect_uris ?? [], hasSecret: !!c.client_secret, created_at: c.created_at };
+    return { client_id: c.client_id, name: m.client_name ?? c.client_id, redirect_uris: m.redirect_uris ?? [], hasSecret: !!c.client_secret, created_at: c.created_at, disabled:store.oauthClientDisabled(c.client_id) };
   });
   app.get('/auth/clients', requireLogin, (req, res) => {
     const pasted = typeof req.query.authorize === 'string' ? req.query.authorize : '';
@@ -461,7 +462,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
       try { const d = parseAuthorizeRequest(pasted, cfg.publicUrl); recovery = { authorizeUrl: d.authorizeUrl!, clientId: d.clientId, redirectUri: d.redirectUri }; }
       catch (error) { feedback = { ok: false, message: error instanceof Error ? error.message : 'Invalid authorization request' }; }
     }
-    res.type('html').send(pages.clientsPage(clientRows(), recovery, feedback));
+    res.type('html').send(pages.clientsPage(clientRows(), recovery, feedback,grantSection(store.oauthGrants(),true,cfg.publicUrl)));
   });
   // Approving a callback lets a site receive authorization codes: require CSRF, an explicit trust tick AND the admin password again.
   const approveLimiter = new LoginLimiter(5, 5 * 60_000);
@@ -486,7 +487,28 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   });
   app.post('/auth/clients/delete', requireLogin, requireCsrf, (req, res) => {
     store.deleteClient(String(req.body.client_id ?? ''));
+    event('oauth_client_deleted',req.ip??'',true);
     res.redirect('/auth/clients');
+  });
+
+  const disconnect=(adminMode:boolean)=>(req:Request,res:Response)=>{
+    if(crossSite(req)||req.get('sec-fetch-site')==='same-site')return res.sendStatus(403);
+    const userId=adminMode?String(req.body.user_id??''):currentUser(req)!;
+    const clientId=String(req.body.client_id??''),resource=String(req.body.resource??'');
+    if(!userId||!store.oauthGrants(userId).some(g=>g.client_id===clientId&&g.resource===resource))return res.sendStatus(404);
+    store.revokeOAuthGrant(userId,clientId,resource);
+    event('oauth_connection_revoked',req.ip??'',true);
+    return res.redirect(303,adminMode?'/auth/clients':'/auth/connections');
+  };
+  app.get('/auth/connections',requireLogin,(req,res)=>res.set('Cache-Control','no-store').type('html').send(connectionsPage(store.oauthGrants(currentUser(req)!),cfg.publicUrl)));
+  app.post('/auth/connections/disconnect',requireLogin,requireCsrf,limit('oauth_disconnect',20,100),disconnect(false));
+  app.post('/auth/clients/disconnect',requireLogin,requireCsrf,limit('oauth_admin_disconnect',20,100),disconnect(true));
+  app.post('/auth/clients/status',requireLogin,requireCsrf,limit('oauth_client_status',20,100),(req,res)=>{
+    const clientId=String(req.body.client_id??''),status=String(req.body.status??'');
+    if(!store.getClient(clientId)||!['disable','enable'].includes(status))return res.sendStatus(400);
+    store.setOAuthClientDisabled(clientId,status==='disable');
+    event('oauth_client_'+status,req.ip??'',true);
+    return res.redirect(303,'/auth/clients');
   });
 
   /* ---------- MCP endpoint (stateless: new server + transport per request) ---------- */
@@ -559,18 +581,51 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
       return res.status(429).setHeader('Retry-After','30').type('text/plain').send('Too many activity streams');
   });
 
-  const auditViews=(userId:string):adminPages.AuditView[]=>{
-    const names = new Map(store.listDevices(userId).map((d) => [d.device_id, d.name]));
-    if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arc_reverse_devices'").get())for(const d of store.db.prepare("SELECT device_id,name FROM arc_reverse_devices WHERE user_id=?").all(userId) as {device_id:string;name:string}[])names.set("arc:"+d.device_id,"ARC · "+d.name);
-    return store.recentAudit(userId, 100).map((a) => ({ ts: a.ts, device: names.get(a.device_id ?? '') ?? (a.device_id ?? '?').slice(0, 8), client: a.client, tool: a.tool, ok: a.ok, ms: a.ms, error: a.error }));
+  const auditSelection=(req:Request):adminPages.AuditSelection=>{
+    const get=(key:string)=>typeof req.query[key]==='string'?String(req.query[key]).trim().slice(0,80):'';
+    return {service:get('service'),auth:get('auth'),result:get('result'),period:get('period'),q:get('q'),owner:get('owner')};
   };
+  const auditViews=(userId:string|null,selection:adminPages.AuditSelection={}):adminPages.AuditView[]=>{
+    const filter:AuditFilter={};
+    if(selection.service==='brc'||selection.service==='arc')filter.service=selection.service;
+    if(selection.auth==='oauth'||selection.auth==='apikey'||selection.auth==='link'||selection.auth==='admin')filter.auth=selection.auth;
+    if(selection.result==='success'||selection.result==='failed')filter.ok=selection.result==='success'?1:0;
+    if(selection.period==='24h'||selection.period==='1h')filter.since=Date.now()-(selection.period==='24h'?86400000:3600000);
+    const names=new Map<string,string>();
+    const owners=new Map<string,string>();
+    const addNames=(table:'devices'|'arc_reverse_devices',prefix:string)=>{
+      if(!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))return;
+      const sql='SELECT device_id,name,user_id FROM '+table;
+      const rows=(userId===null?store.db.prepare(sql).all():store.db.prepare(sql+' WHERE user_id=?').all(userId));
+      for(const d of rows)names.set(prefix+String(d.device_id),String(d.name));
+    };
+    addNames('devices','');addNames('arc_reverse_devices','arc:');
+    if(userId===null)for(const u of store.db.prepare('SELECT id,username FROM users').all())owners.set(String(u.id),String(u.username));
+    if(selection.q){filter.query=selection.q;const q=selection.q.toLowerCase();filter.deviceIds=[...names].filter(([,n])=>n.toLowerCase().includes(q)).map(([id])=>id);}
+    return store.recentAudit(userId,100,filter).map(a=>({
+      ts:a.ts,service:a.id<0?'ARC':'BRC',owner:owners.get(a.user_id??''),
+      device:names.get(a.device_id??'')??(a.device_id??'—'),
+      auth:!a.client?'기록 없음':a.client.startsWith('apikey:')?'API 키':a.client.startsWith('link:')?'비공개 링크':a.client==='admin'?'관리 화면':'OAuth',
+      client:a.client,tool:a.tool,ok:a.ok,ms:a.ms,error:a.error
+    }));
+  };
+  app.get('/admin/audit',operatorOnly,(req,res)=>{
+    const owners=store.db.prepare('SELECT id,username FROM users ORDER BY username').all() as unknown as {id:string;username:string}[];
+    const selection=auditSelection(req);
+    if(selection.owner&&!owners.some(u=>u.id===selection.owner))return res.sendStatus(400);
+    // Owner display is needed for both global and filtered admin queries.
+    const rows=auditViews(selection.owner||null,selection);
+    if(selection.owner){const name=owners.find(u=>u.id===selection.owner)?.username;for(const row of rows)row.owner=name;}
+    const arcAvailable=process.env.BRC_ARC_AUDIT_DB?store.arcAuditStamp(admin.id)!=='unavailable':undefined;
+    return res.set('Cache-Control','no-store').type('html').send(adminPages.allAuditPage(rows,selection,owners,arcAvailable));
+  });
   app.get('/api/activity/audit',limit('activity_audit',60,240,true),(req,res)=>{
     const userId=currentUser(req);
     if(!userId)return res.sendStatus(401);
     const origin=req.get('origin'),site=req.get('sec-fetch-site');
     if(site==='cross-site'||site==='same-site'||(origin&&origin!==publicUrl.origin))return res.sendStatus(403);
     res.setHeader('Cache-Control','no-store');
-    return res.json({rows:adminPages.renderAuditRows(auditViews(userId)),stats:store.auditStats(userId)});
+    return res.json({rows:adminPages.renderAuditRows(auditViews(userId,auditSelection(req))),stats:store.auditStats(userId)});
   });
 
   /* ---------- admin dashboard ---------- */
@@ -578,8 +633,9 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const userId = currentUser(req)!;
     const online = new Set(hub.list(userId).map((d) => d.deviceId));
     const devices = store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id), unregisterPending:!!pendingRemoval(store.db,'brc',d.device_id) }));
-    const audit = auditViews(userId);
-    res.type('html').send(adminPages.adminPage(cfg.publicUrl, devices, audit, store.auditStats(userId), pluginUi.adminSections(req, userId), pluginUi.flash(req), usageSection(store, userId), store.activityState(userId).latestId));
+    const selection=auditSelection(req);
+    const audit = auditViews(userId,selection);
+    res.type('html').send(adminPages.adminPage(cfg.publicUrl, devices, audit, store.auditStats(userId), pluginUi.adminSections(req, userId), pluginUi.flash(req), usageSection(store, userId), store.activityState(userId).latestId,selection));
   });
   app.post('/brc/device', requireLogin, requireCsrf, (req, res) => {
     const userId = currentUser(req)!;
@@ -802,18 +858,30 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   });
 
   /* ---------- API keys ---------- */
-  app.get('/auth/apikeys', requireLogin, (req, res) => res.type('html').send(adminPages.apiKeysPage(store.listApiKeys(currentUser(req)!))));
-  app.post('/auth/apikeys', requireLogin, requireCsrf, (req, res) => {
-    const userId = currentUser(req)!;
-    const name = String(req.body.name ?? '').trim().slice(0, 80) || 'api-key';
-    const { raw } = store.createApiKey(userId, name);
-    log('info', `api key created: ${name}`);
-    res.type('html').send(adminPages.apiKeysPage(store.listApiKeys(userId), { name, raw }));
+  const renderKeys=(req:Request,res:Response,created?:{name:string;raw:string;service:string})=>res.set('Cache-Control','no-store').type('html').send(managedKeysPage(store.managedApiKeys(currentUser(req)!),cfg.publicUrl,false,created,created?.service??(req.query.service==='arc'?'arc':'brc')));
+  app.get('/auth/apikeys',requireLogin,(req,res)=>renderKeys(req,res));
+  app.post('/auth/apikeys',requireLogin,requireCsrf,limit('apikey_create',10,30),(req,res)=>{
+    if(crossSite(req))return res.sendStatus(403);
+    const service=String(req.body.service??'brc'),days=String(req.body.days??'0');
+    if((service!=='brc'&&service!=='arc')||!['0','30','90','365'].includes(days))return res.sendStatus(400);
+    const userId=currentUser(req)!,name=String(req.body.name??'').trim().slice(0,80)||'api-key';
+    const {raw}=store.createApiKey(userId,name,service,days==='0'?null:Date.now()+Number(days)*86400000);
+    event('api_key_created_'+service,req.ip??'',true);
+    return renderKeys(req,res,{name,raw,service});
   });
-  app.post('/auth/apikeys/revoke', requireLogin, requireCsrf, (req, res) => {
-    store.revokeApiKey(currentUser(req)!, String(req.body.prefix ?? ''));
-    res.redirect('/auth/apikeys');
-  });
+  const revokeKey=(adminMode:boolean)=>(req:Request,res:Response)=>{
+    if(crossSite(req))return res.sendStatus(403);
+    const service=String(req.body.service??'brc');
+    if(service!=='brc'&&service!=='arc')return res.sendStatus(400);
+    const userId=adminMode?String(req.body.user_id??''):currentUser(req)!,prefix=String(req.body.prefix??'');
+    if(!userId||!store.managedApiKeys(userId).some(k=>k.prefix===prefix&&k.service===service))return res.sendStatus(404);
+    store.revokeApiKey(userId,prefix,service);
+    event('api_key_revoked_'+service,req.ip??'',true);
+    return res.redirect(303,adminMode?'/admin/apikeys':'/auth/apikeys');
+  };
+  app.post('/auth/apikeys/revoke',requireLogin,requireCsrf,limit('apikey_revoke',20,100),revokeKey(false));
+  app.get('/admin/apikeys',operatorOnly,(_req,res)=>res.set('Cache-Control','no-store').type('html').send(managedKeysPage(store.managedApiKeys(),cfg.publicUrl,true)));
+  app.post('/admin/apikeys/revoke',operatorOnly,requireCsrf,limit('apikey_admin_revoke',20,100),revokeKey(true));
 
   /* ---------- agent WebSocket (device token) ---------- */
   const http = createServer(app);

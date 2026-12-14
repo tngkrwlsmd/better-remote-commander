@@ -2,7 +2,7 @@
 import { layout, esc, uiMessage } from './html.js';
 
 export interface DeviceView { device_id: string; name: string; platform: string | null; online: boolean; paused: number; unregisterPending?:boolean; last_seen: number | null; created_at: number }
-export interface AuditView { ts: number; device: string; client: string | null; tool: string; ok: number; ms: number | null; error: string | null }
+export interface AuditView { service?:'BRC'|'ARC'; owner?:string; auth?:string; ts: number; device: string; client: string | null; tool: string; ok: number; ms: number | null; error: string | null }
 
 const ago = (t: number | null) => {
   if (!t) return '기록 없음';
@@ -10,12 +10,30 @@ const ago = (t: number | null) => {
   return s < 60 ? `${s}초 전` : s < 3600 ? `${Math.round(s / 60)}분 전` : s < 86_400 ? `${Math.round(s / 3600)}시간 전` : `${Math.round(s / 86_400)}일 전`;
 };
 
-export function renderAuditRows(audit:AuditView[]):string {
-  return audit.length ? audit.map((a) => `<tr><td data-call-ts="${a.ts}">${ago(a.ts)}</td><td>${esc(a.device)}</td><td><code>${esc(a.tool)}</code></td><td>${a.ok ? '<span class="pill ok">성공</span>' : '<span class="pill err">실패</span>'}</td><td>${a.ms ?? '—'}</td><td class="muted">${esc((a.error ?? '').slice(0, 80))}</td></tr>`).join('') : '<tr><td colspan="6" class="muted">호출 기록이 없습니다.</td></tr>';
+export interface AuditSelection { service?:string; auth?:string; result?:string; period?:string; q?:string; owner?:string }
+export function auditFilters(selection:AuditSelection={},owners?:{id:string;username:string}[]):string {
+  const select=(key:keyof AuditSelection,label:string,options:[string,string][])=>'<label>'+label+'<select name="'+key+'">'+options.map(([v,l])=>'<option value="'+esc(v)+'"'+((selection[key]??'')===v?' selected':'')+'>'+esc(l)+'</option>').join('')+'</select></label>';
+  return '<form method="get" class="audit-filters" action="'+(owners?'/admin/audit':'/brc#activity')+'">'+
+    select('service','서비스',[['','전체'],['brc','BRC'],['arc','ARC']])+
+    (owners?select('owner','사용자',[['','전체'],...owners.map(u=>[u.id,u.username] as [string,string])]):'')+
+    select('auth','인증 방식',[['','전체'],['oauth','OAuth'],['apikey','API 키'],['link','비공개 링크'],['admin','관리 화면']])+
+    select('result','결과',[['','전체'],['success','성공'],['failed','실패 / 미확인']])+
+    select('period','기간',[['','최근 7일'],['24h','최근 24시간'],['1h','최근 1시간']])+
+    '<label>검색<input name="q" maxlength="80" placeholder="기기 또는 도구" value="'+esc(selection.q??'')+'"></label><button class="secondary" type="submit">조회</button></form>';
+}
+export function renderAuditRows(audit:AuditView[],admin=false):string {
+  const stamp=(ts:number)=>new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'short',timeStyle:'medium'}).format(ts);
+  return audit.length?audit.map(a=>'<tr><td title="'+esc(stamp(a.ts))+' (KST)">'+esc(stamp(a.ts))+'</td><td>'+esc(a.service??'BRC')+'</td>'+(admin?'<td>'+esc(a.owner??'—')+'</td>':'')+'<td>'+esc(a.device)+'</td><td>'+esc(a.auth??'—')+'</td><td><code>'+esc(a.tool)+'</code></td><td>'+(a.error==='execution_pending_or_unknown'||a.error==='execution_unknown'?'<span class="pill muted">미확인</span>':a.ok?'<span class="pill ok">성공</span>':'<span class="pill err">실패</span>')+'</td><td>'+esc(a.ms??'—')+'</td><td class="muted">'+esc((a.error??'').slice(0,80))+'</td></tr>').join(''):'<tr><td colspan="'+(admin?9:8)+'" class="muted">호출 기록이 없습니다.</td></tr>';
+}
+function auditTable(rows:string,admin=false):string {
+  return '<div class="panel table-wrap mcp-audit"><table><thead><tr><th>시각 (KST)</th><th>서비스</th>'+(admin?'<th>사용자</th>':'')+'<th>기기</th><th>인증</th><th>도구</th><th>결과</th><th>처리 시간 (ms)</th><th>오류</th></tr></thead><tbody data-activity-body>'+rows+'</tbody></table></div>';
+}
+export function allAuditPage(audit:AuditView[],selection:AuditSelection,owners:{id:string;username:string}[],arcAvailable?:boolean):string {
+  return layout('MCP 호출 기록','<h1>MCP 호출 기록</h1><p>전체 사용자 · 보존 기간 7일 · 조회 결과 최신 100건</p>'+(arcAvailable===false?'<p class="err">ARC 기록을 불러오지 못했습니다.</p>':'')+auditFilters(selection,owners)+auditTable(renderAuditRows(audit,true),true),'wide');
 }
 
 /** `pluginHtml` = plugin requests + plugins sections (pages/plugins.ts), `flash` = escaped status line. */
-export function adminPage(publicUrl: string, devices: DeviceView[], audit: AuditView[], stats: { total: number; failed: number; last24h: number; arcAvailable?:boolean }, pluginHtml = '', flash = '', extraHtml = '', activityCursor = 0): string {
+export function adminPage(publicUrl: string, devices: DeviceView[], audit: AuditView[], stats: { total: number; failed: number; last24h: number; arcAvailable?:boolean }, pluginHtml = '', flash = '', extraHtml = '', activityCursor = 0, selection:AuditSelection={}): string {
   const devRows = devices.length ? devices.map((d) => `<div class="device"><form method="post" action="/brc/device">
 <input type="hidden" name="device_id" value="${esc(d.device_id)}"><div class="device-top"><div><label for="dn-${esc(d.device_id)}" style="margin-top:0">기기 이름</label><input id="dn-${esc(d.device_id)}" name="name" value="${esc(d.name)}" maxlength="80"><p>${esc(d.platform ?? '알 수 없는 플랫폼')} · 최근 연결 ${ago(d.last_seen)}</p></div>${d.online ? '<span class="pill ok"><span class="dot"></span>온라인</span>' : '<span class="pill muted"><span class="dot"></span>오프라인</span>'}</div>
 <p><code>${esc(d.device_id)}</code>${d.unregisterPending ? ' <span class="pill err">등록 해제 대기</span>' : d.paused ? ' <span class="pill err">일시 중지</span>' : ''}</p><div class="actions">${d.unregisterPending ? '<label><input type="checkbox" name="confirm" value="yes" required> 클라이언트 정리 미확인 상태에서 강제 해제</label><button class="secondary danger" name="action" value="force-delete">강제 해제</button>' : `<button class="secondary" name="action" value="rename">이름 저장</button><button class="secondary" name="action" value="${d.paused ? 'resume' : 'pause'}">${d.paused ? '재개' : '일시 중지'}</button><button class="secondary danger" name="action" value="delete">등록 해제</button>`}</div></form></div>`).join('') : '<div class="empty">등록된 기기가 없습니다.</div>';
@@ -27,7 +45,7 @@ export function adminPage(publicUrl: string, devices: DeviceView[], audit: Audit
 <div class="grid section"><div class="panel stat"><span class="muted">전체 호출</span><strong data-live-total>${stats.total}</strong></div><div class="panel stat"><span class="muted">최근 24시간</span><strong data-live-last24>${stats.last24h}</strong></div><div class="panel stat"><span class="muted">실패한 호출</span><strong data-live-failed class="${stats.failed ? 'err' : ''}">${stats.failed}</strong></div></div>
 ${flash}${extraHtml}<div class="row"><a class="btn secondary" href="/auth/apikeys">API 키</a><a class="btn secondary" href="/auth/links">비공개 링크</a><a class="btn secondary" href="/brc/marketplace">플러그인 마켓</a></div>
 <div class="section" id="devices"><div class="section-head"><div><h2>기기</h2><p>등록된 기기 ${devices.length}대</p></div></div><div class="device-grid">${devRows}</div></div>${pluginHtml}
-<div class="section" id="activity" ${stats.arcAvailable!==undefined?'data-audit-snapshot="1"':''} data-activity-stream="/api/activity/stream" data-activity-cursor="${activityCursor}"><div class="section-head"><div><h2>최근 MCP 호출</h2><p>등록된 기기의 최근 활동입니다.</p>${stats.arcAvailable!==undefined?'<p data-arc-audit-status class="muted">'+(stats.arcAvailable?'ARC 기록 연동 중':'ARC 감사 기록을 불러오지 못했습니다.')+'</p>':''}</div></div><p data-live-status class="muted" aria-live="polite">실시간 연결 준비 중</p><div class="panel table-wrap"><table><thead><tr><th>시각</th><th>기기</th><th>도구</th><th>결과</th><th>처리 시간 (ms)</th><th>오류</th></tr></thead><tbody data-activity-body>${auditRows}</tbody></table></div></div><script src="/assets/activity.js" defer></script>`, 'wide');
+<div class="section" id="activity" data-audit-snapshot="1" data-activity-stream="/api/activity/stream" data-activity-cursor="${activityCursor}"><div class="section-head"><div><h2>MCP 호출 기록</h2><p>최근 MCP 호출 · BRC 및 ARC · 조회 결과 최신 100건 (최대 7일)</p>${stats.arcAvailable!==undefined?'<p data-arc-audit-status class="muted">'+(stats.arcAvailable?'ARC 기록 연동 중':'ARC 감사 기록을 불러오지 못했습니다.')+'</p>':''}</div></div><p data-live-status class="muted" aria-live="polite">실시간 연결 준비 중</p>${auditFilters(selection)}${auditTable(auditRows)}</div><script src="/assets/activity.js" defer></script>`, 'wide');
 }
 
 export interface ConnectionLinkView { id: string; name: string; mode: 'read' | 'full'; created_at: number; expires_at: number }

@@ -20,6 +20,7 @@ function onlyOne(params: URLSearchParams, name: string): string {
 export function validateClientId(value: string): string {
   const clientId = value.trim();
   if (!/^[A-Za-z0-9._~:-]{1,128}$/.test(clientId)) throw new Error('Invalid client ID: use 1ÔÇô128 URL-safe characters');
+  if(clientId==='admin'||clientId.startsWith('apikey:')||clientId.startsWith('link:'))throw new Error('Reserved client ID');
   return clientId;
 }
 
@@ -51,7 +52,7 @@ export function parseAuthorizeRequest(raw: string, publicUrl: string): ClientRec
   if (!/^[A-Za-z0-9_-]{43,128}$/.test(onlyOne(url.searchParams, 'code_challenge')))
     throw new Error('A valid PKCE code challenge is required');
   const resources = url.searchParams.getAll('resource');
-  if (resources.length > 1 || (resources.length && resources[0] !== new URL('/mcp', issuer).toString()))
+  if (resources.length > 1 || (resources.length && !['/mcp','/arc/mcp'].some(path=>resources[0]===new URL(path,issuer).toString())))
     throw new Error('The OAuth resource does not match this relay');
   return { clientId, redirectUri, authorizeUrl: url.toString() };
 }
