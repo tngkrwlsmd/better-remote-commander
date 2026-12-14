@@ -2,15 +2,16 @@ import { request, createServer, type Server } from 'node:http';
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
 import { createConnection } from 'node:net';
 
-export type ArcAuthOperation = 'ping'|'access'|'oauthUsed'|'apiKey'|'deviceToken'|'device'|'devices'|'allDevices';
+export type ArcAuthOperation = 'ping'|'access'|'oauthUsed'|'apiKey'|'deviceToken'|'device'|'devices'|'allDevices'|'mumuNavigate';
 export type ArcAuthQuery = {op:ArcAuthOperation; args:string[]};
-const lengths:Record<ArcAuthOperation,number>={ping:0,access:1,oauthUsed:1,apiKey:1,deviceToken:1,device:2,devices:1,allDevices:0};
+const lengths:Record<ArcAuthOperation,number>={ping:0,access:1,oauthUsed:1,apiKey:1,deviceToken:1,device:2,devices:1,allDevices:0,mumuNavigate:3};
 export function validArcAuthQuery(v:unknown):v is ArcAuthQuery {
   if(!v||typeof v!=='object')return false;
   const q=v as ArcAuthQuery;
   if(!Object.hasOwn(lengths,q.op)||!Array.isArray(q.args)||q.args.length!==lengths[q.op])return false;
   return q.args.every(x=>typeof x==='string'&&x.length>0&&x.length<=256) &&
-    (!['access','oauthUsed','apiKey','deviceToken'].includes(q.op)||/^[a-f0-9]{64}$/.test(q.args[0]));
+    (!['access','oauthUsed','apiKey','deviceToken','mumuNavigate'].includes(q.op)||/^[a-f0-9]{64}$/.test(q.args[0])) &&
+    (q.op!=='mumuNavigate'||(/^[A-Za-z0-9_-]{1,80}$/.test(q.args[1])&&['home','recents','probe_home','probe_recents'].includes(q.args[2])));
 }
 // A private Unix socket, not a public HTTP route. No arbitrary SQL accepted.
 export function serveArcAuth(path:string,query:(q:ArcAuthQuery)=>unknown):Server {
@@ -22,7 +23,8 @@ export function serveArcAuth(path:string,query:(q:ArcAuthQuery)=>unknown):Server
       for await(const chunk of req){const b=Buffer.from(chunk);bytes+=b.length;if(bytes>4096){req.destroy();return;}chunks.push(b);}
       const q:unknown=JSON.parse(Buffer.concat(chunks).toString('utf8'));
       if(!validArcAuthQuery(q))return reply(400,{});
-      const value=JSON.stringify(query(q)??null);
+      if(q.op==='mumuNavigate')req.socket.setTimeout(25000);
+      const value=JSON.stringify((await query(q))??null);
       if(Buffer.byteLength(value)>1024*1024)return reply(503,{});
       return reply(200,{value:JSON.parse(value)});
     }catch{return reply(503,{});}
@@ -59,7 +61,7 @@ export function arcAuthClient(path:string) {
       res.on('error',fail);res.on('aborted',fail);
       res.on('end',()=>{try{if(res.statusCode!==200)return fail();const r=JSON.parse(Buffer.concat(chunks).toString('utf8'));if(!Object.hasOwn(r,'value'))return fail();resolve(r.value);}catch{fail();}});
     });
-    const timer=setTimeout(()=>req.destroy(Error('authorization_unavailable')),3000);timer.unref();
+    const timer=setTimeout(()=>req.destroy(Error('authorization_unavailable')),op==='mumuNavigate'?25000:3000);timer.unref();
     req.on('close',()=>clearTimeout(timer));req.on('error',fail);req.end(body);
   });
 }

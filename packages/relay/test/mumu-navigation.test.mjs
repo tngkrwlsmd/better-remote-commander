@@ -1,0 +1,75 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {once} from 'node:events';
+import {createHash,randomBytes} from 'node:crypto';
+import {createMuMuNavigator} from '../dist/features/mumu-navigation.js';
+import {startArcAuth} from '../dist/features/arc-auth.js';
+import {arcAuthClient,validArcAuthQuery} from 'brc-shared/arc-auth-rpc';
+import {createArcRelay} from '../../../deploy/arc-gateway/arc-relay.mjs';
+import {WebSocket,WebSocketServer} from 'ws';
+import {readFileSync} from 'node:fs';
+
+const sha=x=>createHash('sha256').update(x).digest('hex');
+test('MuMu routing: exact binding, verified result, permission and availability checks, original route for ordinary devices',{timeout:30000},async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'mumu-nav-')), config=join(dir,'mumu-navigation.json'),sock=join(dir,'auth.sock');
+ const db=new DatabaseSync(':memory:'),base='https://fixture.example',aud=base+'/arc/mcp';
+ const token='brc_at_'+randomBytes(32).toString('base64url'),devToken='arc_dev_'+randomBytes(32).toString('base64url'),otherToken='arc_dev_'+randomBytes(32).toString('base64url');
+ db.exec("CREATE TABLE users(id TEXT PRIMARY KEY);INSERT INTO users VALUES('u'),('other');CREATE TABLE tokens(token_hash TEXT PRIMARY KEY,kind TEXT,user_id TEXT,client_id TEXT,scopes TEXT,resource TEXT,expires_at INTEGER,revoked INTEGER);CREATE TABLE security_client_access(client_id TEXT PRIMARY KEY,mode TEXT,device_ids TEXT);CREATE TABLE arc_reverse_devices(device_id TEXT PRIMARY KEY,user_id TEXT,name TEXT,enabled INTEGER,token_hash TEXT);CREATE TABLE oauth_disabled_clients(client_id TEXT PRIMARY KEY);CREATE TABLE api_keys(key_hash TEXT PRIMARY KEY,user_id TEXT,prefix TEXT,service TEXT,revoked INTEGER,expires_at INTEGER,last_used INTEGER);");
+ db.prepare('INSERT INTO tokens VALUES(?,?,?,?,?,?,?,0)').run(sha(token),'access','u','c','mcp:tools',aud,Date.now()+60000);
+ db.prepare('INSERT INTO arc_reverse_devices VALUES(?,?,?,?,?)').run('mumu','u','MuMu',1,sha(devToken));
+ db.prepare('INSERT INTO arc_reverse_devices VALUES(?,?,?,?,?)').run('phone','u','Phone',1,sha(otherToken));
+ writeFileSync(config,JSON.stringify([{arcDeviceId:'mumu',hostDeviceId:'pc',scriptPath:'C:\\\\ARC\\\\mumu-navigation.ps1'.replaceAll('\\\\','\\')}]));
+ let calls=[],audits=[],paused=0,owner='u',badResult=false,failCall=false;
+ const hub={get:id=>id==='pc'?{ownerId:owner,info:{platform:'win32/x64',name:'PC'},tools:[{name:'run_command'}]}:undefined,call:async(id,tool,args)=>{
+   calls.push({id,tool,args});if(failCall)throw Error('CALL_TIMEOUT: unknown');
+   const action=args.argv.at(-1);
+   return {content:[],structuredContent:{exitCode:0,commandExecuted:true,stdout:badResult?'unverified':'ARC_MUMU_NAV_OK '+action}};
+ }};
+ const store={db,getDevice:id=>id==='pc'?{user_id:owner,paused}:null,audit:r=>audits.push(r),touchDevice:()=>{}};
+ const nav=createMuMuNavigator(hub,store,aud,config);
+ assert.equal(validArcAuthQuery({op:'mumuNavigate',args:[sha(token),'mumu','shell']}),false);
+ assert.equal(validArcAuthQuery({op:'mumuNavigate',args:[sha(token),'mumu','recents']}),true);
+ assert.equal(await nav(sha(token),'phone','home'),null);
+ assert.equal((await nav(sha('wrong'),'mumu','home')).isError,true);assert.equal(calls.length,0);
+ db.prepare("INSERT INTO security_client_access VALUES('c','read',NULL)").run();
+ assert.equal((await nav(sha(token),'mumu','home')).isError,true);assert.equal(calls.length,0);
+ db.prepare("UPDATE security_client_access SET mode='full',device_ids=?").run(JSON.stringify(['arc:phone']));
+ assert.equal((await nav(sha(token),'mumu','home')).isError,true);assert.equal(calls.length,0);
+ db.prepare("UPDATE security_client_access SET device_ids=?").run(JSON.stringify(['arc:mumu']));
+ paused=1;assert.equal((await nav(sha(token),'mumu','home')).isError,true);paused=0;
+ owner='other';assert.equal((await nav(sha(token),'mumu','home')).isError,true);owner='u';
+ db.exec("UPDATE arc_reverse_devices SET enabled=0 WHERE device_id='mumu'");
+ assert.equal((await nav(sha(token),'mumu','home')).isError,true);db.exec("UPDATE arc_reverse_devices SET enabled=1");
+ db.exec("UPDATE tokens SET revoked=1");assert.equal((await nav(sha(token),'mumu','home')).isError,true);db.exec("UPDATE tokens SET revoked=0");
+ db.exec("INSERT INTO oauth_disabled_clients VALUES('c')");assert.equal((await nav(sha(token),'mumu','home')).isError,true);db.exec("DELETE FROM oauth_disabled_clients");
+ assert.equal(calls.length,0);
+ assert.deepEqual(await nav(sha(token),'mumu','probe_home'),{ready:true});assert.equal(calls.length,0);
+ assert.equal((await nav(sha(token),'mumu','home')).isError,undefined);
+ assert.equal(calls[0].id,'pc');assert.equal(calls[0].tool,'run_command');assert.deepEqual(calls[0].args.argv,['-NoProfile','-NonInteractive','-File','C:\\ARC\\mumu-navigation.ps1','-Action','home']);assert.equal(audits.length,1);
+ badResult=true;assert.equal((await nav(sha(token),'mumu','recents')).isError,true);badResult=false;
+ failCall=true;assert.equal((await nav(sha(token),'mumu','recents')).isError,true);failCall=false;
+ db.exec('DELETE FROM security_client_access');
+ const auth=startArcAuth(db,sock,aud,nav);await once(auth,'listening');
+ const query=arcAuthClient(sock),catalog=JSON.parse(readFileSync(new URL('../../../deploy/arc-gateway/android-tools.json',import.meta.url)));
+ const arc=createArcRelay({publicBase:base,catalog,WebSocketServer,query,navigationEnabled:()=>true});
+ let a,b;let native=[],sync=[],rejectPrep=false,rejectFollow=false;
+ try{
+   arc.server.listen(0,'127.0.0.1');await once(arc.server,'listening');const url='http://127.0.0.1:'+arc.server.address().port;
+   const rpc=async(name,device,extra={})=>(await (await fetch(url+'/arc/mcp',{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:{device_id:device,...extra}}})})).json()).result;
+   async function connect(t){const ws=new WebSocket(url.replace('http','ws')+'/arc/connect',{headers:{authorization:'Bearer '+t}});await once(ws,'open');ws.on('message',raw=>{const m=JSON.parse(raw);let result;if(m.name==='android_host_navigation_sync'){sync.push(m.arguments.phase);const prepare=m.arguments.phase==='prepare';result=(prepare?rejectPrep:rejectFollow)?{isError:true,content:[{type:'text',text:'denied'}]}:{content:[{type:'text',text:prepare?'ARC_HOST_NAV_READY':'ARC_HOST_NAV_FOLLOWED'}]};}else{native.push(m.name);result={content:[{type:'text',text:'native'}]};}ws.send(JSON.stringify({type:'result',id:m.id,result}));});return ws;}
+   a=await connect(devToken);b=await connect(otherToken);
+   const prior=calls.length;
+   assert.match((await rpc('android_press_recents','mumu')).content[0].text,/verified via MuMu/);assert.equal(calls.length,prior+1);assert.equal(native.length,0);assert.deepEqual(sync,['prepare','follow']);
+   assert.equal((await rpc('android_press_home','phone')).content[0].text,'native');assert.equal(calls.length,prior+1);
+   assert.equal((await rpc('android_press_back','mumu')).content[0].text,'native');
+   assert.equal((await rpc('android_press_home','mumu',{command:'bad'})).isError,true);assert.equal(calls.length,prior+1);
+   badResult=true;assert.equal((await rpc('android_press_recents','mumu')).isError,true);assert.equal(native.length,2);badResult=false;
+   rejectPrep=true;assert.equal((await rpc('android_press_home','mumu')).isError,true);assert.equal(calls.length,prior+2);rejectPrep=false;
+   rejectFollow=true;assert.equal((await rpc('android_press_home','mumu')).isError,true);assert.equal(calls.length,prior+3);rejectFollow=false;
+   a.terminate();await once(a,'close');assert.equal((await rpc('android_press_home','mumu')).isError,true);assert.equal(calls.length,prior+3);
+ }finally{a?.terminate();b?.terminate();await arc.close();await new Promise(r=>auth.close(r));db.close();rmSync(dir,{recursive:true,force:true});}
+});

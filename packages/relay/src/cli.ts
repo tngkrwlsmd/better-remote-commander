@@ -7,6 +7,8 @@ if (process.platform !== 'win32') process.umask(0o077);
 import { buildRelay, loadConfig } from './app.js';
 import { installMaintenanceControl } from './maintenance.js';
 import { startArcAuth } from './features/arc-auth.js';
+import { createMuMuNavigator } from './features/mumu-navigation.js';
+import { dirname,join } from 'node:path';
 
 const cfg = loadConfig();
 if (!cfg.adminPassword) { console.error('BRC_ADMIN_PASSWORD is required'); process.exit(2); }
@@ -23,7 +25,7 @@ const log = (level: string, msg: string) => {
 const relay = buildRelay(cfg, log);
 let arcAuth:ReturnType<typeof startArcAuth>|undefined;
 if(process.env.BRC_ARC_AUTH_SOCKET){
-  try{arcAuth=startArcAuth(relay.store.db,process.env.BRC_ARC_AUTH_SOCKET,new URL(cfg.publicUrl).origin+"/arc/mcp");arcAuth.on("error",()=>log("error","ARC authorization socket unavailable"));}
+  try{arcAuth=startArcAuth(relay.store.db,process.env.BRC_ARC_AUTH_SOCKET,new URL(cfg.publicUrl).origin+"/arc/mcp",createMuMuNavigator(relay.hub,relay.store,new URL(cfg.publicUrl).origin+"/arc/mcp",join(dirname(process.env.BRC_ARC_AUTH_SOCKET),"mumu-navigation.json")));arcAuth.on("error",()=>log("error","ARC authorization socket unavailable"));}
   catch{log("error","ARC authorization socket unavailable");}
 }
 relay.http.listen(cfg.port, cfg.host, () => {

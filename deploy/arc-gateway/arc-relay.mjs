@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {openArcAccess} from './access-db.mjs';
 import {arcAuthClient} from 'brc-shared/arc-auth-rpc';
 import { pathToFileURL } from 'node:url';
+import { dirname,join } from 'node:path';
 import { readFileSync,realpathSync,existsSync } from 'node:fs';
 import { parseClientAccess } from 'brc-shared/client-access';
 import { createRequire } from 'node:module';
@@ -45,9 +46,29 @@ export async function verifyToken(dbPath,audience,auth,now=Date.now(),query,used
 
 }
 
-export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={},audit,query}){
+export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={},audit,query,navigationEnabled}){
  const base=new URL(publicBase).origin;
- const hub=reverseHub??createReverseHub({dbPath,WebSocketServer,publicBase:base,query});
+ const hostNavigate=query&&navigationEnabled?async(b,name,args,authorization,invokeNative)=>{
+   if(!navigationEnabled())return null;
+   const action=name==='android_press_home'?'home':name==='android_press_recents'?'recents':null;
+   if(!action)return null;
+   if(Object.keys(args).length!==0)return {isError:true,content:[{type:'text',text:'Invalid navigation arguments.'}]};
+   const token=typeof authorization==='string'&&/^Bearer ((?:brc_at_|arc_ak_)[A-Za-z0-9_-]+)$/i.exec(authorization);
+   if(!token)throw Error('device_request_failed');
+   const hash=sha(token[1]);
+   const probe=await query('mumuNavigate',hash,b.deviceId,'probe_'+action);
+   if(probe===null)return null;
+   if(probe?.ready!==true)return probe;
+   const marker=(r,value)=>!r?.isError&&r?.content?.length===1&&r.content[0]?.text===value;
+   const prep=await invokeNative('android_host_navigation_sync',{action,phase:'prepare'});
+   if(!marker(prep,'ARC_HOST_NAV_READY'))return {isError:true,content:[{type:'text',text:'Local navigation permission or compatible ARC app required; host operation was not dispatched.'}]};
+   const result=await query('mumuNavigate',hash,b.deviceId,action);
+   if(result===null||result?.isError)return result??{isError:true,content:[{type:'text',text:'MuMu binding changed; host operation was not dispatched.'}]};
+   const followed=await invokeNative('android_host_navigation_sync',{action,phase:'follow'});
+   if(!marker(followed,'ARC_HOST_NAV_FOLLOWED'))return {isError:true,content:[{type:'text',text:'Host navigation occurred, but ARC target display synchronization is unconfirmed. Inspect before retrying.'}]};
+   return result;
+ }:undefined;
+ const hub=reverseHub??createReverseHub({dbPath,WebSocketServer,publicBase:base,query,hostNavigate});
  const metadataPath='/.well-known/oauth-protected-resource/arc/mcp';
  const route={audience:base+'/arc/mcp',metadata:base+metadataPath};
  const mcp=createArcMcp({catalog,listDevices:hub.list,resolveDevice:hub.resolve,invoke:hub.invoke,verify:(audience,auth,now)=>verifyToken(dbPath,audience,auth,now,query),clock,audit,beforeInvoke:query?async auth=>{const checked=await verifyToken(dbPath,route.audience,auth,clock(),query,true);return checked.status===200?checked:null;}:undefined,...mcpOptions});
@@ -106,7 +127,7 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
  const {WebSocketServer}=createRequire(import.meta.url)('ws');
  process.umask(0o077);
  const audit=createArcAudit(process.env.ARC_AUDIT_DB??'/run/arc-status/arc-audit.sqlite');
- const relay=createArcRelay({publicBase,catalog,WebSocketServer,audit,query});
+ const relay=createArcRelay({publicBase,catalog,WebSocketServer,audit,query,navigationEnabled:()=>existsSync(join(dirname(socket),"mumu-navigation.json"))});
  const {server,hub}=relay;
  const stopStatus=publishArcStatus(undefined,hub);
  server.once('close',stopStatus);

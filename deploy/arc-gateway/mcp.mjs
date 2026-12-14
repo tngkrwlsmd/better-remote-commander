@@ -121,7 +121,7 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
    try{finishAudit=audit?.begin(auth,b.deviceId,name);}catch{return result(res,id,textResult("Audit storage unavailable; request was not dispatched.",true));}
    const record=(ok,error=null)=>{try{finishAudit?.(ok,error);}catch{console.error("ARC audit completion unavailable");}};
    busy.add(key);if(s)s.active++;
-   try{const value=await invoke(b,name,forwarded);record(!value?.isError,value?.isError?"device_error":null);return result(res,id,value);}
+   try{const value=await invoke(b,name,forwarded,req.headers.authorization);record(!value?.isError,value?.isError?"device_error":null);return result(res,id,value);}
    catch(e){const msg=e.message;record(false,["gateway_closed_execution_unknown","request_timeout_execution_unknown","connection_lost"].includes(msg)?"execution_unknown":msg==="relay_draining_not_dispatched"?"not_dispatched":"device_request_failed");if(msg==='relay_draining_not_dispatched')return result(res,id,textResult('Relay maintenance: request was not dispatched. Retry after maintenance.',true));if(['gateway_closed_execution_unknown','request_timeout_execution_unknown','connection_lost'].includes(msg))return result(res,id,textResult('Android operation outcome is unknown. Check device state before retrying. No other device was used.',true));return result(res,id,textResult('Android device request failed: '+(/^(device_offline|device_revoked|device_busy|device_request_failed|request_too_large)$/.test(msg)?msg:'connection or timeout')+'. No other device was used.',true));}
    finally{busy.delete(key);if(s){s.active--;s.touched=clock();}}
   }catch{return result(res,id,textResult('Device configuration is unavailable.',true));}

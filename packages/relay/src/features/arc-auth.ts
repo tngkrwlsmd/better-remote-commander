@@ -1,9 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { serveArcAuth, type ArcAuthQuery } from 'brc-shared/arc-auth-rpc';
-export function startArcAuth(db:DatabaseSync,path:string,audience:string) {
+export function startArcAuth(db:DatabaseSync,path:string,audience:string,navigate?:(hash:string,device:string,action:string)=>Promise<unknown>) {
   const query=(q:ArcAuthQuery)=>{
     switch(q.op){
       case 'ping':return true;
+      case 'mumuNavigate':return navigate?.(q.args[0],q.args[1],q.args[2])??null;
       case 'access':
       case 'oauthUsed': {
         const row=db.prepare("SELECT t.user_id,t.client_id,t.scopes,t.resource,t.expires_at,t.revoked FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.kind='access' AND t.resource=?").get(q.args[0],audience);

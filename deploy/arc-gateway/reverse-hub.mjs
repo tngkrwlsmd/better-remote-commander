@@ -9,10 +9,11 @@ const idOk=s=>typeof s==='string'&&/^[A-Za-z0-9_-]{1,80}$/.test(s);
 const tokenOk=/^Bearer (arc_dev_[A-Za-z0-9_-]{43})$/;
 const reverseExists=db=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arc_reverse_devices'").get();
 
-export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnections=64,perUser=8,callTimeoutMs=120000,heartbeatMs=20000,authCheckMs=5000,query}){
+export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnections=64,perUser=8,callTimeoutMs=120000,heartbeatMs=20000,authCheckMs=5000,query,hostNavigate}){
   const base=new URL(publicBase).origin;
   const wss=new WebSocketServer({noServer:true,maxPayload:MAX_REPLY,perMessageDeflate:false});
   const sessions=new Map();
+  const hostActive=new Set();
   const lastSeen=new Map();
   const remember=s=>lastSeen.set(s.deviceId,s.lastSeen);
   let draining=false,closed=false;
@@ -106,13 +107,34 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
     }}finally{checking=false;}
   },authCheckMs);
   heartbeat.unref();check.unref();
-  async function invoke(backend,name,args){
+  async function invoke(backend,name,args,authorization){
     if(draining)throw Error('relay_draining_not_dispatched');
     const s=sessions.get(backend.deviceId);
     if(!s||s.userId!==backend.userId||s.ws.readyState!==1)throw Error('device_offline');
     if(!await authorized(s)){retire(s,'device_revoked');throw Error('device_revoked');}
     if(draining||closed)throw Error('relay_draining_not_dispatched');
     if(sessions.get(s.deviceId)!==s||s.ws.readyState!==1)throw Error('device_offline');
+    if(s.pending||hostActive.has(s.deviceId))throw Error('device_busy');
+    if(hostNavigate&&['android_press_home','android_press_recents'].includes(name)){
+      hostActive.add(s.deviceId);
+      try{
+        let result;
+        try{result=await hostNavigate(backend,name,args,authorization,async(n,a)=>{
+          if(draining||closed)throw Error('relay_draining_not_dispatched');
+          if(sessions.get(s.deviceId)!==s||s.ws.readyState!==1)throw Error('connection_lost');
+          if(!await authorized(s)){retire(s,'device_revoked');throw Error('device_revoked');}
+          return sendNative(s,n,a);
+        });}
+        catch{throw Error('request_timeout_execution_unknown');}
+        if(sessions.get(s.deviceId)!==s||s.ws.readyState!==1)throw Error('connection_lost');
+        if(!await authorized(s)){retire(s,'device_revoked');throw Error('device_revoked');}
+        if(result!==null&&result!==undefined)return result;
+        if(draining||closed)throw Error('relay_draining_not_dispatched');
+      }finally{hostActive.delete(s.deviceId);}
+    }
+    return sendNative(s,name,args);
+  }
+  function sendNative(s,name,args){
     if(s.pending)throw Error('device_busy');
     const id=randomUUID();
     const payload=JSON.stringify({type:'call',id,name,arguments:args});
@@ -130,7 +152,7 @@ export function createReverseHub({dbPath,WebSocketServer,publicBase,maxConnectio
     attach(server){server.on('upgrade',onUpgrade);server.once('close',()=>this.close());},
     beginDrain(){draining=true;},
     resume(){if(!closed)draining=false;},
-    pendingCount(){return [...sessions.values()].filter(s=>s.pending).length;},
+    pendingCount(){return hostActive.size+[...sessions.values()].filter(s=>s.pending).length;},
     offlineCount(){return mapRows(rows(),r=>{if(!Array.isArray(r)||r.length>2000)throw Error("status unavailable");return r.filter(d=>d.enabled&&!sessions.has(d.device_id)).length;});},
     close(){if(closed)return;closed=true;draining=true;clearInterval(heartbeat);clearInterval(check);for(const s of sessions.values())retire(s,'gateway_closed_execution_unknown');for(const ws of wss.clients)ws.terminate();wss.close();}
 
