@@ -13,6 +13,9 @@ import { utcDay, type McpEstimateDelta } from './usage.js';
 const MAX_CHARS = 262_144;
 const MAX_OUTSTANDING = 64;
 const FLUSH_INTERVAL_MS = 4000;
+// Cold tokenizer startup on small servers can exceed two seconds. Bound
+// draining below the relay CLI shutdown deadline (8500 ms).
+const SHUTDOWN_DRAIN_MS = 5500;
 const OMIT_KEYS = /^(?:data|base64|blob|binary|bytes|image_data|audio_data)$/i;
 
 interface Buf { parts: string[]; remaining: number; partial: boolean; seen: WeakSet<object> }
@@ -166,7 +169,7 @@ export class McpTrafficEstimator {
     if (!this.enabled) return;
     this.stopping = true;
     if (this.interval) clearInterval(this.interval);
-    const deadline = Date.now() + 2000;
+    const deadline = Date.now() + SHUTDOWN_DRAIN_MS;
     while (this.outstanding.size && Date.now() < deadline) await new Promise<void>((r) => setTimeout(r, 15));
     for (const j of this.outstanding.values()) this.missed(j);
     this.outstanding.clear();
