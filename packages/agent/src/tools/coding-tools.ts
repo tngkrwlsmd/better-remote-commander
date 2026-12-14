@@ -1,7 +1,7 @@
 /** Read-only code navigation tools. Policy validation (allowed directories, project-root containment) stays authoritative. */
 import path from 'node:path';
 import { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { zodToJsonSchema } from '../core/utils/tool-json-schema.js';
 import type { ToolResult } from 'brc-shared';
 import type { ToolDefinition } from '../core/tool-definitions.js';
 import type { ServerResult } from '../core/types.js';

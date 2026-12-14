@@ -22,15 +22,10 @@
 function getObjectShape(schema: any): Record<string, unknown> | null {
   let current = schema;
   for (let i = 0; current && current._def && i < 10; i++) {
-    const typeName = current._def.typeName;
-    if (typeName === 'ZodObject') {
-      const shape = typeof current.shape === 'function' ? current.shape() : current.shape;
-      return shape ?? null;
-    }
-    if (typeName === 'ZodEffects') current = current._def.schema;
-    else if (typeName === 'ZodOptional' || typeName === 'ZodNullable' || typeName === 'ZodDefault') {
-      current = typeof current._def.innerType === 'function' ? current._def.innerType() : current._def.innerType;
-    } else if (typeName === 'ZodBranded') current = current._def.type;
+    const type = current._def.type;
+    if (type === 'object') return current.shape ?? null;
+    if (['optional', 'nullable', 'default', 'prefault', 'catch', 'readonly'].includes(type)) current = current._def.innerType;
+    else if (type === 'pipe') current = current._def.in;
     else return null;
   }
   return null;

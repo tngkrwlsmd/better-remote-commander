@@ -21,7 +21,7 @@ import fs from 'node:fs/promises';
 import {mkdirSync,openSync,writeFileSync,fsyncSync,closeSync,renameSync,unlinkSync,readdirSync,readFileSync,chmodSync} from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { zodToJsonSchema } from '../core/utils/tool-json-schema.js';
 import { runCommandCore } from './brc-tools.js';
 import { homeDir } from '../transport/pairing.js';
 import { isMutatingStep, runExclusiveMutation } from '../runtime/mutations.js';
@@ -73,7 +73,7 @@ const CommandStepSchema = z.object({
 
 const ToolStepSchema = z.object({
   tool: z.string().min(1).describe('Name of a device tool, e.g. read_files, search, git, run_command. Jobs cannot nest.'),
-  args: z.record(z.unknown()).optional().default({}).describe('Arguments for that tool, exactly as you would pass them directly.'),
+  args: z.record(z.string(), z.unknown()).optional().default({}).describe('Arguments for that tool, exactly as you would pass them directly.'),
   label: z.string().max(120).optional(),
 });
 

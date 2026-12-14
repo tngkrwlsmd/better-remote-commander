@@ -1,7 +1,7 @@
 /** Developer extras: session handoff, syntax diagnostics, change review, test impact, VS Code tasks (read-only), coding sessions, Docker observation. */
 import path from 'node:path';
 import { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { zodToJsonSchema } from '../core/utils/tool-json-schema.js';
 import type { ToolResult } from 'brc-shared';
 import type { ToolDefinition } from '../core/tool-definitions.js';
 import type { ServerResult } from '../core/types.js';
