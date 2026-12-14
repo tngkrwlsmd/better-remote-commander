@@ -1,9 +1,10 @@
+import { formatKst } from './time.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { layout,esc } from './html.js';
 import { readFileSync,statSync } from 'node:fs';
 type Brc={name:string;username:string;platform:string|null;online:boolean;paused:number;last_seen:number|null};
 export type ArcInventory={device_id:string;name:string;username:string;enabled:number;created_at:number|null;online:boolean|null;lastSeen:number|null};
-export const when=(v:number|null)=>v?new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'medium',timeStyle:'short'}).format(v):'기록 없음';
+export const when=formatKst;
 export function arcInventory(db:DatabaseSync):ArcInventory[]{
  const rows:ArcInventory[]=[];
  const now=Date.now();

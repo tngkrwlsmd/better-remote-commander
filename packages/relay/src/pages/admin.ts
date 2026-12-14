@@ -1,3 +1,4 @@
+import { formatKst } from './time.js';
 /** Admin dashboard pages: devices (pause/rename/delete), audit log, client edit. */
 import { layout, esc, uiMessage } from './html.js';
 
@@ -22,8 +23,8 @@ export function auditFilters(selection:AuditSelection={},owners?:{id:string;user
     '<label>검색<input name="q" maxlength="80" placeholder="기기 또는 도구" value="'+esc(selection.q??'')+'"></label><button class="secondary" type="submit">조회</button></form>';
 }
 export function renderAuditRows(audit:AuditView[],admin=false):string {
-  const stamp=(ts:number)=>new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'short',timeStyle:'medium'}).format(ts);
-  return audit.length?audit.map(a=>'<tr><td title="'+esc(stamp(a.ts))+' (KST)">'+esc(stamp(a.ts))+'</td><td>'+esc(a.service??'BRC')+'</td>'+(admin?'<td>'+esc(a.owner??'—')+'</td>':'')+'<td>'+esc(a.device)+'</td><td>'+esc(a.auth??'—')+'</td><td><code>'+esc(a.tool)+'</code></td><td>'+(a.error==='execution_pending_or_unknown'||a.error==='execution_unknown'?'<span class="pill muted">미확인</span>':a.ok?'<span class="pill ok">성공</span>':'<span class="pill err">실패</span>')+'</td><td>'+esc(a.ms??'—')+'</td><td class="muted">'+esc((a.error??'').slice(0,80))+'</td></tr>').join(''):'<tr><td colspan="'+(admin?9:8)+'" class="muted">호출 기록이 없습니다.</td></tr>';
+  const stamp=formatKst;
+  return audit.length?audit.map(a=>'<tr><td title="'+esc(stamp(a.ts))+' (KST)">'+esc(stamp(a.ts))+'</td><td>'+esc(a.service??'BRC')+'</td>'+(admin?'<td>'+esc(a.owner??'—')+'</td>':'')+'<td>'+esc(a.device)+'</td><td>'+esc(a.auth??'—')+'</td><td><code>'+esc(a.tool)+'</code></td><td>'+(a.error==='execution_pending_or_unknown'||a.error==='execution_unknown'?'<span class="pill muted">미확인</span>':a.ok?'<span class="pill ok">성공</span>':'<span class="pill err">실패</span>')+'</td><td>'+esc(a.ms??'—')+'</td><td class="muted mcp-audit-error">'+esc((a.error??'').slice(0,80))+'</td></tr>').join(''):'<tr><td colspan="'+(admin?9:8)+'" class="muted">호출 기록이 없습니다.</td></tr>';
 }
 function auditTable(rows:string,admin=false):string {
   return '<div class="panel table-wrap mcp-audit"><table><thead><tr><th>시각 (KST)</th><th>서비스</th>'+(admin?'<th>사용자</th>':'')+'<th>기기</th><th>인증</th><th>도구</th><th>결과</th><th>처리 시간 (ms)</th><th>오류</th></tr></thead><tbody data-activity-body>'+rows+'</tbody></table></div>';
@@ -49,7 +50,7 @@ ${flash}${extraHtml}<div class="row"><a class="btn secondary" href="/auth/apikey
 }
 
 export interface ConnectionLinkView { id: string; name: string; mode: 'read' | 'full'; created_at: number; expires_at: number }
-const until = (t: number) => new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'medium',timeStyle:'medium'}).format(t)+' (KST)';
+const until = (t: number) => formatKst(t)+' (KST)';
 export function connectionLinksPage(links: ConnectionLinkView[], csrf: string, created?: { name: string; url: string; expiresAt: number }, error?: string): string {
   const banner = created ? `<div class="panel" role="status"><h2>비공개 URL 생성: ${esc(created.name)}</h2>
 <p>지금 복사하세요. URL 자체가 인증정보이며 다시 표시되지 않습니다. 만료: ${esc(until(created.expiresAt))}.</p>

@@ -1,7 +1,8 @@
+import { formatKst } from './time.js';
 import {esc,layout} from './html.js';
 import {groups, type DiscordAlerts} from '../auth/discord.js';
 type View=ReturnType<DiscordAlerts['view']>;
-const stamp=(v:View)=>v.lastAt?new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'medium',timeStyle:'medium'}).format(v.lastAt)+' (한국 시간)':'';
+const stamp=(v:View)=>v.lastAt?formatKst(v.lastAt)+' (한국 시간)':'';
 const delivery=(v:View)=>!v.lastAt?'실제 메시지 수신 여부는 아직 확인되지 않았습니다. 테스트 알림을 보내 수신 여부를 확인하세요.':v.lastStatus==='success'?'최근 알림 전송 성공 · '+stamp(v):v.lastStatus==='limited'?'최근 알림 전송이 상대 서비스의 요청 제한으로 보류되었습니다. · '+stamp(v):'최근 알림 전송 실패 · '+stamp(v);
 export function notificationPanel(v:View):string{
  const title=!v.configured?'수신 주소 미등록':v.enabled?'알림 연동 및 자동 전송 사용 중':'수신 주소 저장됨 · 자동 전송 꺼짐';

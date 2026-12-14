@@ -1,3 +1,4 @@
+import { formatKst } from './time.js';
 import { layout, esc, uiMessage } from './html.js';
 import { fileNames, skillFile, type SkillRow, type SkillRequest } from '../features/skills.js';
 
@@ -9,7 +10,7 @@ export function skillsPage(v: { skills: SkillRow[]; requests: SkillRequest[]; pr
 <p><code>${esc(s.id)}</code> - ${fileNames(s).length}개 파일${s.source ? ' - ' + esc(s.source) : ''}</p>
 <details><summary>SKILL.md 보기</summary><pre style="white-space:pre-wrap;word-break:break-word;max-height:340px">${esc(skillFile(s))}</pre></details>
 <form method="post" action="/brc/skills/delete"><input type="hidden" name="id" value="${esc(s.id)}"><div class="actions"><button class="secondary danger" onclick="return confirm('이 스킬을 삭제하시겠습니까?')">삭제</button></div></form></div>`).join('');
-  const pending = v.requests.map((r) => `<div class="device"><div class="device-top"><div><strong><code>${esc(r.skill_id)}</code></strong><p>요청자: ${esc(r.client)} - ${esc(new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'medium',timeStyle:'medium'}).format(r.created_at)+' (KST)')}</p><p>${esc(r.reason)}</p></div><span class="pill">검토 필요</span></div>
+  const pending = v.requests.map((r) => `<div class="device"><div class="device-top"><div><strong><code>${esc(r.skill_id)}</code></strong><p>요청자: ${esc(r.client)} - ${esc(formatKst(r.created_at)+' (KST)')}</p><p>${esc(r.reason)}</p></div><span class="pill">검토 필요</span></div>
 <div class="actions"><a class="btn secondary" href="/brc/skills?id=${encodeURIComponent(r.skill_id)}#import">검토 및 가져오기</a>
 <form method="post" action="/brc/skills/reject"><input type="hidden" name="id" value="${esc(r.id)}"><button class="secondary danger">거절</button></form></div></div>`).join('');
   const manual = `<div class="section" id="import"><div class="section-head"><div><h2>검토한 스킬 가져오기</h2><p>신뢰할 수 있는 출처의 SKILL.md를 붙여넣으세요. 텍스트만 저장됩니다.</p></div></div>

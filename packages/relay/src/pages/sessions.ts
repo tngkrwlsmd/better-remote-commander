@@ -1,6 +1,7 @@
+import { formatKst } from './time.js';
 import {esc,layout} from './html.js';
 import type {Sessions} from '../auth/sessions.js';
-const stamp=(v:number)=>new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'medium',timeStyle:'medium'}).format(v);
+const stamp=formatKst;
 const hidden=(name:string,value:string)=>'<input type="hidden" name="'+esc(name)+'" value="'+esc(value)+'">';
 function browserName(ua:string){
  const os=/Windows/i.test(ua)?'Windows':/Android/i.test(ua)?'Android':/iPhone|iPad/i.test(ua)?'iOS':/Macintosh/i.test(ua)?'macOS':/Linux/i.test(ua)?'Linux':'알 수 없는 기기';
