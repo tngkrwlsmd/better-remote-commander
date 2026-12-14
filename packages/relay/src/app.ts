@@ -862,10 +862,10 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.get('/auth/apikeys',requireLogin,(req,res)=>renderKeys(req,res));
   app.post('/auth/apikeys',requireLogin,requireCsrf,limit('apikey_create',10,30),(req,res)=>{
     if(crossSite(req))return res.sendStatus(403);
-    const service=String(req.body.service??'brc'),days=String(req.body.days??'0');
-    if((service!=='brc'&&service!=='arc')||!['0','30','90','365'].includes(days))return res.sendStatus(400);
+    const service=String(req.body.service??'brc'),days=String(req.body.days??'30');
+    if((service!=='brc'&&service!=='arc')||!['30','90','365'].includes(days))return res.sendStatus(400);
     const userId=currentUser(req)!,name=String(req.body.name??'').trim().slice(0,80)||'api-key';
-    const {raw}=store.createApiKey(userId,name,service,days==='0'?null:Date.now()+Number(days)*86400000);
+    const {raw}=store.createApiKey(userId,name,service,Date.now()+Number(days)*86400000);
     event('api_key_created_'+service,req.ip??'',true);
     return renderKeys(req,res,{name,raw,service});
   });

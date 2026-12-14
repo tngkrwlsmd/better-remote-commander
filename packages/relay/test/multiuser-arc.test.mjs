@@ -136,9 +136,14 @@ test('private operator ingress, BRC and ARC account ownership, one-use registrat
     assert.equal(keyAResponse.status,200);
     assert.equal(keyAResponse.headers.get('cache-control'),'no-store');
     const keyA=(await keyAResponse.text()).match(/arc_ak_[A-Za-z0-9_-]{43}/)[0];
-    const keyBResponse=await form(pub+'/auth/apikeys',{csrf:fb,name:'ARC_B_ONLY',service:'arc',days:'0'},cb,publicUrl);
+    assert.equal((await form(pub+'/auth/apikeys',{csrf:fb,name:'REJECT_UNLIMITED',service:'arc',days:'0'},cb,publicUrl)).status,400);
+    const beforeKey=Date.now();
+    const keyBResponse=await form(pub+'/auth/apikeys',{csrf:fb,name:'ARC_B_ONLY',service:'arc'},cb,publicUrl);
     assert.equal(keyBResponse.status,200);
     const keyB=(await keyBResponse.text()).match(/arc_ak_[A-Za-z0-9_-]{43}/)[0];
+    const keyBRow=relay.store.managedApiKeys(b.id).find(k=>k.prefix===keyB.slice(0,18));
+    assert.ok(keyBRow.expires_at>=beforeKey+30*86400000 && keyBRow.expires_at<=Date.now()+30*86400000);
+    assert.ok(!relay.store.managedApiKeys(b.id).some(k=>k.name==='REJECT_UNLIMITED'));
     const brcKey=relay.store.createApiKey(a.id,'BRC_ONLY').raw;
     const ownKeys=await(await get(pub+'/auth/apikeys',ca)).text();
     assert.match(ownKeys,/ARC_A_ONLY/);assert.doesNotMatch(ownKeys,/ARC_B_ONLY/);assert.ok(!ownKeys.includes(keyA));

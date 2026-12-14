@@ -18,8 +18,8 @@
                 },
     "dependencies":  {
                          "brc-shared":  "workspace:*",
-                         "@modelcontextprotocol/sdk":  "^1.9.0",
-                         "ws":  "^8.18.0",
+                         "@modelcontextprotocol/sdk":  "^1.32.0",
+                         "ws":  "^8.23.0",
                          "zod":  "^3.24.1",
                          "express":  "^5.1.0",
                          "cookie-parser":  "^1.4.7",
