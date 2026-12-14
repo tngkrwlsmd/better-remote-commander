@@ -24,6 +24,7 @@
 import os from 'node:os';
 import { applyLegacyEnv, type PrivacyStatus } from 'brc-shared';
 import { LocalPrivacyModel, MODEL_VERSION } from './runtime/privacy-model.js';
+import { reviewModel, waitForModelReview } from './runtime/model-review.js';
 import { loadModelChoice, saveModelChoice, type ModelChoice } from './runtime/privacy-preference.js';
 import { homeDir } from './transport/pairing.js';
 applyLegacyEnv();
@@ -71,6 +72,7 @@ if (flag('help')) {
     '  --privacy-share <file> with --privacy-lock or --privacy-maintenance, share a reviewed UTF-8 copy (64 KiB)',
     '  --privacy-maintenance <file>  protect personal content; metadata scans and approved tasks',
     '  --privacy-model <large|off>  local model for protected mode; downloads and verifies pinned weights',
+    '  --review-model         review a pending web request in the local service account (60 seconds)',
     '  --approve-commands   require local approval for each new command in protected maintenance',
     '  --compact | --verbose | --debug   console detail',
     '  --install-service [--service-log] | --uninstall-service   run in the background (--service-log keeps an agent.log)',
@@ -79,6 +81,36 @@ if (flag('help')) {
     'Diagnostics are live-only: no tool history or activity log is written to disk.',
   ].join('\n'));
   process.exit(0);
+}
+
+function modelNotice(choice: ModelChoice) {
+  return choice === 'large'
+    ? 'Newmean Large 모델을 내려받아 검증하고 개인정보 자동 가림을 켭니다.'
+    : '개인정보 자동 가림을 끕니다. 파일 접근 제한은 유지됩니다.';
+}
+if (flag('review-model')) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY || flag('non-interactive')) {
+    console.error('기기에서 직접 터미널을 열어 승인하세요.');
+    process.exit(2);
+  }
+  try {
+    const accepted = await reviewModel(homeDir(), async (choice, until) => {
+      const { randomBytes } = await import('node:crypto');
+      const challenge = randomBytes(5).toString('hex');
+      const timeout = AbortSignal.timeout(Math.max(1, until - Date.now()));
+      const terminal = createTerminalPrompts(process.stdin, process.stdout, timeout);
+      try {
+        terminal.write(modelNotice(choice));
+        const answer = await terminal.ask('직접 요청한 변경이면 ' + challenge + ' 입력, 거절하려면 Enter를 누르세요. ');
+        return answer === challenge && !timeout.aborted;
+      } finally { terminal.close(); }
+    });
+    console.log(accepted ? '승인을 전달했습니다. 관리 화면에서 적용 결과를 확인하세요.' : '승인하지 않았거나 대기 중인 요청이 없습니다.');
+    process.exit(accepted ? 0 : 1);
+  } catch {
+    console.error('요청을 확인할 수 없습니다. 실행 계정과 요청 만료 여부를 확인하세요.');
+    process.exit(1);
+  }
 }
 
 if (flag('logout') || flag('forget-relay')) {
@@ -285,28 +317,34 @@ const approveLocally: LocalApproval = async (message, challenge, signal) => {
   } finally { prompt.close(); approvalOpen = false; resumeLogs(); if (!shuttingDown) armShortcuts(); }
 };
 const approvedCommand = flag('approve-commands') ? new ApprovedCommand(approveLocally, approveLocally, sanitize) : undefined;
-const canChangeModel=!!privacyLock&&!!process.stdin.isTTY&&!!process.stdout.isTTY&&!connection.nonInteractive&&!explicitModel;
+const backgroundReview = !!connection.nonInteractive || !process.stdin.isTTY || !process.stdout.isTTY;
+const canChangeModel = !!privacyLock && !explicitModel;
 privacyStatus.canChange=canChangeModel;
 let modelChangeOpen=false;
 async function changePrivacyModel(choice:ModelChoice,signal:AbortSignal):Promise<'applied'|'denied'|'failed'> {
   if(!canChangeModel||modelChangeOpen||settingsOpen||shuttingDown||signal.aborted)return 'denied';
   modelChangeOpen=true;
   try {
-    const {randomBytes}=await import('node:crypto');
-    const message=choice==='large'?'개인정보 탐지 모델 사용 · Newmean Large를 설치하고 검증합니다.':'개인정보 탐지 모델 사용 안 함 · 앞으로 공유되는 출력에는 자동 AI 마스킹이 적용되지 않습니다. 기존 접근 차단은 유지됩니다.';
-    if(!await approveLocally(message,randomBytes(5).toString('hex'),signal)||signal.aborted)return 'denied';
-    await saveModelChoice(homeDir(),choice);
-    privacyLock!.replaceReviewedCopy(undefined);
-    const previous=localPrivacyModel;
-    localPrivacyModel=undefined;
-    privacyStatus.model=choice;
-    privacyStatus.state=choice==='large'?'unavailable':'disabled';
-    await previous?.close().catch(()=>{});
-    if(choice==='large'){
-      try{localPrivacyModel=await LocalPrivacyModel.load(homeDir());privacyStatus.state='ready';}
-      catch{return 'failed';}
+    const { randomBytes } = await import('node:crypto');
+    const cancellation = AbortSignal.any([signal, runningAbort.signal]);
+    const allowed = backgroundReview
+      ? await waitForModelReview(homeDir(), choice, cancellation)
+      : await approveLocally(modelNotice(choice), randomBytes(5).toString('hex'), cancellation);
+    if (!allowed || cancellation.aborted) return 'denied';
+    const previous = localPrivacyModel;
+    const next = choice === 'large' ? (previous ?? await LocalPrivacyModel.load(homeDir())) : undefined;
+    try {
+      if (cancellation.aborted) return 'denied';
+      await saveModelChoice(homeDir(), choice);
+      localPrivacyModel = next;
+      privacyStatus.model = choice;
+      privacyStatus.state = next ? 'ready' : 'disabled';
+      privacyLock!.replaceReviewedCopy(undefined);
+    } finally {
+      if (next && next !== localPrivacyModel) await next.close().catch(() => {});
     }
-    if(reviewedCopy!==undefined)privacyLock!.replaceReviewedCopy(await sanitize(reviewedCopy).catch(()=>undefined));
+    if (previous && previous !== next) await previous.close().catch(() => {});
+    if (reviewedCopy !== undefined) privacyLock!.replaceReviewedCopy(await sanitize(reviewedCopy).catch(() => undefined));
     return 'applied';
   }catch{return 'failed';}
   finally{modelChangeOpen=false;}

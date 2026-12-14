@@ -155,3 +155,15 @@ test('live pages render with expected status, csrf fields and no external URLs',
   assert.equal(blocked.status, 403);
   assert.equal((await get('/brc')).status, 200);
 });
+
+test('model review instructions are local and pending requests cannot be resubmitted', () => {
+  const device = {device_id:'fixture', name:'test', platform:'linux', last_seen:Date.now(), online:true,
+    privacy:{mode:'locked',canChange:true,model:'off',state:'disabled'}};
+  const render = overrides => adminPage('https://relay.example',[{...device,...overrides}],[],{total:0,failed:0,last24h:0});
+  assert.match(render({}),/value="privacy-large"/);
+  const pending=render({privacyPending:true});
+  assert.match(pending,/brc-agent --review-model/);
+  assert.doesNotMatch(pending,/value="privacy-large"/);
+  assert.doesNotMatch(render({online:false}),/value="privacy-off"/);
+  assert.doesNotMatch(render({privacy:{...device.privacy,canChange:false}}),/value="privacy-large"/);
+});

@@ -646,7 +646,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     switch (action) {
       case 'privacy-large':
       case 'privacy-off':
-        if(!hub.requestPrivacy(dev.device_id,userId,action==='privacy-large'?'large':'off'))return res.status(409).type('html').send(pages.messagePage('변경 요청 불가','기기에서 보호 모드의 대화형 에이전트를 실행하고 기존 작업이 끝났는지 확인하세요.',false));
+        if(!hub.requestPrivacy(dev.device_id,userId,action==='privacy-large'?'large':'off'))return res.status(409).type('html').send(pages.messagePage('변경 요청 불가','기기 연결, 보호 모드와 진행 중인 작업을 확인하세요. 시작 옵션으로 모델을 고정한 경우 웹에서 변경할 수 없습니다.',false));
         break;
       case 'rename': store.renameDevice(dev.device_id, String(name ?? '').trim().slice(0, 80) || dev.name); break;
       case 'pause': store.setDevicePaused(dev.device_id, true); break;

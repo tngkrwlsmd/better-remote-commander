@@ -1,43 +1,74 @@
-name: ci
+name: Private BRC checks
 on:
   push:
-    branches: [main]
-  pull_request:
-
+    branches: [main, 'dev/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: brc-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build-test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+      CI: "true"
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
-        with: { node-version: 24, cache: pnpm }
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - name: Privacy and device ownership checks
+        run: node --test packages/agent/test/model-review.test.mjs packages/agent/test/privacy-model.test.mjs packages/agent/test/privacy-lock.test.mjs packages/relay/test/hub-hardening.test.mjs
       - run: pnpm test:unit
       - run: pnpm test:e2e
-        env: { E2E_PORT: '3555', BRC_DEBUG: '1' }
-      - name: pack npm tarballs
-        if: matrix.os == 'ubuntu-latest'
-        run: pnpm pack:all
+        env:
+          E2E_PORT: "3555"
+      - name: Stage platform-specific agent with production dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter brc-agent --prod deploy --legacy .agent-package
+          node .agent-package/dist/cli.js --help | grep -F -- --review-model
+          node scripts/bundle-agent.mjs
+          tar -czf "brc-agent-${{ runner.os }}-x64.tar.gz" -C .agent-package .
+          sha256sum brc-agent-*.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
-        if: matrix.os == 'ubuntu-latest'
-        with: { name: npm-tarballs, path: dist-pack/*.tgz }
-
+        with:
+          name: brc-agent-${{ runner.os }}-x64
+          path: |
+            brc-agent-*.tar.gz
+            SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     needs: build-test
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - run: docker build -f packages/relay/Dockerfile -t brc/relay:ci .
-      - run: docker build -f packages/agent/Dockerfile -t brc/agent:ci .
-      - name: smoke relay image
+        with:
+          persist-credentials: false
+      - name: Build images and verify the relay on loopback
+        shell: bash
         run: |
-          docker run -d --name relay -p 3000:3000 -e PUBLIC_URL=http://localhost:3000 -e BRC_ADMIN_PASSWORD=ci -e BRC_SESSION_SECRET=ci brc/relay:ci
-          for i in $(seq 1 20); do curl -fs http://localhost:3000/health && break; sleep 1; done
-          curl -fs http://localhost:3000/.well-known/oauth-authorization-server | grep -q authorization_endpoint
+          set -euo pipefail
+          docker build -f packages/relay/Dockerfile --build-arg SOURCE_REVISION="$GITHUB_SHA" --build-arg SOURCE_TREE="$(git rev-parse HEAD^{tree})" -t brc/relay:ci .
+          docker build -f packages/agent/Dockerfile -t brc/agent:ci .
+          trap 'docker rm -fv relay >/dev/null 2>&1 || true' EXIT
+          docker run -d --name relay -p 127.0.0.1:3000:3000 -e PUBLIC_URL=http://localhost:3000 -e BRC_ADMIN_PASSWORD="$(openssl rand -hex 20)" -e BRC_SESSION_SECRET="$(openssl rand -hex 32)" brc/relay:ci
+          curl --fail --retry 15 --retry-delay 2 --retry-connrefused http://127.0.0.1:3000/health
+          curl -fsS http://127.0.0.1:3000/.well-known/oauth-authorization-server | grep -q authorization_endpoint
