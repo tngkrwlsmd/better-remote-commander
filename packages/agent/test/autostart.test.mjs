@@ -141,7 +141,8 @@ test('real CLI auto-connects after four seconds; live menu pauses only new calls
     p.stdin.write('3\n'); await until(() => p.output.includes('[y/N]:'), p); p.stdin.write('yes\n');
     await until(() => p.output.includes('Relay URL:'), p); p.stdin.write('q\n');
     assert.equal(await p.exited, 0); assert.equal(await fs.stat(path.join(home, 'device.json')).catch(() => null), null);
-    assert.equal(await fs.readFile(codeFile, 'utf8'), 'preserve this file'); assert.ok(relay.store.getDevice('auto-pc'));
+    assert.equal(await fs.readFile(codeFile, 'utf8'), 'preserve this file'); assert.equal(relay.store.getDevice('auto-pc'), undefined, 'confirmed removal must clear the server registration');
+    assert.equal(await fs.stat(path.join(home, 'unregister.json')).catch(() => null), null);
     assert.deepEqual(await fs.readdir(path.join(home, 'logs')).catch(() => []), []);
   } finally { await stop(p); relay.http.closeAllConnections(); await relay.close(); }
 });
@@ -155,4 +156,39 @@ test('real CLI M during countdown cancels autostart until an explicit choice', {
     assert.ok(!p.output.includes('Connecting to')); p.stdin.write('0\n'); assert.equal(await p.exited, 0);
     assert.equal(JSON.parse(await fs.readFile(path.join(home, 'device.json'), 'utf8')).deviceToken, saved.deviceToken);
   } finally { await stop(p); }
+});
+
+test('protected background CLI pauses remote work until the device decides and persists only approval', {timeout:30000}, async () => {
+  const home = path.join(scratch,'review-service');
+  await fs.mkdir(home,{mode:0o700});
+  const relay = await buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3210',trustProxy:false,
+    dbFile:path.join(scratch,'review-test.sqlite'),sessionSecret:'review-fixture',adminUser:'admin',
+    adminPassword:'review-fixture',relayVersion:'review-test'},()=>{});
+  await new Promise(resolve=>relay.http.listen(0,'127.0.0.1',resolve));
+  const url = 'http://127.0.0.1:' + relay.http.address().port;
+  const owner = relay.store.getUserByName('admin').id;
+  const id = 'review-device';
+  const token = relay.store.issueDeviceToken(id,owner,'Review Device','linux');
+  await fs.writeFile(path.join(home,'device.json'),JSON.stringify({...saved,relayUrl:url,deviceId:id,deviceToken:token}));
+  const { reviewModel } = await import('../dist/runtime/model-review.js');
+  const cli = childCli(home,['--non-interactive','--no-browser','--privacy-lock']);
+  try {
+    await until(()=>cli.output.includes('Ready: relay'),cli);
+    assert.equal(relay.hub.get(id).info.privacy.canChange,true);
+    assert.equal(relay.hub.requestPrivacy(id,'other','off'),false);
+    assert.equal(relay.hub.requestPrivacy(id,owner,'large'),true);
+    const awaiting = async ()=>(await fs.readdir(home)).some(name=>name.startsWith('model-review-'));
+    await until(awaiting,cli);
+    assert.equal(await reviewModel(home,async choice=>{assert.equal(choice,'large');return false;}),false);
+    await until(()=>relay.hub.get(id)?.privacyOutcome==='denied',cli);
+    const file=path.join(home,'privacy-model-choice.json');
+    await assert.rejects(fs.stat(file),{code:'ENOENT'});
+    assert.equal(relay.hub.requestPrivacy(id,owner,'off'),true);
+    await until(awaiting,cli);
+    assert.equal(await reviewModel(home,async choice=>choice==='off'),true);
+    await until(()=>relay.hub.get(id)?.privacyOutcome==='applied',cli);
+    assert.equal(JSON.parse(await fs.readFile(file,'utf8')),'off');
+    assert.equal(await awaiting(),false);
+    assert.equal(relay.hub.get(id).info.privacy.mode,'locked');
+  } finally { await stop(cli);relay.http.closeAllConnections();await relay.close(); }
 });

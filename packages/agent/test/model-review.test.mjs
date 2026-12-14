@@ -44,3 +44,14 @@ test('denial, expiry and disconnect never apply a model change',async t=>{
   assert.equal(await next,false);
   assert.deepEqual(await readdir(home),[]);
 });
+
+test('apply least privilege to protected service installations only',async()=>{
+  const {serviceRestrictions}=await import('../dist/service.js');
+  assert.equal(serviceRestrictions(['--no-plugins']), '');
+  for(const mode of ['--privacy-lock','--privacy-maintenance']){
+    const settings=serviceRestrictions([mode]).split('\n');
+    assert.ok(settings.includes('NoNewPrivileges=yes'));
+    assert.ok(settings.includes('CapabilityBoundingSet='));
+    assert.ok(settings.includes('UMask=0077'));
+  }
+});
