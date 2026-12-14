@@ -43,6 +43,7 @@ test('approval needs csrf, trust, and the admin password',async()=>{
   const ok=await post('/auth/clients/import',{csrf,authorization_url:url,trust:'yes',password:'pw',client_name:'Chat'},cookie);
   assert.equal(ok.status,303);assert.equal(ok.headers.get('location'),url);
   const row=relay.store.getClient('lost-client');assert.ok(row);
+  assert.deepEqual({...relay.store.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get('lost-client')},{mode:'read',device_ids:'[]'});
   assert.deepEqual(JSON.parse(row.metadata).redirect_uris,['https://chat.example.com/cb']);
   // now the standard flow takes over (login/consent redirect), not the recovery page
   const again=await get(authUrl('lost-client','https://chat.example.com/cb'));

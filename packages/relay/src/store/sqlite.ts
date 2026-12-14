@@ -56,6 +56,7 @@ export interface ActivityEvent { id: number; user_id: string; kind: ActivityKind
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, client_secret TEXT, metadata TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS security_client_access (client_id TEXT PRIMARY KEY REFERENCES oauth_clients(client_id) ON DELETE CASCADE, mode TEXT NOT NULL CHECK(mode IN ('read','full')), device_ids TEXT);
 CREATE TABLE IF NOT EXISTS auth_codes (code TEXT PRIMARY KEY, client_id TEXT NOT NULL, user_id TEXT NOT NULL, code_challenge TEXT NOT NULL, redirect_uri TEXT NOT NULL, scopes TEXT NOT NULL, resource TEXT, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, user_id TEXT NOT NULL, scopes TEXT NOT NULL, resource TEXT, expires_at INTEGER, created_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS devices (device_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, platform TEXT, created_at INTEGER NOT NULL, last_seen INTEGER, paused INTEGER NOT NULL DEFAULT 0);
@@ -137,8 +138,16 @@ export class SqliteStore {
   getClient(clientId: string): ClientRow | undefined {
     return this.db.prepare('SELECT * FROM oauth_clients WHERE client_id = ?').get(clientId) as ClientRow | undefined;
   }
-  insertClient(row: ClientRow): void {
-    this.db.prepare('INSERT INTO oauth_clients VALUES (?,?,?,?)').run(row.client_id, row.client_secret, row.metadata, row.created_at);
+  insertClient(row: ClientRow, restricted = false): void {
+    const insert = () => this.db.prepare('INSERT INTO oauth_clients VALUES (?,?,?,?)').run(row.client_id, row.client_secret, row.metadata, row.created_at);
+    if (!restricted) { insert(); return; }
+    // New external registrations have no device grants until the operator explicitly assigns them.
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      insert();
+      this.db.prepare('INSERT INTO security_client_access(client_id,mode,device_ids) VALUES(?,?,?)').run(row.client_id,'read','[]');
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
   /* ---------- auth codes ---------- */

@@ -32,7 +32,7 @@ export class RelayClientsStore implements OAuthRegisteredClientsStore {
       client_id_issued_at: Math.floor(Date.now() / 1000),
     };
     if (client.token_endpoint_auth_method !== 'none') full.client_secret = randomToken(32);
-    this.store.insertClient({ client_id: full.client_id, client_secret: full.client_secret ?? null, metadata: JSON.stringify(full), created_at: Date.now() });
+    this.store.insertClient({ client_id: full.client_id, client_secret: full.client_secret ?? null, metadata: JSON.stringify(full), created_at: Date.now() }, true);
     return full;
   }
 }

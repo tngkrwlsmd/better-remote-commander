@@ -78,7 +78,7 @@ ${mfa ? '<label for="login-factor">인증번호 또는 복구 코드</label><inp
 export function consentPage(pendingId: string, clientName: string, redirectUri: string, scopes: string[], csrf = ''): string {
   return layout('Authorize', `<h1>연결 승인: ${esc(clientName)}</h1>
 <p><strong>${esc(clientName)}</strong>에서 이 릴레이를 통해 등록된 기기를 제어하려고 합니다.</p>
-<p>승인 후 돌아갈 주소: <code>${esc(redirectUri)}</code></p><h2>허용되는 기능</h2><ul>${scopes.map(s=>s==='mcp:tools'?'<li>허용된 기기의 파일 조회 및 원격 도구 사용 (접근 정책에 따라 파일 변경과 명령 실행도 가능)</li>':'<li>'+esc(s)+'</li>').join('')}</ul><p>신뢰하는 애플리케이션의 요청만 승인하세요. 실제 허용 기기와 읽기 전용 여부는 보안의 접근 권한 설정을 따릅니다.</p>
+<p>승인 후 돌아갈 주소: <code>${esc(redirectUri)}</code></p><h2>허용되는 기능</h2><ul>${scopes.map(s=>s==='mcp:tools'?'<li>허용된 기기의 파일 조회 및 원격 도구 사용 (접근 정책에 따라 파일 변경과 명령 실행도 가능)</li>':'<li>'+esc(s)+'</li>').join('')}</ul><p>신뢰하는 애플리케이션의 요청만 승인하세요. 실제 허용 기기와 읽기 전용 여부는 보안의 접근 권한 설정을 따릅니다. 신규 클라이언트는 관리자가 허용 기기와 권한을 지정하기 전에는 기기에 접근할 수 없습니다.</p>
 <form method="post" action="/auth/consent"><input type="hidden" name="pending" value="${esc(pendingId)}"><input type="hidden" name="csrf" value="${esc(csrf)}">
 <div class="row"><button class="secondary" name="decision" value="deny">거부</button><button class="primary" name="decision" value="allow">허용</button></div></form>`, 'auth');
 }

@@ -77,6 +77,7 @@ test('real relay: MFA enrollment, old session invalidation, recovery, CSRF, CSP,
   assert.equal(await new Promise((resolve,reject)=>{const w=new WebSocket(wurl+'?token='+deviceToken);w.on('unexpected-response',(_r,res)=>{res.resume();resolve(res.statusCode)});w.on('error',reject);w.on('open',()=>{w.terminate();reject(Error('URL token accepted'))})}),400);
   ws=new WebSocket(wurl,{headers:{Authorization:'Bearer '+deviceToken}});await new Promise((r,j)=>{ws.once('open',r);ws.once('error',j)});
   const reg=await (await json('/register',{client_name:'fixture',redirect_uris:['https://example.invalid/cb'],token_endpoint_auth_method:'none'})).json();
+  assert.deepEqual({...relay.store.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(reg.client_id)},{mode:'read',device_ids:'[]'});
   const verifier=randomBytes(32).toString('base64url');const q=new URLSearchParams({response_type:'code',client_id:reg.client_id,redirect_uri:'https://example.invalid/cb',code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',scope:'mcp:tools',resource:'http://127.0.0.1:3299/mcp'});
   const missingResource=new URLSearchParams(q);missingResource.delete('resource');
   const missing=await get('/authorize?'+missingResource,active);
@@ -97,12 +98,13 @@ test('real relay: MFA enrollment, old session invalidation, recovery, CSRF, CSP,
   const tokens=await (await post('/token',{grant_type:'authorization_code',client_id:reg.client_id,code:authCode,redirect_uri:'https://example.invalid/cb',code_verifier:verifier})).json();
   assert.ok(tokens.access_token);
   const dev2='fixture-device-2';relay.store.issueDeviceToken(dev2,uid,'other','linux');
+  const rpc=async(name,args={})=>{const r=await fetch(base+'/mcp',{method:'POST',headers:{authorization:'Bearer '+tokens.access_token,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name,arguments:args}})});assert.equal(r.status,200);const t=await r.text();const line=t.split('\n').find(s=>s.startsWith('data: '));return JSON.parse(line?line.slice(6):t).result;};
+  assert.deepEqual(JSON.parse((await rpc('list_devices')).content[0].text).devices,[]);
   const access=await get('/auth/security/access',active);assert.equal(access.status,200);
   const accessCsrf=csrf(await access.text());assert.ok(accessCsrf);
   assert.equal((await post('/auth/security/access',{client_id:reg.client_id,mode:'read',device_scope:'selected',device_ids:'fixture-device',password},active)).status,403);
   assert.equal((await post('/auth/security/access',{csrf:accessCsrf,client_id:reg.client_id,mode:'read',device_scope:'selected',device_ids:'unknown-device',password},active)).status,400);
   assert.equal((await post('/auth/security/access',{csrf:accessCsrf,client_id:reg.client_id,mode:'read',device_scope:'selected',device_ids:'fixture-device',password},active)).status,200);
-  const rpc=async(name,args={})=>{const r=await fetch(base+'/mcp',{method:'POST',headers:{authorization:'Bearer '+tokens.access_token,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name,arguments:args}})});assert.equal(r.status,200);const t=await r.text();const line=t.split('\n').find(s=>s.startsWith('data: '));return JSON.parse(line?line.slice(6):t).result;};
   const listed=await rpc('list_devices');const ids=JSON.parse(listed.content[0].text).devices.map(x=>x.deviceId);
   assert.deepEqual(ids,['fixture-device']);
   assert.match((await rpc('run_command',{deviceId:'fixture-device',command:'echo fixture'})).content[0].text,/READ_ONLY_CONNECTION/);

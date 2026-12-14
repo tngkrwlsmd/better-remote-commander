@@ -75,7 +75,7 @@ export function approveCallback(
       token_endpoint_auth_method: 'none',
       client_id_issued_at: Math.floor(Date.now() / 1000),
     };
-    store.insertClient({ client_id: clientId, client_secret: null, metadata: JSON.stringify(full), created_at: Date.now() });
+    store.insertClient({ client_id: clientId, client_secret: null, metadata: JSON.stringify(full), created_at: Date.now() }, true);
     return 'registered';
   }
   const metadata = JSON.parse(current.metadata) as Record<string, unknown>;

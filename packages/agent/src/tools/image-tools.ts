@@ -50,7 +50,7 @@ const IMAGE_WORKERS = (() => {
     return Number.isInteger(n) ? Math.max(1, Math.min(3, n)) : 2;
 })();
 const SHARP_INPUT = { limitInputPixels: PIXELS, pages: 1, animated: false, sequentialRead: true, failOn: 'error' as const };
-let load: Promise<typeof import('sharp')> | undefined;
+let load: Promise<typeof import('sharp')['default']> | undefined;
 let tail: Promise<void> = Promise.resolve(), queued = 0;
 
 export const ReadImagesSchema = z.object({
