@@ -632,7 +632,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.get('/brc', requireLogin, (req, res) => {
     const userId = currentUser(req)!;
     const online = new Set(hub.list(userId).map((d) => d.deviceId));
-    const devices = store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id), unregisterPending:!!pendingRemoval(store.db,'brc',d.device_id) }));
+    const devices = store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id), privacy: hub.get(d.device_id)?.info.privacy, privacyPending:!!(hub.get(d.device_id)?.privacyRequest && hub.get(d.device_id)!.privacyRequest!.until>Date.now()), privacyOutcome:hub.get(d.device_id)?.privacyRequest && hub.get(d.device_id)!.privacyRequest!.until<=Date.now()?'timeout':hub.get(d.device_id)?.privacyOutcome, unregisterPending:!!pendingRemoval(store.db,'brc',d.device_id) }));
     const selection=auditSelection(req);
     const audit = auditViews(userId,selection);
     res.type('html').send(adminPages.adminPage(cfg.publicUrl, devices, audit, store.auditStats(userId), pluginUi.adminSections(req, userId), pluginUi.flash(req), usageSection(store, userId), store.activityState(userId).latestId,selection));
@@ -644,6 +644,10 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if (!dev || dev.user_id !== userId) return res.status(404).type('html').send(pages.messagePage('기기 없음', '등록되지 않은 기기입니다.', false));
     if(pendingRemoval(store.db,'brc',dev.device_id)&&!['delete','force-delete'].includes(action))return res.status(409).type('html').send(pages.messagePage('등록 해제 대기','클라이언트 정리 완료를 기다리는 중입니다.',false));
     switch (action) {
+      case 'privacy-large':
+      case 'privacy-off':
+        if(!hub.requestPrivacy(dev.device_id,userId,action==='privacy-large'?'large':'off'))return res.status(409).type('html').send(pages.messagePage('변경 요청 불가','기기에서 보호 모드의 대화형 에이전트를 실행하고 기존 작업이 끝났는지 확인하세요.',false));
+        break;
       case 'rename': store.renameDevice(dev.device_id, String(name ?? '').trim().slice(0, 80) || dev.name); break;
       case 'pause': store.setDevicePaused(dev.device_id, true); break;
       case 'resume': store.setDevicePaused(dev.device_id, false); break;

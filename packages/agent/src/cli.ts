@@ -22,7 +22,10 @@
  * Env: BRC_RELAY, BRC_NAME, BRC_TOKEN, BRC_DEVICE_ID, BRC_HOME, BRC_DEBUG, BRC_PLUGINS=none (same as --no-plugins)
  */
 import os from 'node:os';
-import { applyLegacyEnv } from 'brc-shared';
+import { applyLegacyEnv, type PrivacyStatus } from 'brc-shared';
+import { LocalPrivacyModel, MODEL_VERSION } from './runtime/privacy-model.js';
+import { loadModelChoice, saveModelChoice, type ModelChoice } from './runtime/privacy-preference.js';
+import { homeDir } from './transport/pairing.js';
 applyLegacyEnv();
 import { WsClient } from './transport/ws-client.js';
 import { PrivacyLock, loadReviewedCopy } from './runtime/privacy-lock.js';
@@ -67,6 +70,7 @@ if (flag('help')) {
     '  --privacy-lock        block all remote host access; restart locally to change',
     '  --privacy-share <file> with --privacy-lock or --privacy-maintenance, share a reviewed UTF-8 copy (64 KiB)',
     '  --privacy-maintenance <file>  protect personal content; metadata scans and approved tasks',
+    '  --privacy-model <large|off>  local model for protected mode; downloads and verifies pinned weights',
     '  --approve-commands   require local approval for each new command in protected maintenance',
     '  --compact | --verbose | --debug   console detail',
     '  --install-service [--service-log] | --uninstall-service   run in the background (--service-log keeps an agent.log)',
@@ -101,13 +105,13 @@ if (flag('install-service') || flag('uninstall-service')) {
     if (flag('uninstall-service')) { console.log(uninstallService()); process.exit(0); }
     if (!loadCredentials()) { console.error('Pair first: run the agent once interactively (or with --relay <url>), then --install-service.'); process.exit(2); }
     // Service uses saved credentials; only pass through policy/debug flags.
-    const keep = new Set(['--debug', '--allow-dir', '--no-plugins', '--privacy-lock', '--privacy-maintenance']);
+    const keep = new Set(['--debug', '--allow-dir', '--no-plugins', '--privacy-lock', '--privacy-maintenance', '--privacy-model']);
     const passthrough: string[] = [];
     const argv = process.argv.slice(2);
     for (let i = 0; i < argv.length; i++) {
       if (!keep.has(argv[i])) continue;
       passthrough.push(argv[i]);
-      if (['--allow-dir', '--privacy-maintenance'].includes(argv[i]) && argv[i + 1]) passthrough.push(argv[++i]);
+      if (['--allow-dir', '--privacy-maintenance', '--privacy-model'].includes(argv[i]) && argv[i + 1]) passthrough.push(argv[++i]);
     }
     console.log(installService(passthrough, flag('service-log')));
   } catch (e) { console.error(`Service setup failed: ${e instanceof Error ? e.message : String(e)}`); process.exit(1); }
@@ -128,6 +132,26 @@ if (flag('approve-commands') && (!flag('privacy-maintenance') || flag('non-inter
 if (flag('privacy-share') && (!(flag('privacy-lock') || flag('privacy-maintenance')) || !arg('privacy-share'))) {
   console.error('--privacy-share requires a protected mode and an explicit reviewed file.'); process.exit(2);
 }
+const protectedMode=flag('privacy-lock')||flag('privacy-maintenance');
+const explicitModel=arg('privacy-model');
+const modelChoice=explicitModel??(protectedMode?await loadModelChoice(homeDir()).catch(()=> 'large' as const):'off');
+if ((flag('privacy-model') && !explicitModel) || !['off','large'].includes(modelChoice) ||
+    (modelChoice==='large'&&!protectedMode)) {
+  console.error('--privacy-model large requires a protected mode.');process.exit(2);
+}
+if(explicitModel&&protectedMode) {try{await saveModelChoice(homeDir(),modelChoice as ModelChoice);}catch{console.error('Local model preference could not be saved.');process.exit(2);}}
+let localPrivacyModel: LocalPrivacyModel | undefined;
+let reviewedCopy: string|undefined;
+const privacyStatus: PrivacyStatus = {mode:flag('privacy-maintenance')?'maintenance':flag('privacy-lock')?'locked':'normal',model:modelChoice as PrivacyStatus['model'],state:modelChoice==='large'?'unavailable':'disabled'};
+if (modelChoice==='large') {
+  try {localPrivacyModel=await LocalPrivacyModel.load(homeDir());privacyStatus.state='ready';console.log('Local privacy model '+MODEL_VERSION+' verified and ready.');}
+  catch {console.error('Local privacy model unavailable. Protected text sharing is withheld.');}
+}
+const sanitize = async (text:string) => {
+  if(privacyStatus.model==='off')return text;
+  if(!localPrivacyModel)throw Error('Privacy model unavailable');
+  return localPrivacyModel.redact(text);
+};
 let privacyLock: PrivacyLock | undefined;
 let protectedMaintenance: ProtectedMaintenance | undefined;
 if (flag('privacy-maintenance')) {
@@ -138,7 +162,11 @@ if (flag('privacy-maintenance')) {
   } catch { console.error('Invalid local maintenance configuration; no connection was started.'); process.exit(2); }
 }
 if (flag('privacy-lock') || protectedMaintenance) {
-  try { privacyLock = new PrivacyLock(arg('privacy-share') ? await loadReviewedCopy(arg('privacy-share')!) : undefined); }
+  try {
+    reviewedCopy=arg('privacy-share') ? await loadReviewedCopy(arg('privacy-share')!) : undefined;
+    const copy=reviewedCopy!==undefined ? await sanitize(reviewedCopy).catch(()=>undefined) : undefined;
+    privacyLock = new PrivacyLock(copy);
+  }
   catch { console.error('Could not load reviewed copy; no connection was started.'); process.exit(2); }
   console.log(protectedMaintenance ? 'Protected maintenance: metadata and locally approved fixed tasks only.' : 'Private mode: all host access blocked. Only an explicitly reviewed local copy may be read.');
 }
@@ -256,13 +284,39 @@ const approveLocally: LocalApproval = async (message, challenge, signal) => {
     return response === challenge && !prompt.signal?.aborted && !signal.aborted;
   } finally { prompt.close(); approvalOpen = false; resumeLogs(); if (!shuttingDown) armShortcuts(); }
 };
-const approvedCommand = flag('approve-commands') ? new ApprovedCommand(approveLocally, approveLocally) : undefined;
+const approvedCommand = flag('approve-commands') ? new ApprovedCommand(approveLocally, approveLocally, sanitize) : undefined;
+const canChangeModel=!!privacyLock&&!!process.stdin.isTTY&&!!process.stdout.isTTY&&!connection.nonInteractive&&!explicitModel;
+privacyStatus.canChange=canChangeModel;
+let modelChangeOpen=false;
+async function changePrivacyModel(choice:ModelChoice,signal:AbortSignal):Promise<'applied'|'denied'|'failed'> {
+  if(!canChangeModel||modelChangeOpen||settingsOpen||shuttingDown||signal.aborted)return 'denied';
+  modelChangeOpen=true;
+  try {
+    const {randomBytes}=await import('node:crypto');
+    const message=choice==='large'?'개인정보 탐지 모델 사용 · Newmean Large를 설치하고 검증합니다.':'개인정보 탐지 모델 사용 안 함 · 앞으로 공유되는 출력에는 자동 AI 마스킹이 적용되지 않습니다. 기존 접근 차단은 유지됩니다.';
+    if(!await approveLocally(message,randomBytes(5).toString('hex'),signal)||signal.aborted)return 'denied';
+    await saveModelChoice(homeDir(),choice);
+    privacyLock!.replaceReviewedCopy(undefined);
+    const previous=localPrivacyModel;
+    localPrivacyModel=undefined;
+    privacyStatus.model=choice;
+    privacyStatus.state=choice==='large'?'unavailable':'disabled';
+    await previous?.close().catch(()=>{});
+    if(choice==='large'){
+      try{localPrivacyModel=await LocalPrivacyModel.load(homeDir());privacyStatus.state='ready';}
+      catch{return 'failed';}
+    }
+    if(reviewedCopy!==undefined)privacyLock!.replaceReviewedCopy(await sanitize(reviewedCopy).catch(()=>undefined));
+    return 'applied';
+  }catch{return 'failed';}
+  finally{modelChangeOpen=false;}
+}
 
 function start(c: DeviceCredentials): void {
   activeCredentials = c;
   const next: WsClient = new WsClient({
     relayUrl: c.relayUrl, token: c.deviceToken, deviceId: c.deviceId, name: c.name,
-    agentVersion: AGENT_VERSION, coreVersion: CORE_VERSION, tools, callTool, log, privacyLock, protectedMaintenance, approvedCommand,
+    agentVersion: AGENT_VERSION, coreVersion: CORE_VERSION, tools, callTool, log, privacyLock, protectedMaintenance, approvedCommand, privacyStatus, changePrivacyModel:canChangeModel?changePrivacyModel:undefined,
     onConnected: () => { if (!pluginSetupStarted) setImmediate(startPluginSetup); },
     onUnauthorized: async (code) => {
       if (shuttingDown || client !== next) return true;
@@ -282,7 +336,7 @@ function start(c: DeviceCredentials): void {
 }
 
 async function openSettings(): Promise<void> {
-  if (settingsOpen || shuttingDown) return;
+  if (settingsOpen || shuttingDown || modelChangeOpen) return;
   if (!client.pauseForSettings()) { log('info', 'Tools are still running. Press M again when idle; no work was interrupted.'); return; }
   const paused = client;
   settingsOpen = true;
@@ -347,6 +401,7 @@ function shutdown(reason: string): void {
     import('./plugins/host.js').then(({ stopAllPlugins }) => stopAllPlugins()),
     closeCommandSessions(),
     activity.close(),
+    localPrivacyModel?.close(),
   ]).finally(() => { clearTimeout(timer); setTimeout(exit, 50); });
 }
 process.on('SIGINT', () => shutdown('SIGINT'));

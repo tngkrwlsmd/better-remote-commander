@@ -13,7 +13,7 @@ const reject = (code: string, message: string) => failure(new AgentError(code,me
  * agent account's privileges; users must review possible side effects and external transfers.
  */
 export class ApprovedCommand {
-  constructor(private readonly approve: LocalApproval, private readonly reviewOutput?: LocalApproval) {}
+  constructor(private readonly approve: LocalApproval, private readonly reviewOutput?: LocalApproval, private readonly sanitize?: (text:string)=>Promise<string>) {}
   async call(raw: Record<string,unknown>, invoke: Invoke, signal: AbortSignal): Promise<ToolResult> {
     const allowed = ['action','command','program','argv','cwd','shell','timeout_ms','maxOutputChars'];
     if (Object.keys(raw).some(k=>!allowed.includes(k)) || (raw.action!==undefined && raw.action!=='run') ||
@@ -50,6 +50,11 @@ export class ApprovedCommand {
       const reviewed = typeof data?.stdout==='string' || typeof data?.stderr==='string'
         ? {stdout:typeof data?.stdout==='string'?data.stdout:'',stderr:typeof data?.stderr==='string'?data.stderr:''}
         : {text: (output?.content ?? []).filter(item=>item.type==='text').map(item=>item.text).join('\n')};
+      if (this.sanitize) {
+        try { for (const key of Object.keys(reviewed) as (keyof typeof reviewed)[]) {
+          const value = reviewed[key]; if(typeof value==='string') Object.assign(reviewed,{[key]:await this.sanitize(value)});
+        } } catch { return result({...summary,outputWithheld:true,privacyAnalysisFailed:true},!summary.success); }
+      }
       const preview=plain(reviewed);
       if(this.reviewOutput&&preview.length<=24000&&Object.values(reviewed).some(Boolean)&&!signal.aborted) {
         try {

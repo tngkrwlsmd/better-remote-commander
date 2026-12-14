@@ -31,8 +31,13 @@ export async function loadReviewedCopy(file: string): Promise<string> {
 }
 
 export class PrivacyLock {
-  constructor(private readonly reviewedCopy?: string) {
+  constructor(private reviewedCopy?: string) {
     if (reviewedCopy !== undefined && Buffer.byteLength(reviewedCopy) > MAX_BYTES) throw new Error('Reviewed copy exceeds 64 KiB.');
+  }
+  /** Local-only update, while the transport is paused and no tool is running. */
+  replaceReviewedCopy(copy?: string) {
+    if(copy!==undefined&&Buffer.byteLength(copy)>MAX_BYTES)throw Error('Reviewed copy exceeds 64 KiB.');
+    this.reviewedCopy=copy;
   }
   // Do not forward arguments, paths, or unknown tool names to ordinary dispatch.
   call(name: string, args: Record<string, unknown>, id?: string): ToolResult {

@@ -2,6 +2,7 @@ packages:
   - 'packages/*'
   - 'deploy/arc-gateway'
 allowBuilds:
+  protobufjs: false
   puppeteer: false
   sharp: true
 overrides:

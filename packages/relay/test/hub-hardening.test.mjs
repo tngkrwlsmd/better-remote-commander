@@ -68,3 +68,25 @@ test('per-device and backpressure limits reject without dispatching',async()=>{
   const hub2=new DeviceHub('t',()=>{});const s2=online(hub2);s2.bufferedAmount=9*1024*1024;
   const before=s2.sent.length;await assert.rejects(hub2.call('d1','echo',{}),/RELAY_BACKPRESSURE/);assert.equal(s2.sent.length,before);hub2.close();
 });
+test('privacy settings are targeted to the owning device and only confirmed agent status updates the display',()=>{
+  const hub=new DeviceHub('t',()=>{});
+  try{
+    const a=new FakeSocket();hub.attach(a,'owner-a');
+    const b=new FakeSocket();hub.attach(b,'owner-b');
+    for(const [s,id] of [[a,'a'],[b,'b']]){
+      const h=hello(id);h.device.privacy={mode:'maintenance',model:'off',state:'disabled',canChange:true};s.frame(h);
+    }
+    assert.equal(hub.requestPrivacy('a','owner-b','large'),false);
+    assert.equal(hub.requestPrivacy('a','owner-a','large'),true);
+    assert.equal(hub.requestPrivacy('a','owner-a','off'),false);
+    const request=a.last('privacy_request');
+    assert.equal(b.last('privacy_request'),undefined);
+    assert.equal(hub.get('a').info.privacy.model,'off');
+    a.frame({type:'privacy_result',id:request.id,outcome:'applied',privacy:{mode:'maintenance',model:'large',state:'ready',canChange:true}});
+    assert.equal(hub.get('a').info.privacy.model,'large');
+    assert.equal(hub.get('b').info.privacy.model,'off');
+    assert.equal(hub.get('a').privacyRequest,undefined);
+    assert.equal(hub.get('a').privacyOutcome,'applied');
+    assert.equal(hub.pendingCount(),0);
+  }finally{hub.close();}
+});

@@ -6,7 +6,7 @@ import { releasePending } from 'brc-shared/relay-transport';
 import type WebSocket from 'ws';
 import { randomUUID } from 'node:crypto';
 import {
-  DEFAULTS, BRC_PROTOCOL_VERSION, parseMessage, sanitizePluginSummary,
+  DEFAULTS, BRC_PROTOCOL_VERSION, parseMessage, sanitizePluginSummary, sanitizePrivacyStatus,
   type AgentMessage, type RelayMessage, type CallMessage, type DeviceInfo, type ToolDefinition, type ToolResult,
   type PluginAdminMessage, type PluginStatusSummary,
 } from 'brc-shared';
@@ -21,6 +21,8 @@ export interface ConnectedDevice {
   /** Latest `plugins` report; undefined = agent never reported (too old for plugin admin). */
   plugins?: PluginStatusSummary[];
   pluginsAt?: number;
+  privacyRequest?: {id:string;model: "off"|"large";until:number};
+  privacyOutcome?: "applied"|"denied"|"failed"|"timeout";
 }
 
 export interface PluginAdminOutcome { ok: boolean; error?: string; plugin?: PluginStatusSummary }
@@ -60,7 +62,7 @@ export class DeviceHub {
 
   beginDrain(): void { this.draining = true; }
   resume(): void { if (!this.closed) this.draining = false; }
-  pendingCount(): number { return this.pending.size + this.adminPending.size; }
+  pendingCount(): number { return this.pending.size + this.adminPending.size + [...this.devices.values()].filter(d=>d.privacyRequest&&d.privacyRequest.until>Date.now()).length; }
 
   /** Query only active-job counts from connected agents. Unknown is never treated as idle. */
   async deploymentCheck(): Promise<{ready:boolean; pending:number; activeJobs:number; unknownDevices:number}> {
@@ -141,7 +143,7 @@ export class DeviceHub {
           this.log('info', `device ${deviceId} reconnected; closing stale socket`);
           prev.socket.terminate();
         }
-        this.devices.set(deviceId, { info: msg.device, tools: msg.tools, ownerId, connectedAt: Date.now(), lastSeen: Date.now(), socket });
+        this.devices.set(deviceId, { info: {...msg.device,privacy:sanitizePrivacyStatus(msg.device.privacy)}, tools: msg.tools, ownerId, connectedAt: Date.now(), lastSeen: Date.now(), socket });
         this.sendTo(socket, { type: 'welcome', protocol: BRC_PROTOCOL_VERSION, relayVersion: this.relayVersion, serverTime: Date.now() });
         this.log('info', `device online: ${msg.device.name} [${deviceId}] ${msg.device.platform} tools=${msg.tools.length}`);
         try { this.onHello?.(msg.device, msg.tools); } catch (e) { this.log('warn', `onHello failed: ${e instanceof Error ? e.message : String(e)}`); }
@@ -156,6 +158,15 @@ export class DeviceHub {
       dev.lastSeen = Date.now();
 
       if (msg.type === 'pong') return;
+      if (msg.type === 'privacy_result') {
+        const privacy=sanitizePrivacyStatus(msg.privacy);
+        if(!privacy||(msg.outcome!=='applied'&&msg.outcome!=='denied'&&msg.outcome!=='failed'))return;
+        dev.info.privacy=privacy; // authenticated live socket may report a completed local change after reconnect
+        if(dev.privacyRequest?.id!==msg.id)return;
+        dev.privacyOutcome=msg.outcome;
+        dev.privacyRequest=undefined;
+        return;
+      }
       if (msg.type === 'result') {
         const p = this.pending.get(msg.id);
         if (!p || p.socket !== socket) return;
@@ -269,6 +280,18 @@ export class DeviceHub {
     });
   }
 
+  /** Only the authenticated owner dashboard calls this; never an MCP tool. */
+  requestPrivacy(deviceId:string,ownerId:string,model:'large'|'off'):boolean {
+    const dev=this.devices.get(deviceId);
+    if(this.draining||!dev||dev.ownerId!==ownerId||!dev.info.privacy?.canChange||dev.info.privacy.mode==='normal'||
+      dev.socket.readyState!==dev.socket.OPEN||dev.socket.bufferedAmount>8*1024*1024||
+      (dev.privacyRequest&&dev.privacyRequest.until>Date.now())||(model!=='large'&&model!=='off'))return false;
+    const id=randomUUID();
+    dev.privacyRequest={id,model,until:Date.now()+360000};
+    dev.privacyOutcome=undefined;
+    try{dev.socket.send(JSON.stringify({type:'privacy_request',id,model}));return true;}
+    catch{dev.privacyRequest=undefined;dev.privacyOutcome='failed';return false;}
+  }
   /** Latest plugin report of an online device (undefined when offline or never reported). */
   plugins(deviceId: string): PluginStatusSummary[] | undefined {
     return this.devices.get(deviceId)?.plugins;

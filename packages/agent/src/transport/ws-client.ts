@@ -7,7 +7,7 @@ import WebSocket from 'ws';
 import os from 'node:os';
 import {
   DEFAULTS, BRC_PROTOCOL_VERSION, parseMessage,
-  type AgentMessage, type RelayMessage, type CallMessage, type DeviceInfo, type ToolDefinition, type ToolResult,
+  type AgentMessage, type RelayMessage, type CallMessage, type DeviceInfo, type PrivacyStatus, type ToolDefinition, type ToolResult,
 } from 'brc-shared';
 import { withCallContext } from '../context.js';
 import { AgentError, failure } from '../runtime/errors.js';
@@ -39,6 +39,8 @@ export interface WsClientOptions {
   /** Max calls waiting for a slot before BUSY is returned (default 32). */
   queueLimit?: number;
   privacyLock?: PrivacyLock;
+  privacyStatus?: PrivacyStatus;
+  changePrivacyModel?: (model:PrivacyStatus["model"],signal:AbortSignal)=>Promise<"applied"|"denied"|"failed">;
   protectedMaintenance?: ProtectedMaintenance;
   approvedCommand?: ApprovedCommand;
 }
@@ -56,6 +58,7 @@ export class WsClient {
   /** Abort controllers of calls in flight, so a relay 'cancel' can stop work that has not started or can honour the signal. */
   private readonly inflight = new Map<string, AbortController>();
   private settingsPaused = false;
+  private privacyChange?:AbortController;
   private callsInFlight = 0;
   private lastUnauthorized = false;
   private unauthorizedCount = 0;
@@ -88,7 +91,7 @@ export class WsClient {
   }
 
   /** Pause only when idle, so opening local settings never cancels an in-flight tool call. */
-  pauseForSettings(): boolean { if (this.callsInFlight > 0) return false; this.settingsPaused = true; return true; }
+  pauseForSettings(): boolean { if (this.settingsPaused || this.callsInFlight > 0) return false; this.settingsPaused = true; return true; }
   resumeAfterSettings(): void { this.settingsPaused = false; }
 
   start(): void { this.stopped = false; if (!this.opts.privacyLock) this.plugins.start(); this.connect(); }
@@ -98,6 +101,7 @@ export class WsClient {
     this.welcomed = false;
     this.plugins.stop();
     this.scheduler.cancelAll('Agent stopping.');
+    this.privacyChange?.abort();
     this.clearPongTimer();
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
@@ -137,6 +141,7 @@ export class WsClient {
       this.clearPongTimer();
       this.ws = null;
       this.welcomed = false;
+      this.privacyChange?.abort();
       this.scheduler.cancelQueued('Relay disconnected before this call started.'); // results could not be delivered anyway
       if (this.stopped) return;
       if (code === 4401 || code === 4403 || code === 4410 || this.lastUnauthorized) {
@@ -188,6 +193,22 @@ export class WsClient {
         return;
       case 'call':
         return this.handleCall(msg);
+      case 'privacy_request': {
+        const status=this.opts.privacyStatus;
+        if(!status||typeof msg.id!=='string'||msg.id.length>80)return;
+        if(!this.opts.privacyLock||!this.opts.changePrivacyModel||!status.canChange||
+            (msg.model!=='large'&&msg.model!=='off')||!this.pauseForSettings()){
+          this.send({type:'privacy_result',id:msg.id,outcome:'denied',privacy:status});return;
+        }
+        const controller=new AbortController();
+        this.privacyChange=controller;
+        let outcome:'applied'|'denied'|'failed'='failed';
+        try{outcome=await this.opts.changePrivacyModel(msg.model,controller.signal);}
+        catch{/* fail closed in the local handler */}
+        finally{this.privacyChange=undefined;this.resumeAfterSettings();}
+        this.send({type:'privacy_result',id:msg.id,outcome,privacy:status});
+        return;
+      }
       case 'plugin_admin':
         if (this.opts.privacyLock) {
           this.send({ type: 'plugin_admin_result', id: msg.id, ok: false, error: 'PRIVACY_LOCKED' });
@@ -284,6 +305,7 @@ export class WsClient {
     return {
       deviceId: this.opts.deviceId, name: this.opts.name, platform: reportedPlatform(), arch: process.arch,
       hostname: os.hostname(), agentVersion: this.opts.agentVersion, coreVersion: this.opts.coreVersion,
+      privacy: this.opts.privacyStatus,
     };
   }
 
