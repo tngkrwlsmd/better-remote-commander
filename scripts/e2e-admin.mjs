@@ -61,7 +61,7 @@ step('rename device', /Eraydin-PC \(renamed\)/.test(html));
 await post('/brc/device', { csrf, device_id: deviceId, action: 'rename', name: 'Eraydin-PC' }, cookie);
 
 html = await (await fetch(`${base}/auth/clients`, { headers: { cookie } })).text();
-step('DCR client appears in admin', /brc-test/.test(html) && /https:\/\/x\/cb/.test(html));
+step('DCR client appears in admin', /admin-test/.test(html) && /https:\/\/x\/cb/.test(html));
 await post('/auth/clients/delete', { csrf, client_id: reg.client_id }, cookie);
 
 let last;

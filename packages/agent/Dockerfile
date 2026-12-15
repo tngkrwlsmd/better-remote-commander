@@ -4,9 +4,13 @@
 FROM node:24-bookworm-slim AS build
 RUN corepack enable
 WORKDIR /app
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 PUPPETEER_SKIP_DOWNLOAD=true
+COPY patches/ patches/
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/tsconfig.json packages/shared/
 COPY packages/agent/package.json packages/agent/tsconfig.json packages/agent/
+COPY packages/relay/package.json packages/relay/
+COPY deploy/arc-gateway/package.json deploy/arc-gateway/
 RUN pnpm install --frozen-lockfile --filter brc-agent... --config.confirmModulesPurge=false
 COPY packages/shared/src packages/shared/src
 COPY packages/agent/src packages/agent/src

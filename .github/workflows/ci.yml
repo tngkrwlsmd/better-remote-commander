@@ -72,3 +72,15 @@ jobs:
           docker run -d --name relay -p 127.0.0.1:3000:3000 -e PUBLIC_URL=http://localhost:3000 -e BRC_ADMIN_PASSWORD="$(openssl rand -hex 20)" -e BRC_SESSION_SECRET="$(openssl rand -hex 32)" brc/relay:ci
           curl --fail --retry 15 --retry-delay 2 --retry-connrefused http://127.0.0.1:3000/health
           curl -fsS http://127.0.0.1:3000/.well-known/oauth-authorization-server | grep -q authorization_endpoint
+          docker tag brc/relay:ci "brc-relay-local:git-${GITHUB_SHA:0:12}"
+          docker save "brc-relay-local:git-${GITHUB_SHA:0:12}" | gzip -1 > brc-relay.tar.gz
+          sha256sum brc-relay.tar.gz > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: brc-relay-Linux-x64
+          path: |
+            brc-relay.tar.gz
+            SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

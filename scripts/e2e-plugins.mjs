@@ -20,7 +20,7 @@ const pluginBlock = (html, id) => { const i = html.indexOf(`data-plugin="${id}"`
 let r = await post('/auth/login', { username: user, password: pass, returnTo: '/brc' });
 const cookie = (r.headers.get('set-cookie') ?? '').split(';')[0];
 let html = await page('/brc', cookie);
-// The marketplace page always carries a form (custom install), so the token is always there.
+// Use the same device form as the owner dashboard.
 const csrf = html.match(/name="csrf" value="([^"]+)"/)?.[1];
 const deviceId = html.match(/name="device_id" value="([^"]+)"/)?.[1];
 step('admin page has Plugins section + csrf token', !!csrf && !!deviceId && /id="plugins"/.test(html), `device=${deviceId}`);
