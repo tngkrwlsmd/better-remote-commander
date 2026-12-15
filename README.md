@@ -1,5 +1,7 @@
 # Better Remote Commander
 
+[GitHub 개발·빌드·운영 안내 (한국어)](docs/development.ko.md)
+
 Self-hosted remote control of your own computers from **Claude** and **ChatGPT**.
 Files, terminal and processes on any machine you pair — through a relay **you** host, on **your** domain.
 
