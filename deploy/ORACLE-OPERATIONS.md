@@ -73,3 +73,7 @@ python3 deploy/deploy-platform.py arc <검증한_리비전>
 - 기존 기기 등록 해제는 지원 클라이언트의 로컬 정리 완료 확인 후 확정합니다. 강제 등록 해제는 별도의 승인 및 확인 절차가 필요합니다.
 
 개발·검증 결과는 [한국어 개발 안내](../docs/development.ko.md)에 따라 관리합니다.
+
+### ARC 네트워크 격리
+
+신규 설치 예제는 독립 Docker 브리지 네트워크와 호스트 루프백 포트 게시를 사용합니다. 기존 호스트 네트워크 설치는 검증된 이미지로 `python3 deploy/deploy-platform.py arc <revision> --arc-bridge` 사전 검사를 수행한 뒤 승인된 유지보수 시 `--apply`를 추가해 전환합니다. 이전 설정과 이미지는 배포 복구용으로 보존합니다. 기존 외부 URL은 변경하지 않습니다.

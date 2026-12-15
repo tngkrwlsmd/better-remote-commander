@@ -134,9 +134,9 @@ jobs:
           tag="arc-relay-local:git-${GITHUB_SHA:0:12}"
           docker build -f deploy/arc-gateway/Dockerfile --build-arg SOURCE_REVISION="$GITHUB_SHA" --build-arg SOURCE_TREE="$(git rev-parse HEAD^{tree})" -t "$tag" .
           trap 'docker rm -fv arc-ci >/dev/null 2>&1 || true' EXIT
-          docker run -d --name arc-ci --network host --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 \
+          docker run -d --name arc-ci -p 127.0.0.1:18889:18889 --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 \
             --tmpfs /run/arc-status:rw,nosuid,nodev,noexec,uid=100,gid=101,mode=0700 \
-            -e ARC_AUTH_SOCKET=/run/arc-auth/missing.sock -e ARC_PUBLIC_ORIGIN=https://arc.example.invalid -e ARC_RELAY_PORT=18889 "$tag"
+            -e ARC_AUTH_SOCKET=/run/arc-auth/missing.sock -e ARC_PUBLIC_ORIGIN=https://arc.example.invalid -e ARC_RELAY_PORT=18889 -e ARC_RELAY_BIND=0.0.0.0 "$tag"
           for attempt in {1..30}; do
             if curl -fsS --max-time 3 http://127.0.0.1:18889/health; then break; fi
             if [ "$(docker inspect -f '{{.State.Running}}' arc-ci)" != true ] || [ "$attempt" = 30 ]; then
