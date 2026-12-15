@@ -1,146 +1,117 @@
-# Better Remote Commander (BRC) architecture
+# BRC 시스템 구성
 
-## Components
-1. **Agent** (`packages/agent`, npm `brc-agent`) — runs on the machine to control. Tool core vendored from
-   Desktop Commander (MIT): files, terminal, processes, search, edit. Our transport: outbound WebSocket, device pairing,
-   credential persistence in `$BRC_HOME` (default `~/.brc`).
-2. **Relay** (`packages/relay`, npm `brc-relay`) — self-hosted server (Express + MCP SDK). Doors:
-   - `/mcp` — MCP Streamable HTTP, bearer-protected (Claude connector, ChatGPT remote MCP)
-   - `/.well-known/*`, `/authorize`, `/token`, `/register`, `/revoke` — OAuth 2.0/2.1-compatible flow (S256 PKCE, dynamic client registration)
-   - `/device/start|poll|verify|approve` — device pairing; `/auth/*`, `/` — browser pages
-   - `/ws` — agent socket (device token)
-3. **Shared** (`packages/shared`) — wire protocol + types used by both.
-4. **Store** — `node:sqlite` (`BRC_DB`). Postgres is a possible later addition, not required.
+## 구성요소
 
-## Flow
-Client -> relay (`/mcp`) -> OAuth bearer -> device router -> agent (WS) -> tool -> result back. Audit row per call.
+| 구성요소 | 역할 |
+| --- | --- |
+| 에이전트 (`packages/agent`, brc-agent) | 관리 대상 기기에서 실행합니다. Desktop Commander(MIT) 기반 도구 코어와 외부 방향 WebSocket, 기기 등록, 로컬 연결 정보 저장 기능을 제공합니다. 상태 경로는 `BRC_HOME`(기본 ~/.brc)입니다. |
+| 릴레이 (`packages/relay`, brc-relay) | Express와 MCP SDK를 사용해 인증, 기기 라우팅, 웹 관리를 처리합니다. |
+| 공통 모듈 (`packages/shared`) | 두 프로그램이 사용하는 통신 규약과 자료형입니다. |
+| 저장소 | Node.js의 node:sqlite를 사용합니다. 경로는 `BRC_DB`입니다. 단일 릴레이 운영에는 별도 DB 서버가 필요하지 않습니다. |
 
-## Parallel coding
+```mermaid
+flowchart LR
+    C["AI 클라이언트"] -->|HTTPS · OAuth Bearer · /mcp| R["릴레이: Express / MCP SDK"]
+    A["에이전트"] -->|WSS /ws · 기기 토큰| R
+    R -->|대상별 요청| A
+    A -->|결과| R
+    R <-->|등록·인증·감사| D[("SQLite")]
+    A --> O["대상 기기의 운영체제"]
+```
 
-The host assigns independent tasks. Use `worktrees` with `action: "create"` to put each editing worker on a separate branch and checkout on the target device. Supply `path`, `destination`, `branch`, and optionally `base` (default `HEAD`). Use an unused absolute destination outside existing worktrees within the agent's allowed directories. The coordinator reviews Git diffs and reruns checks after integrating changes. Worktree creation requires Git 2.36 or newer and skips checkout hooks, configured smudge/process filters, and network fetches.
+## 릴레이 경로
 
-## Deployment modes (same image, config only)
-| Profile | Relay runs | Public URL | Agent link |
-|---------|-----------|------------|------------|
-| `local` | your PC, Docker | http://localhost:PORT (dev only) | ws://localhost |
-| `tunnel` + `cloudflare` / `ngrok` | your PC, Docker | Cloudflare Tunnel hostname / static ngrok domain | ws://localhost or wss://public |
-| `cloud` | VPS, Docker + Caddy | your domain, auto TLS | wss://public |
-Agents anywhere connect outbound only; several agents per relay; `deviceId` selects the target.
+- `/mcp`: 인증된 MCP Streamable HTTP 요청.
+- `/.well-known/*`, `/authorize`, `/token`, `/register`, `/revoke`: OAuth 2.0/2.1 호환 흐름, S256 PKCE, 동적 클라이언트 등록.
+- `/device/start`, `/device/poll`, `/device/verify`, `/device/approve`: 기기 등록.
+- `/auth/*`, `/`, `/admin`: 웹 로그인·동의·관리 화면.
+- `/ws`: 기기 토큰으로 인증하는 에이전트 연결.
 
-## Key config
-- `PUBLIC_URL` — drives OAuth issuer, redirect validation, pairing URLs. Must be the exact public origin.
-- `TRUST_PROXY=true` behind Caddy/ngrok/Cloudflare. `PORT`, `HOST`, `BRC_DB`, `LOG_LEVEL`
-- `BRC_ADMIN_USER` / `BRC_ADMIN_PASSWORD` (single-user v1), `BRC_SESSION_SECRET`
-- Agent: `BRC_RELAY`, `BRC_NAME`, `BRC_HOME`, `BRC_DEBUG`; `--logout`, `--no-browser`
+## 명령 및 등록 흐름
 
-## Agent <-> relay protocol (WebSocket, JSON frames)
-- Agent connects `wss://PUBLIC_URL/ws` with `Authorization: Bearer <device token>`
-- `hello` {deviceId, name, os, version, tools[]}  agent -> relay on connect
-- `call`  {id, tool, args}                        relay -> agent
-- `result`{id, ok, content | error}               agent -> relay
-- `ping`/`pong` every 20 s; relay marks device offline after 2 missed
-- Multiple devices per user; client picks via `deviceId` arg (as upstream)
-- Plugin additions (still protocol v1; old agents never send `plugins`, so the relay treats them as "no plugin support"
-  and never sends them `plugin_admin`; old relays ignore unknown agent frames):
-  - `plugins` {plugins: PluginStatusSummary[]}             agent -> relay, after `welcome` and (debounced 250 ms) on every plugin state change.
-    Summaries are secret-free (env *names* only). Relay keeps the latest list per device in memory and the last-known copy in sqlite (`device_plugins`).
-  - `plugin_admin` {id, action, pluginId?, plugin?, env?, unsetEnv?}  relay -> agent; action = install | enable | disable | remove | set_env | refresh.
-    `install` carries a full PluginDefinition (npm/pypi exact versions, command, https remote) plus initial env; `set_env` merges `env` and drops `unsetEnv`;
-    `refresh` re-sends `plugins` (with pluginId: also re-reads that plugin's tool list). Only sent for authenticated, CSRF-checked /admin actions.
-  - `plugin_admin_result` {id, ok, error?, plugin?}        agent -> relay. The agent re-validates every definition (shared `validatePluginDefinition`);
-    `BRC_PLUGIN_REMOTE_ADMIN=0` on the device refuses all remote changes.
+```mermaid
+sequenceDiagram
+    participant A as 에이전트
+    participant R as 릴레이
+    participant U as 사용자
+    participant C as AI 클라이언트
+    A->>R: HTTPS POST /device/start
+    R-->>A: 등록 코드
+    U->>R: 로그인 후 등록 승인
+    A->>R: HTTPS POST /device/poll
+    R-->>A: 기기 토큰
+    A->>R: WSS /ws (기기 토큰)
+    C->>R: HTTPS OAuth 인증 및 접근 동의
+    R-->>C: 접근 토큰
+    C->>R: POST /mcp (Bearer)
+    R->>R: 토큰·권한·기기 상태 검사
+    R->>A: call (id, tool, args)
+    A->>A: 로컬 권한 및 도구 정책 검사
+    A-->>R: result
+    R->>R: 감사 기록
+    R-->>C: MCP 결과
+```
 
-## Security
-- Agent never listens on a port; all connections outbound
-- Device tokens revocable from relay dashboard; refresh via OAuth
-- Blocked-commands list + allowedDirectories enforced on the agent side
-- Audit log of every call (tool, args hash, device, timestamp) in store
+에이전트는 토큰을 로컬 `device.json`에 보관합니다. 서버는 기기 토큰과 OAuth 토큰을 해시로 저장합니다. OAuth 메타데이터, RFC 9207의 `iss`, 요청된 MCP `resource`를 검증하며 갱신 토큰은 사용 시 교체합니다. 기기 일시 중지와 클라이언트 폐기는 관리 화면에서 처리합니다. 현재 도구 목록은 [README](../README.md#ai가-사용할-수-있는-도구)를 참고하세요.
 
+## 병렬 개발
 
-## Phase 1 status (done)
-- shared: wire protocol v1 (hello/welcome/call/result/ping/pong/error), DEFAULTS
-- agent: dispatcher (24 tools, ported from upstream switch), WsClient with backoff reconnect + pong watchdog, CLI (--relay --token --name --device-id --debug)
-- relay: Fastify + @fastify/websocket, DeviceHub (call/result matching, heartbeat, stale-socket replacement), /health, /ws, /debug/devices, /debug/tools, /debug/call
-- agent uses ~/.brc (BRC_HOME) - never touches Desktop Commander's ~/.claude-server-commander
-- upstream telemetry hard-off unless BRC_UPSTREAM_TELEMETRY=1
-- smoke test: read_file 8 ms, start_process 579 ms via relay; agent survives relay restart
+`worktrees`의 `action: "create"`로 편집 작업마다 독립 브랜치와 작업 디렉터리를 생성할 수 있습니다. `path`, `destination`, `branch`, 선택적 `base`(기본 HEAD)를 지정합니다. 대상은 허용 디렉터리 안의 사용하지 않는 절대 경로여야 합니다. Git 2.36 이상이 필요하며 체크아웃 훅, smudge/process 필터, 네트워크 fetch는 실행하지 않습니다. 변경 통합 전 Git diff를 검토하고 통합 뒤 검사를 다시 수행합니다. 검증된 변경을 기본 브랜치에 반영한 다음 해당 작업의 임시 브랜치와 작업 트리를 정리합니다.
 
-### Run locally
-    $env:PORT=3210; $env:BRC_DEVICE_TOKEN='dev-device-token'; $env:BRC_ADMIN_TOKEN='dev-admin-token'
-    node packages/relay/dist/cli.js
-    node packages/agent/dist/cli.js --relay http://localhost:3210 --token dev-device-token --name MyPC --device-id mypc
-    curl -H "Authorization: Bearer dev-admin-token" -X POST http://localhost:3210/debug/call -H "content-type: application/json" -d '{"tool":"list_sessions","args":{}}'
+## 배포 방식
 
+| 프로필 | 실행 위치 | 외부 주소 | 에이전트 연결 |
+| --- | --- | --- | --- |
+| `local` | 개인 PC Docker | http://localhost:PORT (시험 전용) | ws://localhost |
+| `tunnel` + `cloudflare` 또는 `ngrok` | 개인 PC Docker 및 터널 | 터널의 HTTPS 도메인 | wss://공개주소 또는 로컬 ws |
+| `cloud` | VPS Docker 및 Caddy | 사용자 도메인, 자동 TLS | wss://공개주소 |
 
-## Phase 2 status (done)
-- relay moved to Express (MCP SDK `mcpAuthRouter` is Express-native); `ws` handles the /ws upgrade
-- store: node:sqlite (`BRC_DB`, default data/relay.sqlite) - users, oauth_clients, auth_codes, tokens (hashed), devices (hashed token, paused), device_codes, audit
-- OAuth 2.0: PKCE S256, dynamic client registration, consent page, refresh rotation, revocation, `.well-known/oauth-authorization-server` + `oauth-protected-resource/mcp`
-- browser pages: /auth/login, /auth/consent, /device/verify, /device/approve, / (device list). Signed-cookie sessions (`BRC_SESSION_SECRET`)
-- device pairing: POST /device/start -> code; owner approves in browser; POST /device/poll -> device token. Agent stores it in `$BRC_HOME/device.json` (0600), re-pairs automatically on 401
-- /mcp: stateless Streamable HTTP, bearer-protected. Current tools are `list_devices` and the nine coding tools documented in the [README](../README.md#tools-available-to-the-ai). The relay filters device advertisements and rejects all other MCP calls. Tools accept `deviceId`; one online device is selected automatically.
-- single-user v1: admin user from `BRC_ADMIN_USER` (default admin) / `BRC_ADMIN_PASSWORD` (required)
-- e2e: `node scripts/e2e-oauth.mjs <url> <user> <pass>` - 14/14 checks pass (discovery, DCR, PKCE, login, consent, token, initialize, tools/list, list_devices, start_process on device, 401 on bad token, refresh rotation)
+모든 에이전트는 외부로만 연결합니다. 여러 기기가 등록된 경우 `deviceId`로 대상을 지정합니다. 실제 운영 구성은 환경별 설정에 따라 다릅니다.
 
-### Run locally (Phase 2)
-    $env:PORT=3210; $env:PUBLIC_URL='http://localhost:3210'; $env:BRC_ADMIN_PASSWORD='...'; $env:BRC_SESSION_SECRET='...'
-    node packages/relay/dist/cli.js
-    node packages/agent/dist/cli.js --relay http://localhost:3210 --name MyPC     # prints pairing code, opens browser
-    # Claude: Settings -> Connectors -> add  <PUBLIC_URL>/mcp  -> sign in -> Allow
+## 주요 설정
 
-## Phase 3 status (done)
-- images: packages/relay/Dockerfile (node:24-alpine, 263 MB, non-root, HEALTHCHECK) and packages/agent/Dockerfile (node:24-bookworm-slim + bash/git/curl, for Linux servers)
-- docker-compose.yml profiles: `local` (relay on 127.0.0.1:PORT), `tunnel` + `cloudflare` (cloudflared sidecar, TUNNEL_TOKEN) or `tunnel` + `ngrok` (static NGROK_DOMAIN), `cloud` (relay + Caddy auto-TLS on DOMAIN)
-- deploy/Caddyfile, .env.example, .dockerignore, scripts/tunnel-ngrok.{sh,ps1} for a quick random-URL dev tunnel
-- verified: local profile 14/14 e2e; device tokens persist in `relay-data` volume across `compose down/up`; Windows host agent + Linux container agent on one relay; multi-device routing (`scripts/e2e-multidevice.mjs`)
-- compose gotcha: profile-specific `${VAR:?}` breaks every profile (compose interpolates all services) -> use `${VAR:-}` defaults
+- `PUBLIC_URL`: OAuth 발급자, 리다이렉트 검증, 등록 링크에 사용하는 정확한 외부 주소.
+- `TRUST_PROXY=true`: 신뢰할 Caddy/ngrok/Cloudflare 등 프록시 뒤에서 사용. `PORT`, `HOST`, `BRC_DB`, `LOG_LEVEL`은 실행·저장·로그 설정입니다.
+- `BRC_ADMIN_USER`, `BRC_ADMIN_PASSWORD`, `BRC_SESSION_SECRET`: 관리자 계정과 세션 보호.
+- 에이전트: `BRC_RELAY`, `BRC_NAME`, `BRC_HOME`, `BRC_DEBUG`, `--logout`, `--no-browser`.
 
-### Deploy cheat sheet
-    cp .env.example .env   # set PUBLIC_URL, BRC_ADMIN_PASSWORD, BRC_SESSION_SECRET
-    docker compose --profile local up -d                            # http://localhost:3000
-    docker compose --profile tunnel --profile cloudflare up -d      # + CLOUDFLARE_TUNNEL_TOKEN, PUBLIC_URL=https://rdp.yourdomain
-    docker compose --profile tunnel --profile ngrok up -d           # + NGROK_AUTHTOKEN, NGROK_DOMAIN, PUBLIC_URL=https://<domain>
-    docker compose --profile cloud up -d                            # VPS: DOMAIN=..., PUBLIC_URL=https://DOMAIN
-    docker run -d -v brc-agent:/home/rdp/.brc -e BRC_RELAY=https://... -e BRC_NAME=srv brc/agent
+## WebSocket 통신 규약
 
-## Phase 4 status (done)
-- ChatGPT remote MCP and Claude use the same `/mcp` endpoint and OAuth Dynamic Client Registration flow.
-- OAuth metadata is published at both protected-resource discovery paths and advertises S256 PKCE, authorization-code + refresh-token grants, and DCR.
-- Authorization responses include RFC 9207 `iss`; access and refresh-token exchanges preserve and validate the requested MCP `resource`.
-- `/auth/clients` is an inspection/revocation page for automatically registered clients; there is no manual callback URL or redirect override.
-- `mcp/invoke.ts` handles device resolution, pause checks, and audit for MCP tool calls.
-- e2e: `node scripts/e2e-oauth.mjs <url> <user> <pass>` validates discovery, DCR, PKCE, consent, token refresh, and MCP calls.
+기기는 `wss://<릴레이 주소>/ws`에 `Authorization: Bearer <기기 토큰>` 헤더로 연결합니다. JSON 프레임을 교환합니다.
 
-## Phase 5 status (done) - v1.0
-- /admin dashboard: devices (rename / pause / resume / delete = revoke token + disconnect), call stats, last 100 audit rows
-- pause enforced on MCP tool calls; delete closes the live socket with 4401
-- OAuth clients are created through DCR and can be reviewed/revoked from `/auth/clients`
-- login rate limit: 5 failures per IP+username -> 5 min lock (429)
-- agent `--install-service` / `--uninstall-service`: Windows Task Scheduler (ONLOGON, hidden via .cmd + wscript, log ~/.brc/agent.log), Linux systemd --user unit, macOS LaunchAgent. Pair first, then install
-- agent `--allow-dir <path>` (repeatable) persists allowedDirectories; upstream default is the home directory, blocked-commands list unchanged
-- e2e: `scripts/e2e-admin.mjs` 8/8; previous suites unchanged
+| 프레임 | 방향 | 주요 필드 |
+| --- | --- | --- |
+| hello | 에이전트 → 릴레이 | deviceId, name, os, version, tools |
+| welcome | 릴레이 → 에이전트 | 등록된 연결 확인 |
+| call | 릴레이 → 에이전트 | id, tool, args |
+| result | 에이전트 → 릴레이 | id, ok, content 또는 error |
+| ping / pong | 양방향 | 20초 주기 연결 확인; 2회 누락 시 오프라인 처리 |
+| plugins | 에이전트 → 릴레이 | plugins: PluginStatusSummary[] |
+| plugin_admin | 릴레이 → 에이전트 | id, action, pluginId, plugin, env, unsetEnv |
+| plugin_admin_result | 에이전트 → 릴레이 | id, ok, error, plugin |
 
-### Not done (deliberately)
-- Postgres store: SQLite is sufficient for a single relay instance; add only for multi-instance
-- multi-tenant users: v1 is single admin user
-- dropping md-to-pdf/puppeteer from the agent (write_pdf downloads Chrome on first use)
+플러그인 프레임은 프로토콜 v1과 호환됩니다. 기존 에이전트가 plugins 프레임을 보내지 않으면 플러그인 미지원으로 간주합니다. 기존 릴레이는 모르는 프레임을 무시합니다. plugins는 welcome 후와 변경 시(250ms 지연 병합) 전송하며 환경 변수 이름만 포함합니다. 마지막 상태는 메모리와 device_plugins에 저장합니다.
 
-## Phase 6 status (hardening)
-- `pnpm test` = `test:unit` (node:test: password hashing, store tokens/devices/pairing/audit, login limiter, device hub protocol/id mismatch, timeouts, ambiguity) + `test:e2e` (`scripts/e2e-all.mjs` boots relay + agent on a scratch port/db, auto-pairs, then runs OAuth/MCP and admin checks)
-- `.github/workflows/ci.yml`: build + unit + e2e on ubuntu and windows, npm tarball artifacts, Docker image build + smoke
-- security headers (nosniff, frame DENY, no-referrer, no-store, HSTS on https), body limits on public endpoints (64 kb forms, 4 kb pairing JSON)
-- SECURITY.md: model, defaults, threat notes
-- rate-limit caveat: e2e-admin locks `admin` for 5 min; the runner uses a fresh relay so it is only an issue when running that script by hand twice
+plugin_admin은 install, enable, disable, remove, set_env, refresh를 지원합니다. install은 정확한 버전의 정의 및 초기 환경 변수, set_env는 환경 변수 추가·제거, refresh는 상태와 선택적 도구 목록 새로고침입니다. 인증 및 CSRF 확인을 통과한 관리자 작업에서만 전송하며 에이전트에서 validatePluginDefinition으로 다시 검증합니다. `BRC_PLUGIN_REMOTE_ADMIN=0`이면 원격 변경을 거부합니다.
 
-## Plugins: relay admin + marketplace
-- `/admin` shows pending AI plugin requests and a Plugins section per device (status, error, userAction, enable/disable/remove/refresh tools,
-  env form with password inputs; values go to the agent only and are never stored, logged or audited on the relay).
-- `/admin/marketplace` searches the official MCP Registry server side (`plugins/registry.ts`: 8 s timeout, 5 min cache;
-  `BRC_MCP_REGISTRY_URL`, `BRC_MCP_REGISTRY_FIXTURE=<file>` for offline/tests). Mapping: npm stdio -> npm, pypi stdio -> pypi,
-  streamable-http https remote -> remote (URL variables + headers collected in the form), oci -> "not supported (Docker)", non-exact versions not installable.
-  A Custom form takes `pkg@1.2.3`, `pkg==1.2.3`, a command line or an https URL.
-- MCP tools on the relay: `search_mcp_registry` (read-only) and `request_plugin_install` (writes a *pending* row in `plugin_requests`).
-  Nothing is installed until the owner opens the request in /admin, fills in env vars/headers and submits the install form (= approval).
-  Audit rows: `plugin.request(...)`, `plugin.approve(...)`, `plugin.install(...)`, `plugin.reject|enable|disable|remove|refresh|set_env(...)`.
-- New POST routes use a session-bound HMAC CSRF token (`Sessions.csrfToken/verifyCsrf`) in addition to the SameSite=Lax session cookie.
-- Tests: `packages/relay/test/plugins.test.mjs`, `packages/agent/test/plugin-admin.test.mjs`, `scripts/e2e-plugins.mjs` (run by e2e-all).
+## 플러그인 관리
+
+`/admin`에서 설치 요청, 기기별 상태, 활성화·비활성화·제거·새로고침, 환경 변수 설정을 처리합니다. 값은 기기로만 보내며 릴레이에 저장하거나 기록하지 않습니다.
+
+`/admin/marketplace`는 공식 MCP 레지스트리를 서버에서 조회합니다. 기본 제한 시간은 8초, 캐시는 5분입니다. `BRC_MCP_REGISTRY_URL`, `BRC_MCP_REGISTRY_FIXTURE`는 환경·시험 설정입니다. 정확한 버전의 npm/PyPI 및 HTTPS 원격 서버를 지원하며 OCI 전용 서버는 미지원입니다. 사용자가 설치를 승인하기 전에는 설치하지 않습니다. 현재 기본 MCP 도구 목록에는 플러그인 관리 도구를 추가하지 않습니다.
+
+관리 POST 요청은 SameSite=Lax 세션 쿠키와 세션에 결합된 HMAC CSRF 토큰으로 보호합니다. 관련 검사: packages/relay/test/plugins.test.mjs, packages/agent/test/plugin-admin.test.mjs, scripts/e2e-plugins.mjs.
+
+## 보안과 검증
+
+에이전트의 경로 제한 및 차단 명령 정책, 기기 토큰 폐기, 도구 호출 감사 기록을 사용합니다. 일반 모드에서 셸과 플러그인은 실행 계정 권한을 사용하므로 별도 운영체제 격리가 필요합니다. [보안 안내](../SECURITY.md) 및 [개인정보 보호 설정](privacy-service.ko.md)을 참고하세요.
+
+`pnpm test`는 단위 테스트 및 연동 테스트를 실행합니다. 연동 테스트는 별도 포트와 임시 DB에서 릴레이와 에이전트를 시작하고 OAuth·MCP·관리·플러그인 기능을 확인합니다. 운영 서버를 대상으로 실행하지 않습니다. 테스트용 로그인 제한 때문에 같은 시험 서버에서 즉시 반복 실행하면 제한이 걸릴 수 있습니다.
+
+GitHub Actions에서는 Linux와 Windows 빌드·테스트, 패키지 생성, BRC 및 ARC 컨테이너 이미지 생성·검사, 운영 의존성 감사를 수행합니다. 자세한 사용법은 [개발 및 운영 안내](development.ko.md)를 참고하세요.
+
+## 이전 개발 단계 (참고용)
+
+초기 단계에는 24개 도구, Fastify 기반 릴레이, 개발용 debug 경로를 사용했습니다. 이후 Express 및 SQLite, OAuth와 웹 등록, Docker Compose, 다중 기기, 관리 화면·로그인 제한, 자동 시작, 자동 검사, 플러그인 관리가 추가되었습니다. 초기 단계의 도구 수, debug 경로, 임시 시험 토큰과 오래된 실행 예제는 현재 버전의 설치 방법이 아닙니다. 현재 소스 및 [버전 변경 안내](releases/v2.0.18.md)를 우선합니다.
+
+Postgres 및 다중 인스턴스 저장소는 단일 릴레이 운영의 필수 사항이 아닙니다. 에이전트의 PDF 생성 관련 md-to-pdf/Puppeteer는 기존 구성의 일부이며 필요한 브라우저 환경을 별도로 준비할 수 있습니다.

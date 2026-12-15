@@ -2,14 +2,14 @@
 
 ## 개발
 
-이 비공개 저장소의 `main` 및 `dev/**` 브랜치에서 GitHub-hosted Runner로 빌드합니다. 개인 PC 또는 Oracle VM이 켜져 있을 필요는 없습니다. [Actions](https://github.com/tngkrwlsmd/better-remote-commander/actions/workflows/ci.yml)의 Private BRC checks는 직접 실행할 수도 있습니다.
+이 공개 저장소의 `main` 및 `dev/**` 브랜치에서 GitHub-hosted Runner로 빌드합니다. 개인 PC 또는 Oracle VM이 켜져 있을 필요는 없습니다. [Actions](https://github.com/tngkrwlsmd/better-remote-commander/actions/workflows/ci.yml)의 BRC 자동 빌드 및 검증는 직접 실행할 수도 있습니다.
 
 - Linux와 Windows: 고정된 의존성 설치, 컴파일, 단위·통합·개인정보 보호 검증, 플랫폼별 에이전트 패키지 생성.
 - Linux: 관리자 명령 승인, ARC 접근 권한, 배포 보호 장치, 운영 의존성 취약점 검사.
 - Linux 컨테이너: BRC 릴레이 및 ARC 게이트웨이 이미지 생성, 로컬 정상 응답과 인증 차단 검증.
 - Actions 자체는 검증된 커밋 SHA에 고정합니다.
 
-검증을 통과한 개발 브랜치의 커밋만 기본 브랜치에 반영합니다.
+검증을 통과한 개발 브랜치의 커밋만 기본 브랜치에 반영합니다. 반영 및 최종 검사 완료 후에는 기본 브랜치에 모든 커밋이 포함되었는지 확인하고 해당 작업의 임시 브랜치와 임시 작업 트리를 제거합니다. 미반영 변경, 다른 작업에서 사용 중인 브랜치, 최신 정상 배포본과 직전 복구본은 보존합니다. 공개 저장소의 산출물에는 실제 운영 환경의 인증정보·개인정보·백업을 넣지 않습니다.
 
 ## 산출물
 

@@ -1,21 +1,27 @@
-# Security
+# 보안 안내
 
-## Model
-- The agent runs with the permissions of the user who started it. Anything that user can do, an authenticated AI client can do on that machine (within `allowedDirectories` and outside `blockedCommands`).
-- The relay never sees device tokens or user passwords in plaintext (SHA-256 / scrypt). OAuth access tokens live 1 h, refresh tokens 30 d and rotate on use.
-- Agents only make outbound connections. The relay is the only thing that needs a public endpoint.
-- Per-call audit log: tool name, args hash, device, client, result, latency. Arguments and outputs are never stored.
+## 권한과 보안 모델
 
-## Defaults you should keep
-- `BRC_ADMIN_PASSWORD` strong; `BRC_SESSION_SECRET` random (32+ bytes)
-- `PUBLIC_URL` must be `https://` in any real deployment (HSTS + secure cookies switch on automatically)
-- Login: 5 failures per IP+user -> 5 min lock. Consent is required per OAuth client.
-- Agent: `--allow-dir` to restrict file access; pause a device from `/admin` when you do not need it
+- 에이전트는 실행한 운영체제 계정의 권한을 사용합니다. 일반 모드에서 인증된 클라이언트가 사용할 수 있는 권한은 매우 넓습니다. `allowedDirectories`와 `blockedCommands`만으로 셸·플러그인·관리자 명령을 완전히 격리할 수 없습니다.
+- 보호 모드와 로컬 승인 정책은 별도의 접근 제한을 제공합니다. [기기별 개인정보 보호 설정](docs/privacy-service.ko.md)을 참고하세요. 관리자 권한을 가진 기존 서비스에 운영체제 수준의 파일 보호를 보장하지 않습니다.
+- 서버는 비밀번호 검증에 scrypt, 저장된 기기 토큰 검증에 SHA-256 해시를 사용합니다. OAuth 접근 토큰은 1시간, 갱신 토큰은 30일이며 갱신 시 교체됩니다.
+- 에이전트는 외부로만 연결합니다. 공개 접근이 필요한 것은 릴레이입니다.
+- 도구 호출 감사 기록에는 도구명, 인자 해시, 기기, 클라이언트, 결과, 소요 시간이 포함됩니다. 명령 인자 원문과 출력은 이 감사 기록에 저장하지 않습니다.
 
-## Threat notes
-- A compromised AI client session = shell on paused-off devices only. Revoke: `/admin` -> Delete device (closes the socket, invalidates the token) or `/auth/clients` -> Delete client (revokes its tokens).
-- OAuth clients use S256 PKCE. ChatGPT and Claude register clients dynamically through the relay's OAuth metadata.
-- Quick tunnels (`trycloudflare.com`, random ngrok URLs) are for testing: the hostname changes on restart and OAuth clients registered against it become invalid.
+## 권장 설정
 
-## Reporting
-Open a private issue or email the maintainer. Please include relay version (`/health`) and steps to reproduce.
+- `BRC_ADMIN_PASSWORD`: 강한 비밀번호, `BRC_SESSION_SECRET`: 최소 32바이트 이상의 무작위 값 사용.
+- 실제 운영의 `PUBLIC_URL`은 HTTPS로 설정합니다. HTTPS에서는 HSTS 및 보안 쿠키가 적용됩니다.
+- 로그인 시도 제한(동일 IP 및 사용자명 기준 5회 실패 시 5분 제한)을 유지하고 OAuth 접근 동의 및 기기별 접근 권한을 확인합니다.
+- 에이전트는 가능한 한 일반 계정으로 실행하고 `--allow-dir`로 파일 도구 범위를 제한합니다. 사용하지 않는 기기는 관리 화면에서 일시 중지합니다.
+- 공개 저장소와 자동 빌드에는 실제 인증정보, 사용자 데이터, 운영 DB, 백업, 운영 환경 전용 설정을 포함하지 않습니다.
+
+## 인증정보 유출 또는 의심스러운 접근
+
+AI 클라이언트 세션이 탈취되면 해당 클라이언트에 허용된 온라인 기기에서 명령이 실행될 수 있습니다. 필요하면 `/admin`에서 기기를 일시 중지하고 `/auth/clients`에서 해당 클라이언트의 토큰을 폐기하거나 `/auth/apikeys`에서 API 키를 폐기합니다. 기기 등록 해제는 연결과 토큰에 영향을 주므로 필요한 경우에만 실행하세요.
+
+OAuth는 S256 PKCE를 사용합니다. ChatGPT와 Claude는 릴레이의 OAuth 메타데이터를 이용해 클라이언트를 등록합니다. 임시 Cloudflare/ngrok 터널은 호스트명이 바뀌면 기존 OAuth 등록이 무효화될 수 있으므로 테스트용으로만 사용합니다.
+
+## 취약점 제보
+
+운영 정보, 인증정보 또는 재현 가능한 민감 자료를 공개 이슈에 게시하지 마세요. 유지관리자에게 비공개로 릴레이 버전(`/health`), 재현 방법, 영향을 전달하세요.

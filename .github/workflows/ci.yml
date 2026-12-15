@@ -1,4 +1,4 @@
-name: Private BRC checks
+name: BRC 자동 빌드 및 검증
 on:
   push:
     branches: [main, 'dev/**']
@@ -10,6 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build-test:
+    name: 에이전트 빌드 및 테스트 (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:
@@ -27,21 +28,25 @@ jobs:
         with:
           node-version: 24
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - name: Privacy and device ownership checks
+      - name: 고정 의존성 설치
+        run: pnpm install --frozen-lockfile
+      - name: 소스 컴파일
+        run: pnpm build
+      - name: 개인정보 보호 및 기기 소유권 검사
         run: node --test packages/agent/test/model-review.test.mjs packages/agent/test/privacy-model.test.mjs packages/agent/test/privacy-lock.test.mjs packages/relay/test/hub-hardening.test.mjs
-      - name: Security regression, ARC gateway and deployment guard
+      - name: 보안 회귀 검사 및 ARC 게이트웨이·배포 보호 검사
         if: runner.os == 'Linux'
         run: |
           node --test packages/agent/test/approved-command.test.mjs packages/agent/test/protected-maintenance.test.mjs packages/relay/test/security-hardening.test.mjs deploy/arc-gateway/access-db.test.mjs deploy/arc-gateway/mcp.test.mjs deploy/arc-gateway/device-status.test.mjs
           python3 deploy/test-deploy-platform.py
           pnpm audit --prod
-      - run: pnpm test:unit
-      - run: pnpm test:e2e
+      - name: 단위 테스트
+        run: pnpm test:unit
+      - name: 전체 연동 테스트
+        run: pnpm test:e2e
         env:
           E2E_PORT: "3555"
-      - name: Stage platform-specific agent with production dependencies
+      - name: 운영체제별 에이전트 패키지 생성
         shell: bash
         run: |
           set -euo pipefail
@@ -51,7 +56,8 @@ jobs:
           tar -czf "brc-agent-${{ runner.os }}-x64.tar.gz" -C .agent-package .
           sha256sum brc-agent-*.tar.gz > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: 빌드 결과 보관
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: brc-agent-${{ runner.os }}-x64
           path: |
@@ -61,13 +67,14 @@ jobs:
           compression-level: 0
           retention-days: 7
   docker:
+    name: BRC 컨테이너 이미지
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Build images and verify the relay on loopback
+      - name: BRC 이미지 생성 및 로컬 연결 검사
         shell: bash
         run: |
           set -euo pipefail
@@ -88,7 +95,8 @@ jobs:
           docker tag brc/relay:ci "brc-relay-local:git-${GITHUB_SHA:0:12}"
           docker save "brc-relay-local:git-${GITHUB_SHA:0:12}" | gzip -1 > brc-relay.tar.gz
           sha256sum brc-relay.tar.gz > SHA256SUMS.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: 빌드 결과 보관
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: brc-relay-Linux-x64
           path: |
@@ -99,13 +107,14 @@ jobs:
           retention-days: 3
 
   arc-relay:
+    name: ARC 게이트웨이 이미지
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Build ARC gateway and verify fail-closed loopback behavior
+      - name: ARC 게이트웨이 생성 및 인증 실패 차단 검사
         shell: bash
         run: |
           set -euo pipefail
@@ -129,7 +138,8 @@ jobs:
           docker save "$tag" | gzip -1 > arc-relay.tar.gz
           sha256sum arc-relay.tar.gz > ARC-SHA256SUMS.txt
           sha256sum -c ARC-SHA256SUMS.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: 빌드 결과 보관
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arc-relay-Linux-x64
           path: |

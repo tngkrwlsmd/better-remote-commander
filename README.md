@@ -1,194 +1,161 @@
-# Better Remote Commander
+# Better Remote Commander (BRC)
 
-[GitHub 개발·빌드·운영 안내 (한국어)](docs/development.ko.md)
+ChatGPT와 Claude에서 사용자가 소유하거나 관리하도록 허가받은 컴퓨터의 파일, 명령 실행, 개발 및 시스템 관리 작업을 수행할 수 있는 자체 호스팅 원격 제어 프로그램입니다.
 
-Self-hosted remote control of your own computers from **Claude** and **ChatGPT**.
-Files, terminal and processes on any machine you pair — through a relay **you** host, on **your** domain.
+- [GitHub 개발·빌드·운영 안내](docs/development.ko.md)
+- [보안 및 권한 관리](SECURITY.md)
+- [기기별 개인정보 보호 설정](docs/privacy-service.ko.md)
+- [시스템 구성](docs/architecture.md)
+- [이 저장소의 자동 빌드 결과](https://github.com/tngkrwlsmd/better-remote-commander/actions)
+- [원본 프로젝트의 릴리스](https://github.com/shahidx0x/better-remote-commander/releases/latest)
 
-[Latest release](https://github.com/shahidx0x/better-remote-commander/releases/latest)
+## 구성과 주요 기능
 
+```mermaid
+flowchart LR
+    AI["ChatGPT / Claude"] -->|HTTPS · OAuth 2.0 · MCP| R["사용자가 운영하는 BRC 릴레이"]
+    A["기기 에이전트"] -->|외부로 연결하는 WebSocket · 기기 토큰| R
+    R -->|요청과 결과| A
+    R --- DB["SQLite · 등록 및 감사 정보"]
 ```
-Claude / ChatGPT  ──HTTPS (OAuth 2.0)──▶  relay (your server or PC)  ──outbound WebSocket──▶  agent on your machine
-```
 
-- **Claude**: add the relay as a custom connector (remote MCP). Works in claude.ai web, desktop and mobile.
-- **ChatGPT**: add the relay as a remote MCP connector.
-- **Your infrastructure**: run the relay on a VPS, or on your PC behind a Cloudflare Tunnel / ngrok. SQLite, one container, no third-party service.
-- **Many machines**: pair Windows, macOS, Linux boxes and containers to one relay; agents only connect outbound.
-- **Control**: browser dashboard to pair, pause, rename and remove devices, manage OAuth clients and see an audit log.
+- **자체 호스팅:** VPS 또는 개인 PC에서 릴레이를 운영합니다. SQLite를 사용하며 별도 데이터베이스 서버가 필요하지 않습니다.
+- **기기 등록:** 에이전트가 표시하는 등록 코드를 웹에서 승인합니다. 서버의 기기 토큰은 해시로 저장합니다.
+- **다중 기기:** 하나의 릴레이에 Windows, Linux, macOS 기기와 컨테이너를 등록할 수 있습니다. 대상 기기는 `deviceId`로 지정합니다.
+- **연결:** 에이전트는 외부로 WebSocket을 연결하며 수신 포트를 열지 않습니다. 연결 끊김 감지 및 재연결을 지원합니다.
+- **관리 화면:** `/admin`에서 기기 이름 변경, 일시 중지, 재개, 등록 해제, 감사 기록을 관리합니다. OAuth 클라이언트는 `/auth/clients`, API 키는 `/auth/apikeys`에서 관리합니다.
+- **개발 및 유지보수:** 파일 검색·읽기·편집, Git 조회, 명령 실행, 장시간 작업, 테스트 및 독립 작업 트리를 지원합니다.
+- **보안:** OAuth 2.0과 PKCE, API 키, 로그인 시도 제한, 기기별 권한, 요청 크기 제한, 보호 모드와 감사 기록을 제공합니다. 운영체제 권한에 따른 한계는 [보안 안내](SECURITY.md)를 참고하세요.
+- **자동 시작:** `--install-service`로 등록된 에이전트를 백그라운드 서비스로 실행할 수 있습니다.
+- **배포:** Docker Compose의 로컬, Caddy, Cloudflare Tunnel 및 ngrok 구성을 지원합니다.
 
-## Features
+Android용 BRC 네이티브 에이전트는 원본 프로젝트의 별도 개발 기능입니다. [Android 에이전트 참고 문서](docs/android-agent.md)를 확인하세요. 현재 이 저장소의 기본 브랜치에서 Android APK가 제공된다는 의미는 아닙니다.
 
-- **Remote MCP relay** with OAuth 2.0 (dynamic client registration, PKCE) and API keys, for Claude and ChatGPT.
-- **Device pairing**: the agent shows a code, you approve it in the browser. Device tokens are stored hashed.
-- **Multi-device**: device tools take an optional `deviceId`. With one device online it is picked automatically.
-- **Outbound-only agents**: no open ports on your machines. Automatic reconnect, heartbeat and re-pairing.
-- **Admin dashboard** (`/admin`): rename, pause, resume and delete devices, view the audit log and stats.
-  `/auth/clients` manages OAuth clients and `/auth/apikeys` manages API keys.
-- **Audit log** of every tool call, and per-device pause switch.
-- **Commands** (`run_command`): run a one-shot shell command, launch an executable with literal arguments,
-  or keep a PowerShell session across calls on Windows.
-- **Project tools** locate code, read file ranges, apply hash-checked edits and inspect Git.
-- **Background jobs** run longer commands and collect their results.
-- **Compact file reads**: request line ranges or use `maxChars` to limit output for your MCP client.
-  Resume large reads with the returned `nextRange`.
-- **OS service install** (`--install-service`) so the agent starts at login.
-- **Security**: login rate limiting, signed session cookies, security headers, blocked-command list and
-  `allowedDirectories` on the agent. See `SECURITY.md`.
-- **Deployment**: Docker Compose profiles for Caddy (auto-TLS), Cloudflare Tunnel, ngrok or localhost.
-- **Android agent** (branch `feat/android-agent`): native Kotlin agent that exposes Android-specific tools
-  (accessibility automation, screenshots, notifications, contacts, SMS, location, camera/mic capture, screen
-  recording, app install, automation jobs, Shizuku/Device Owner modes). See [docs/android-agent.md](docs/android-agent.md).
+## AI가 사용할 수 있는 도구
 
-## Tools available to the AI
+호환되는 기기가 연결되고 접근 권한이 허용된 경우 다음 10개 도구를 사용할 수 있습니다. 기기 목록을 먼저 확인하고 여러 기기가 연결된 경우 대상 ID를 명시합니다.
 
-Full-access connections expose the following ten tools when a compatible device is online. Use `list_devices` to find a device ID, then pass `deviceId` when selecting among multiple online devices.
-
-Upgrade the relay and all paired agents together when moving from v2.0.17 or earlier. Custom workflows that call older tool names need to use the actions in this table. See the [v2.0.18 upgrade notes](docs/releases/v2.0.18.md).
-
-| Tool | What it does |
+| 도구 | 기능 |
 | --- | --- |
-| `list_devices` | Lists paired devices and reports which are online. |
-| `project_context` | Summarizes the project, package scripts and repository instructions from the given root. |
-| `search` | Finds text, files or symbol declarations with `action: "text"`, `"files"` or `"symbols"`. Pass the search string as `query`. |
-| `read_files` | Reads bounded line ranges across files. Set `path` to the project root and use `files: [{path, offset, length}]` with zero-based offsets. Copy a clipped result’s `nextRange` into the next call’s `files` array to resume. A continuation detects changes using the file’s SHA-256 hash. |
-| `edit_files` | Previews hash-checked changes supplied in `changes`. Use the `expected_sha256` from a prior read, or use `null` with full content to create a file. An exact edit can use `line_range: {offset, length}` to disambiguate repeated text. Set `dryRun: false` to apply the changes. |
-| `git` | Inspects a repository with `action: "status"`, `"diff"` or `"log"`. |
-| `run_command` | Runs shell commands or executables and manages persistent PowerShell sessions on Windows. |
-| `jobs` | Runs and tracks background work with `action: "start"`, `"wait"`, `"get"`, `"list"` or `"cancel"`. |
-| `checks` | Discovers, previews or runs project checks with `action: "discover"`, `"preview"` or `"run"`. |
-| `worktrees` | Lists or creates Git worktrees with `action: "list"` or `"create"`. |
+| `list_devices` | 접근할 수 있는 기기와 연결 상태 조회 |
+| `project_context` | 프로젝트 구조, 실행 스크립트, 저장소 지침 파악 |
+| `search` | `action: "text"`, `"files"`, `"symbols"`로 내용·파일·심볼 검색. 검색어는 `query` |
+| `read_files` | 여러 파일의 지정 범위 읽기. `path`는 프로젝트 루트, `files: [{path, offset, length}]`의 offset은 0부터 시작. 큰 결과는 `nextRange`로 이어서 읽으며 파일 SHA-256 변경을 검사 |
+| `edit_files` | `changes`에 지정한 변경을 해시로 검증하고 미리보기. 이전 읽기의 `expected_sha256` 사용, 새 파일은 null과 전체 내용 지정. 반복되는 문장은 `line_range: {offset, length}`로 구분. `dryRun: false`일 때 반영 |
+| `git` | `action: "status"`, `"diff"`, `"log"`로 저장소 조회 |
+| `run_command` | 셸 명령 또는 실행 파일 실행. Windows PowerShell 세션 지원 |
+| `jobs` | `start`, `wait`, `get`, `list`, `cancel`로 장시간 작업 실행·추적 |
+| `checks` | `discover`, `preview`, `run`으로 프로젝트 검사 검색·미리보기·실행 |
+| `worktrees` | `list`, `create`로 Git 작업 트리 조회·생성 |
 
-Read-only private links can inspect devices, project context, files, search results, Git history and worktrees. They can also discover and preview checks.
+읽기 전용 연결은 기기, 프로젝트, 파일, 검색, Git 기록, 작업 트리 조회 및 검사 미리보기에 한정됩니다. v2.0.17 이전에서 업그레이드할 때는 [v2.0.18 변경 안내](docs/releases/v2.0.18.md)를 참고하세요.
 
-Agent `--debug` mode displays a live `call_metadata` record for each remote call. It includes the device, client identifier, argument names, timeout, queue and execution times, and result status. Client version and model hint appear when supplied. Argument values, output and credentials stay out of this record.
+`--debug` 모드의 `call_metadata`에는 대상 기기, 클라이언트, 인자 이름, 대기·실행 시간, 제한 시간, 결과 상태가 기록됩니다. 제공된 경우 클라이언트 버전과 모델 정보도 포함됩니다. 인자 값, 명령 출력, 인증정보는 이 기록에 포함하지 않습니다. 파일 도구는 `allowedDirectories`, 명령 도구는 `blockedCommands` 정책을 적용하지만 운영체제 수준 격리를 대신하지는 않습니다.
 
-All path arguments respect `allowedDirectories`, and commands respect `blockedCommands`. For longer commands, start a background job and pass its ID to `jobs` with `action: "wait"` or `"get"`.
+### 명령 실행
 
-### Running commands
-
-Pass `command` for shell syntax or `program` and `argv` to launch an executable directly. In the direct
-form, each array item is passed as a literal argument, including spaces, quotes and shell metacharacters.
-Direct execution is available on Windows, Linux and macOS. On Windows, use an `.exe` for direct execution and
-the shell form for PowerShell built-ins or `.cmd` shims.
-Use an absolute `cwd` on the selected device. Both forms return the exit code, stdout and stderr and accept
-an optional `timeout_ms`.
+셸 문법은 `command`로 전달합니다. 실행 파일을 직접 호출할 때는 `program`과 `argv`를 사용합니다. 배열의 각 인자는 공백과 특수문자를 포함해 그대로 전달됩니다. Windows에서는 직접 실행 시 .exe를 사용하고 PowerShell 내장 명령이나 .cmd는 셸 방식으로 실행합니다. `cwd`는 대상 기기의 절대 경로이며 두 방식 모두 종료 코드·표준 출력·표준 오류와 선택적 `timeout_ms`를 지원합니다.
 
 ```json
 {"cwd":"C:\\projects\\app","program":"git","argv":["status","--short"]}
 ```
 
-On Windows, start a PowerShell session to reuse its working directory, variables and functions across multiple
-calls. Pass the returned `sessionId` to every subsequent call on the same device, then close the session when
-finished. Give each parallel worker its own session. Sessions expire after five minutes of inactivity. Session
-commands accept an optional `timeout_ms`.
+Windows의 PowerShell 세션은 작업 디렉터리, 변수, 함수를 여러 호출에서 재사용합니다. 반환된 `sessionId`를 동일 기기에 전달하고 작업 종료 시 닫습니다. 병렬 작업에는 별도 세션을 사용합니다. 5분 동안 사용하지 않으면 만료됩니다.
 
 ```json
 {"action":"start_session","cwd":"C:\\projects\\app"}
 ```
 
 ```json
-{"action":"session_command","sessionId":"<returned sessionId>","command":"$project = (Get-Location).Path"}
+{"action":"session_command","sessionId":"<반환된 세션 ID>","command":"$project = (Get-Location).Path"}
 ```
 
 ```json
-{"action":"session_command","sessionId":"<returned sessionId>","command":"Write-Output $project"}
+{"action":"session_command","sessionId":"<반환된 세션 ID>","command":"Write-Output $project"}
 ```
 
 ```json
-{"action":"close_session","sessionId":"<returned sessionId>"}
+{"action":"close_session","sessionId":"<반환된 세션 ID>"}
 ```
 
-### Agent plugins
+오래 걸리는 작업은 `jobs`로 시작하고 같은 ID의 결과와 종료 코드를 확인합니다.
 
-Manage device plugins through the relay dashboard or the agent CLI.
+### 플러그인
 
-**Installed automatically on first start** (in the background, once; later starts only check files on disk):
+일반 모드의 기본 플러그인은 최초 실행 시 백그라운드에서 설치하며 이후에는 기존 파일을 확인합니다. 보호 모드에서는 플러그인 사용이 제한됩니다.
 
-| Plugin | Purpose | Default |
+| 플러그인 | 기능 | 기본 조건 |
 | --- | --- | --- |
-| `playwright` ([Playwright MCP](https://github.com/microsoft/playwright-mcp)) | Control a real browser (uses your Chrome/Edge if installed) | on |
-| `computer-use` ([computer-use-mcp](https://github.com/domdomegg/computer-use-mcp)) | Screenshots, mouse and keyboard | on for Windows and Linux (skipped without a display), **off on macOS** |
-| `ast-grep` | Structural code search | on |
-| `rtk` ([rtk](https://github.com/rtk-ai/rtk), open-source `rtk-oss` build) | Shorter command output in `run_command` (`raw=true` for full output) | on |
-| `serena` ([Serena](https://github.com/oraios/serena), GPL-3.0) | Go to definition, find references, symbol edits | on, needs Python |
-| `markitdown` ([MarkItDown MCP](https://github.com/microsoft/markitdown)) | PDF, Word, Excel, PowerPoint to Markdown | on, needs Python |
+| [Playwright MCP](https://github.com/microsoft/playwright-mcp) | 실제 브라우저 자동화 | 활성화 |
+| [computer-use](https://github.com/domdomegg/computer-use-mcp) | 화면 캡처·마우스·키보드 | Windows/Linux, 화면 필요. macOS 기본 비활성 |
+| ast-grep | 코드 구조 검색 | 활성화 |
+| [rtk](https://github.com/rtk-ai/rtk) | 명령 출력 축약, `raw=true`로 전체 출력 | 활성화 |
+| [Serena](https://github.com/oraios/serena) | 정의·참조 검색 및 심볼 편집 | Python 필요, GPL-3.0 |
+| [MarkItDown](https://github.com/microsoft/markitdown) | 문서의 Markdown 변환 | Python 필요 |
 
-Everything goes into `~/.brc` (`$BRC_HOME`): no Docker, no admin rights, no PATH changes. Versions are pinned and
-downloaded programs are checked against a sha256. For the Python plugins the agent uses your Python 3.10+ if it has
-one, otherwise it downloads [uv](https://github.com/astral-sh/uv) and a private Python into `~/.brc`. Only if both
-fail does it ask you to install Python (the python.org installer is downloaded but never run for you; on Linux it
-shows the package-manager command). On macOS, `computer-use` also needs Screen Recording and Accessibility permission.
+플러그인은 `~/.brc` 또는 `BRC_HOME`에 설치합니다. 관리자 권한이나 PATH 변경이 필요하지 않습니다. 고정 버전과 SHA-256 검증을 사용합니다. Python 플러그인은 Python 3.10 이상을 사용하고, 없으면 uv 및 전용 Python을 준비합니다. 둘 다 실패할 경우 설치 방법을 안내합니다. macOS의 화면 제어에는 화면 기록·손쉬운 사용 권한이 필요합니다.
 
-**Marketplace**: `/admin/marketplace` searches the official [MCP Registry](https://registry.modelcontextprotocol.io)
-and installs npm, PyPI or hosted (https) servers on the devices you pick; Docker-only servers are not supported.
-A Custom form adds any npm package, PyPI package, command or URL. API keys you enter go straight to the device
-(stored in `~/.brc/plugins.json`, mode 0600) and are never stored on the relay.
-Plugins run with your user account's permissions; BRC's `allowedDirectories` do not apply inside a plugin.
+`/admin/marketplace`에서 [공식 MCP 레지스트리](https://registry.modelcontextprotocol.io)의 npm, PyPI, HTTPS 서버를 검색하거나 직접 등록할 수 있습니다. Docker 전용 서버는 지원하지 않습니다. 플러그인에 입력한 인증정보는 기기에만 저장하며 릴레이에는 저장하지 않습니다. 플러그인은 실행 계정의 권한을 사용하며 내부 동작에는 BRC의 파일 경로 제한이 적용되지 않습니다.
 
-**Agent flags**: `--list-plugins`, `--add-plugin <id>` (or `--add-plugin <id> --npm pkg@1.2.3 | --pypi pkg==1.2.3 |
---command "cmd args" | --url https://... [--env KEY=VALUE]`), `--remove-plugin <id>`, `--enable-plugin <id>`,
-`--disable-plugin <id>`, `--update-plugins`, `--no-plugins` (or `BRC_PLUGINS=none`). Set
-`BRC_PLUGIN_REMOTE_ADMIN=0` on a device to refuse plugin changes from the relay.
+관리 옵션: `--list-plugins`, `--add-plugin <id>`, `--remove-plugin <id>`, `--enable-plugin <id>`, `--disable-plugin <id>`, `--update-plugins`, `--no-plugins`. 사용자 정의 설치는 `--npm pkg@1.2.3`, `--pypi pkg==1.2.3`, `--command "cmd args"`, `--url https://...`, `--env KEY=VALUE`를 사용합니다. `BRC_PLUGINS=none`으로 비활성화하거나 `BRC_PLUGIN_REMOTE_ADMIN=0`으로 원격 관리 변경을 거부할 수 있습니다.
 
-## Install
+## 설치 및 실행
 
-### 1. Relay (once, on a server or your PC)
+이 저장소의 수정판과 원본 프로젝트의 npm 패키지·공개 이미지를 구분하세요. 수정판의 빌드 파일은 [Actions](https://github.com/tngkrwlsmd/better-remote-commander/actions)에서 확인합니다. 운영 서버의 업데이트는 [배포 안내](docs/development.ko.md)를 따릅니다.
 
-**Docker (recommended)**
+### 1. 릴레이 설치
+
+새 테스트 환경에서 소스를 받아 직접 빌드하는 예입니다. 운영 환경에서 이미 실행 중인 릴레이를 교체하는 명령이 아닙니다.
+
 ```bash
-git clone https://github.com/shahidx0x/better-remote-commander.git && cd better-remote-commander
-cp .env.example .env        # set PUBLIC_URL, BRC_ADMIN_PASSWORD, BRC_SESSION_SECRET
-docker compose --profile cloud up -d                            # VPS with your domain (Caddy, auto-TLS)
-docker compose --profile tunnel --profile cloudflare up -d      # your PC via Cloudflare Tunnel
-docker compose --profile tunnel --profile ngrok up -d           # your PC via a static ngrok domain
-docker compose --profile local up -d                            # localhost only (testing)
+git clone https://github.com/tngkrwlsmd/better-remote-commander.git
+cd better-remote-commander
+cp .env.example .env
 ```
-Images are published to `ghcr.io/shahidx0x/better-remote-commander/relay` and `/agent`.
 
-**Without Docker**
-```ash
-npm i -g brc-relay
-PUBLIC_URL=https://rdp.example.com BRC_ADMIN_PASSWORD=... BRC_SESSION_SECRET=... brc-relay
-```
-Put it behind any HTTPS reverse proxy (Caddy, nginx, Cloudflare Tunnel) that forwards WebSockets, and set `TRUST_PROXY=true`.
+.env에 `PUBLIC_URL`, 강한 `BRC_ADMIN_PASSWORD`, 무작위 `BRC_SESSION_SECRET`을 설정합니다. 실제 운영은 HTTPS를 사용합니다. 로컬 시험 또는 환경에 맞는 프로필 하나를 선택합니다.
 
-### 2. Agent (on every machine you want to control)
-
-```ash
-npm i -g brc-agent          # any OS with Node 22.13+
-brc-agent --relay https://rdp.example.com --name "My PC"
-```
-The agent prints a pairing code and opens `https://rdp.example.com/device/verify`; sign in and approve.
-Then make it start at login: `brc-agent --install-service`.
-
-Docker agent (Linux servers): `docker run -d -v brc-agent:/home/rdp/.brc -e BRC_RELAY=https://rdp.example.com -e BRC_NAME=srv1 ghcr.io/shahidx0x/better-remote-commander/agent`
-
-**Android phone** (branch `feat/android-agent`): build the APK from `apps/android-agent`, install it, enter your relay
-URL and approve the pairing. Full guide, tool list and permissions: [docs/android-agent.md](docs/android-agent.md).
-
-### 3. Connect your AI
-
-- **Claude**: Settings → Connectors → Add custom connector → URL `https://rdp.example.com/mcp` → Add → Connect → sign in → Allow.
-- **ChatGPT (MCP)**: Settings → Connectors → add `https://rdp.example.com/mcp`.
-
-Useful URLs on your relay: `/admin` (devices, audit), `/device/verify` (pairing), `/auth/clients`, `/health`.
-
-## Build from source
 ```bash
-pnpm install && pnpm build && pnpm test
-node packages/relay/dist/cli.js      # relay
-node packages/agent/dist/cli.js      # agent
+docker compose --profile local up -d --build
+# VPS와 도메인: docker compose --profile cloud up -d --build
+# Cloudflare Tunnel: docker compose --profile tunnel --profile cloudflare up -d --build
+# ngrok: docker compose --profile tunnel --profile ngrok up -d --build
 ```
-Requires Node 22.13+ (uses `node:sqlite`) and pnpm 11. Design notes: `docs/architecture.md`. Security notes: `SECURITY.md`.
 
-## License
+프로필별 도메인 및 터널 설정은 .env.example과 Compose 파일을 참고합니다. 원본 이미지는 `ghcr.io/shahidx0x/better-remote-commander/relay` 및 `/agent`에 배포되는 별도 산출물입니다. Docker 없이 실행하려면 아래 소스 빌드 방법을 사용하고 WebSocket을 전달하는 HTTPS 역방향 프록시 뒤에서 운영합니다. 프록시를 사용하는 경우 `TRUST_PROXY=true`를 적절히 설정합니다.
 
-MIT — see [LICENSE](LICENSE).
+### 2. 기기 에이전트 연결
 
-## Credits
+GitHub에서 생성한 해당 운영체제용 에이전트 패키지를 풀고 포함된 실행 환경을 사용합니다. 소스로 빌드한 경우 다음처럼 실행할 수 있습니다.
 
-The agent's tool implementation (`packages/agent/src/core`) is derived from
-[Desktop Commander MCP](https://github.com/wonderwhy-er/DesktopCommanderMCP) by Eduard Ruzga and contributors (MIT).
-Desktop Commander's hosted remote relay is proprietary; this project provides an open, self-hostable relay with the same
-device-agent model, plus OAuth for Claude/ChatGPT, device pairing, and a browser dashboard. See [NOTICE](NOTICE).
+```bash
+node packages/agent/dist/cli.js --relay https://brc.example.com --name "My PC"
+```
+
+웹의 `/device/verify`에서 등록 코드를 승인합니다. 등록 후 소스 빌드 에이전트의 자동 시작은 `node packages/agent/dist/cli.js --install-service`로 설정합니다. 이미 설치된 원본 패키지의 CLI 이름은 `brc-agent`입니다. Linux 컨테이너 에이전트는 `packages/agent/Dockerfile`을 빌드해 사용할 수 있으며 상태 디렉터리를 영속 볼륨에 보존합니다.
+
+### 3. AI 연결
+
+ChatGPT 또는 Claude의 커넥터 설정에서 원격 MCP 서버 주소(예: `https://brc.example.com/mcp`)를 등록하고 로그인 및 접근 동의를 완료합니다. 기기 접근 권한도 관리 화면에서 확인합니다.
+
+관리·등록·연결 점검 경로: `/admin`, `/device/verify`, `/auth/clients`, `/health`.
+
+## 개발 및 빌드
+
+일반 개발은 GitHub Actions에서 진행하므로 개인 PC가 켜져 있을 필요가 없습니다. 로컬에서 시험하려면 Node.js 24 및 저장소가 지정한 pnpm 버전을 사용합니다.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+pnpm test
+```
+
+빌드 후 릴레이는 `node packages/relay/dist/cli.js`, 에이전트는 `node packages/agent/dist/cli.js`로 실행합니다. 릴레이 실행 전에 필수 환경 변수를 설정하세요.
+
+[개발 및 산출물 관리](docs/development.ko.md) · [아키텍처](docs/architecture.md)
+
+## 라이선스와 출처
+
+MIT 라이선스 — [LICENSE](LICENSE).
+
+에이전트 도구 코어(`packages/agent/src/core`)는 Eduard Ruzga와 기여자가 개발한 [Desktop Commander MCP](https://github.com/wonderwhy-er/DesktopCommanderMCP)의 MIT 라이선스 코드를 기반으로 합니다. Desktop Commander의 호스팅 릴레이는 독점 서비스이며, BRC는 자체 호스팅 가능한 릴레이, OAuth, 기기 등록 및 웹 관리 기능을 제공합니다. [원본 BRC 프로젝트](https://github.com/shahidx0x/better-remote-commander) 및 [NOTICE](NOTICE)를 참고하세요.

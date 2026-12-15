@@ -1,46 +1,40 @@
-# brc-agent
+# brc-agent (기기 에이전트)
 
-Device agent for **Better Remote Commander** — self-hosted remote control of your computers from Claude and ChatGPT.
-Runs on the machine you want to control and connects *outbound* to your own `brc-relay`. Exposes files, terminal and
-processes (24 tools, same tool set as Desktop Commander) to any AI client authorized on the relay.
+제어할 기기에서 실행하며 사용자가 운영하는 BRC 릴레이에 WebSocket으로 연결합니다. 인증 및 권한이 허용된 AI 클라이언트가 파일과 명령 실행 등의 도구를 사용합니다.
 
-## Install
+## 설치와 등록
 
-```bash
-npm i -g brc-agent
-```
-Requires Node.js 22.13+ (Windows, macOS, Linux).
+이 수정판의 플랫폼별 빌드 파일은 [GitHub Actions](https://github.com/tngkrwlsmd/better-remote-commander/actions)에서 확인합니다. Node.js 24로 빌드·검증한 패키지를 사용하세요. 원본 프로젝트의 npm 패키지는 `npm i -g brc-agent`로 설치할 수 있으나 수정판과 동일하다고 가정하지 마세요.
 
-## Pair with your relay
+설치된 CLI의 연결 예:
 
 ```bash
 brc-agent --relay https://brc.example.com --name "My PC"
 ```
-The agent prints a pairing code and opens `https://brc.example.com/device/verify`. Sign in to the relay and approve.
-Credentials are saved in `~/.brc/device.json`; later runs just need `brc-agent`.
 
-## Start at login
+등록 코드를 확인하고 릴레이의 `/device/verify`에서 승인합니다. 연결 정보는 `~/.brc/device.json`에 저장되며 이후에는 `brc-agent`로 연결할 수 있습니다.
+
+## 자동 시작
 
 ```bash
-brc-agent --install-service      # Windows Task Scheduler / systemd --user / launchd
+brc-agent --install-service
 brc-agent --uninstall-service
 ```
 
-## Options
+Windows 작업 스케줄러, Linux 사용자 systemd, macOS launchd를 사용합니다. 먼저 기기를 등록해야 합니다.
 
-| Flag / env | Meaning |
-|---|---|
-| `--relay <url>` / `BRC_RELAY` | relay base URL |
-| `--name <name>` / `BRC_NAME` | device name shown in clients (default: hostname) |
-| `--allow-dir <path>` (repeatable) | restrict file tools to these directories |
-| `--no-browser` | print the pairing URL instead of opening it |
-| `--logout` | remove saved credentials |
-| `--debug` / `BRC_DEBUG=1` | log every tool call |
-| `BRC_HOME` | state directory (default `~/.brc`) |
+## 주요 옵션
 
-## Docs
+| 옵션 또는 환경 변수 | 설명 |
+| --- | --- |
+| `--relay <url>` / `BRC_RELAY` | 릴레이 주소 |
+| `--name <name>` / `BRC_NAME` | 기기 표시 이름(기본 호스트명) |
+| `--allow-dir <path>` | 파일 도구 허용 디렉터리(반복 지정 가능) |
+| `--no-browser` | 등록 주소를 브라우저 대신 콘솔에 표시 |
+| `--forget-relay` / `--logout` | 기존 연결 및 등록 해제 처리 |
+| `--debug` / `BRC_DEBUG=1` | 호출 메타데이터 표시 |
+| `BRC_HOME` | 상태 저장 경로(기본 ~/.brc) |
 
-Full project, relay setup (Docker, Cloudflare Tunnel, VPS) and security notes:
-https://github.com/shahidx0x/better-remote-commander
+[전체 안내](../../README.md) · [개인정보 보호 설정](../../docs/privacy-service.ko.md) · [보안 안내](../../SECURITY.md)
 
-License MIT. Tool core derived from [Desktop Commander MCP](https://github.com/wonderwhy-er/DesktopCommanderMCP) (MIT).
+MIT 라이선스. 도구 코어는 [Desktop Commander MCP](https://github.com/wonderwhy-er/DesktopCommanderMCP)(MIT)를 기반으로 합니다.

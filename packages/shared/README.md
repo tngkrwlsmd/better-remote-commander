@@ -1,5 +1,5 @@
 # brc-shared
 
-Wire protocol and shared types for **Better Remote Commander** (`brc-agent` ? `brc-relay`). Internal dependency; you do not need to install it directly.
+BRC 에이전트와 릴레이가 공유하는 통신 규약 및 TypeScript 자료형입니다. 내부 의존성이므로 일반 사용자가 직접 설치할 필요는 없습니다.
 
-Project: https://github.com/shahidx0x/better-remote-commander � License MIT.
+[전체 프로젝트 안내](../../README.md) · MIT 라이선스
