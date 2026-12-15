@@ -1,3 +1,4 @@
+import { grantTestDevice } from './e2e-access.mjs';
 // Admin checks: dashboard, pause/resume/rename, DCR client management, login rate limit.
 // node scripts/e2e-admin.mjs http://localhost:3000 admin pass
 const [base, user, pass] = process.argv.slice(2);
@@ -5,21 +6,21 @@ const form = (o) => new URLSearchParams(o);
 const step = (n, ok, extra = '') => console.log(`${ok ? 'PASS' : 'FAIL'}  ${n}${extra ? '  ' + extra : ''}`);
 const post = (path, body, cookie) => fetch(`${base}${path}`, { method: 'POST', redirect: 'manual', headers: { ...(cookie ? { cookie } : {}), 'content-type': 'application/x-www-form-urlencoded' }, body: form(body) });
 
-let r = await post('/auth/login', { username: user, password: pass, returnTo: '/admin' });
+let r = await post('/auth/login', { username: user, password: pass, returnTo: '/brc' });
 const cookie = (r.headers.get('set-cookie') ?? '').split(';')[0];
-step('login', r.status === 302 && r.headers.get('location') === '/admin');
+step('login', r.status === 302 && r.headers.get('location') === '/brc');
 
-r = await fetch(`${base}/admin`, { headers: { cookie } });
+r = await fetch(`${base}/brc`, { headers: { cookie } });
 let html = await r.text();
 const deviceId = html.match(/name="device_id" value="([^"]+)"/)?.[1];
 const csrf = html.match(/name="csrf" value="([^"]+)"/)?.[1];
 step('admin forms carry a csrf token', !!csrf);
 step('admin page', r.status === 200 && !!deviceId && /id="activity"/.test(html) && /최근 MCP 호출/.test(html), `device=${deviceId}`);
-r = await post('/admin/device', { device_id: deviceId, action: 'pause' }, cookie);
+r = await post('/brc/device', { device_id: deviceId, action: 'pause' }, cookie);
 step('POST without csrf token is refused', r.status === 403, `status ${r.status}`);
 
-r = await post('/admin/device', { csrf, device_id: deviceId, action: 'pause' }, cookie);
-html = await (await fetch(`${base}/admin`, { headers: { cookie } })).text();
+r = await post('/brc/device', { csrf, device_id: deviceId, action: 'pause' }, cookie);
+html = await (await fetch(`${base}/brc`, { headers: { cookie } })).text();
 step('pause device', r.status === 302 && /일시 중지/.test(html) && /name="action" value="resume"/.test(html));
 
 const meta = await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json();
@@ -46,20 +47,21 @@ const rpc = async (id) => {
   const m = text.match(/^data: (.+)$/m);
   return { status: res.status, body: m ? JSON.parse(m[1]) : JSON.parse(text) };
 };
+await grantTestDevice(base, cookie, pass, reg.client_id, csrf, deviceId);
 let call = await rpc(1);
 step('paused device refuses MCP calls', call.status === 200 && call.body?.result?.isError === true && /paused/i.test(call.body?.result?.content?.[0]?.text ?? ''), `status ${call.status}`);
 
-r = await post('/admin/device', { csrf, device_id: deviceId, action: 'resume' }, cookie);
+r = await post('/brc/device', { csrf, device_id: deviceId, action: 'resume' }, cookie);
 call = await rpc(2);
 step('resume device -> MCP calls work', call.status === 200 && call.body?.result?.isError === false && call.body?.result?.content?.[0]?.text?.includes('brc-admin-ok'), `status ${call.status}`);
 
-r = await post('/admin/device', { csrf, device_id: deviceId, action: 'rename', name: 'Eraydin-PC (renamed)' }, cookie);
-html = await (await fetch(`${base}/admin`, { headers: { cookie } })).text();
+r = await post('/brc/device', { csrf, device_id: deviceId, action: 'rename', name: 'Eraydin-PC (renamed)' }, cookie);
+html = await (await fetch(`${base}/brc`, { headers: { cookie } })).text();
 step('rename device', /Eraydin-PC \(renamed\)/.test(html));
-await post('/admin/device', { csrf, device_id: deviceId, action: 'rename', name: 'Eraydin-PC' }, cookie);
+await post('/brc/device', { csrf, device_id: deviceId, action: 'rename', name: 'Eraydin-PC' }, cookie);
 
 html = await (await fetch(`${base}/auth/clients`, { headers: { cookie } })).text();
-step('DCR client appears in admin', /admin-test/.test(html) && /https:\/\/x\/cb/.test(html));
+step('DCR client appears in admin', /brc-test/.test(html) && /https:\/\/x\/cb/.test(html));
 await post('/auth/clients/delete', { csrf, client_id: reg.client_id }, cookie);
 
 let last;

@@ -17,37 +17,37 @@ async function waitFor(fn, ms = 20_000) { const t0 = Date.now(); while (Date.now
 const pluginBlock = (html, id) => { const i = html.indexOf(`data-plugin="${id}"`); return i < 0 ? '' : html.slice(i, html.indexOf('class="plugin"', i + 10) >>> 0 || undefined); };
 
 // --- login, csrf, device
-let r = await post('/auth/login', { username: user, password: pass, returnTo: '/admin' });
+let r = await post('/auth/login', { username: user, password: pass, returnTo: '/brc' });
 const cookie = (r.headers.get('set-cookie') ?? '').split(';')[0];
-let html = await page('/admin', cookie);
+let html = await page('/brc', cookie);
 // The marketplace page always carries a form (custom install), so the token is always there.
-const csrf = (await page('/admin/marketplace', cookie)).match(/name="csrf" value="([^"]+)"/)?.[1];
+const csrf = html.match(/name="csrf" value="([^"]+)"/)?.[1];
 const deviceId = html.match(/name="device_id" value="([^"]+)"/)?.[1];
 step('admin page has Plugins section + csrf token', !!csrf && !!deviceId && /id="plugins"/.test(html), `device=${deviceId}`);
-const supported = await waitFor(async () => (await page('/admin', cookie)).includes(`href="/admin/marketplace?device=${encodeURIComponent(deviceId)}"`));
+const supported = await waitFor(async () => (await page('/brc', cookie)).includes(`href="/brc/marketplace?device=${encodeURIComponent(deviceId)}"`));
 step('agent reports plugins (protocol `plugins` frame)', !!supported);
 
 // --- marketplace (fixture registry)
-html = await page('/admin/marketplace?q=echo', cookie);
+html = await page('/brc/marketplace?q=echo', cookie);
 step('marketplace search lists registry entries', /data-name="io.example\/echo-npm"/.test(html) && /data-name="io.example\/echo-remote"/.test(html));
 step('registry text is escaped', html.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;') && !html.includes('<script>alert') && !html.includes('href="javascript:'));
 step('Docker entry shown as not supported', /data-name="io.example\/echo-docker"[\s\S]*?not supported \(Docker\)/.test(html));
 step('unpinned npm version not installable', /data-name="io.example\/echo-latest"[\s\S]*?no exact package version/.test(html));
-html = await page('/admin/marketplace/install?name=io.example%2Fecho-remote', cookie);
+html = await page('/brc/marketplace/install?name=io.example%2Fecho-remote', cookie);
 step('install form collects URL variable + secret header', /name="in_var_tenant"/.test(html) && /<input\b[^>]*name="in_header_Authorization"[^>]*type="password"[^>]*>/.test(html));
 
 // --- security: csrf, login required
-r = await post('/admin/plugins/action', { device_id: deviceId, plugin_id: 'x', action: 'disable' }, cookie);
+r = await post('/brc/plugins/action', { device_id: deviceId, plugin_id: 'x', action: 'disable' }, cookie);
 step('POST without csrf token -> 403', r.status === 403, `status ${r.status}`);
-r = await post('/admin/plugins/install', { csrf, source: 'custom', custom_type: 'command', custom_spec: cmdLine, device_id: deviceId });
+r = await post('/brc/plugins/install', { csrf, source: 'custom', custom_type: 'command', custom_spec: cmdLine, device_id: deviceId });
 step('POST without session -> login redirect', r.status === 302 && /\/auth\/login/.test(r.headers.get('location') ?? ''), `status ${r.status}`);
 
 // --- custom command install via plugin_admin
-r = await post('/admin/plugins/install', { csrf, source: 'custom', custom_type: 'command', custom_spec: cmdLine, plugin_id: 'echo-e2e', name: 'Echo e2e', xenv_name_1: 'ECHO_SECRET', xenv_value_1: SECRET, device_id: deviceId }, cookie);
+r = await post('/brc/plugins/install', { csrf, source: 'custom', custom_type: 'command', custom_spec: cmdLine, plugin_id: 'echo-e2e', name: 'Echo e2e', xenv_name_1: 'ECHO_SECRET', xenv_value_1: SECRET, device_id: deviceId }, cookie);
 const installHtml = await r.text();
 step('custom command install', r.status === 200 && /<span class="ok">설치됨<\/span>/.test(installHtml) && !/<span class="err">/.test(installHtml), installHtml.match(/<li>.*?<\/li>/)?.[0]);
-html = await waitFor(async () => { const h = await page('/admin', cookie); return /설치됨/.test(pluginBlock(h, 'echo-e2e')) ? h : null; });
-step('plugin visible in /admin as installed', !!html);
+html = await waitFor(async () => { const h = await page('/brc', cookie); return /설치됨/.test(pluginBlock(h, 'echo-e2e')) ? h : null; });
+step('plugin visible in /brc as installed', !!html);
 step('env key shown, value never rendered', !!html && /set_ECHO_SECRET/.test(html) && !html.includes(SECRET));
 
 // --- MCP: api key, tools
@@ -71,24 +71,24 @@ for (const name of removedTools) {
 }
 
 // --- disable and re-enable in the dashboard
-r = await post('/admin/plugins/action', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', action: 'disable' }, cookie);
-const disabled = await waitFor(async () => /value="enable"/.test(pluginBlock(await page('/admin', cookie), 'echo-e2e')));
+r = await post('/brc/plugins/action', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', action: 'disable' }, cookie);
+const disabled = await waitFor(async () => /value="enable"/.test(pluginBlock(await page('/brc', cookie), 'echo-e2e')));
 step('disable via admin', r.status === 302 && !!disabled);
-r = await post('/admin/plugins/action', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', action: 'enable' }, cookie);
-const enabled = await waitFor(async () => /value="disable"/.test(pluginBlock(await page('/admin', cookie), 'echo-e2e')));
+r = await post('/brc/plugins/action', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', action: 'enable' }, cookie);
+const enabled = await waitFor(async () => /value="disable"/.test(pluginBlock(await page('/brc', cookie), 'echo-e2e')));
 step('re-enable via admin', r.status === 302 && !!enabled);
 
 // --- set env (values only to the agent)
-r = await post('/admin/plugins/env', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', set_ECHO_SECRET: '', xenv_name_1: 'ECHO_OTHER', xenv_value_1: SECRET + '-2' }, cookie);
-html = await waitFor(async () => { const h = await page('/admin', cookie); return /set_ECHO_OTHER/.test(pluginBlock(h, 'echo-e2e')) ? h : null; });
+r = await post('/brc/plugins/env', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', set_ECHO_SECRET: '', xenv_name_1: 'ECHO_OTHER', xenv_value_1: SECRET + '-2' }, cookie);
+html = await waitFor(async () => { const h = await page('/brc', cookie); return /set_ECHO_OTHER/.test(pluginBlock(h, 'echo-e2e')) ? h : null; });
 step('set env vars', r.status === 302 && !!html && /set_ECHO_SECRET/.test(html) && !html.includes(SECRET));
 
 // --- audit
-html = await page('/admin', cookie);
+html = await page('/brc', cookie);
 step('audit has plugin install entry', /plugin\.install\(echo-e2e\)/.test(html));
 // --- remove
-await post('/admin/plugins/action', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', action: 'remove' }, cookie);
-html = await waitFor(async () => { const h = await page('/admin', cookie); return !/data-plugin="echo-e2e"/.test(h) ? h : null; });
+await post('/brc/plugins/action', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', action: 'remove' }, cookie);
+html = await waitFor(async () => { const h = await page('/brc', cookie); return !/data-plugin="echo-e2e"/.test(h) ? h : null; });
 step('remove plugin', !!html);
 
 // --- relay never stored secrets

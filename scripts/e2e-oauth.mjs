@@ -1,3 +1,4 @@
+import { grantTestDevice } from './e2e-access.mjs';
 // End-to-end OAuth + MCP client test against a running relay (simulates claude.ai).
 // node scripts/e2e-oauth.mjs http://localhost:3210 admin test-pass-123
 import { createHash, randomBytes } from 'node:crypto';
@@ -63,6 +64,13 @@ const rpc = async (method, params, id) => {
 const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e', version: '0' } }, 1);
 step('mcp initialize', init.status === 200 && init.body?.result?.serverInfo?.name === 'brc', `server=${init.body?.result?.serverInfo?.name}@${init.body?.result?.serverInfo?.version}`);
 
+const first = await rpc('tools/list', {}, 10);
+step('new client has discovery only', JSON.stringify(first.body?.result?.tools?.map(t=>t.name)) === '["list_devices"]');
+const hidden = await rpc('tools/call', {name:'list_devices',arguments:{}}, 11);
+step('device hidden before explicit grant', JSON.parse(hidden.body?.result?.content?.[0]?.text ?? '{}').devices?.length===0);
+const dashboard=await (await fetch(base+'/brc',{headers:{cookie}})).text();
+const target=dashboard.match(/name="device_id" value="([^"]+)"/)?.[1];
+await grantTestDevice(base, cookie, pass, reg.client_id, csrf, target);
 const list = await rpc('tools/list', {}, 2);
 const names = (list.body?.result?.tools ?? []).map((t) => t.name);
 const expectedTools = ['list_devices', 'project_context', 'search', 'read_files', 'edit_files', 'git', 'run_command', 'jobs', 'checks', 'worktrees'];
