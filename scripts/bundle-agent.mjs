@@ -39,7 +39,7 @@ await writeFile(join(root,windows?'brc-agent.cmd':'brc-agent'),launch,{mode:0o75
 await writeFile(join(root,windows?'review-model.cmd':'review-model'),review,{mode:0o755,flag:'wx'});
 await writeFile(join(root,'REVISION'),revision+'\n',{flag:'wx'});
 const info=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
-await writeFile(join(root,'PACKAGE.json'),JSON.stringify({
+await writeFile(join(root,'brc-package.json'),JSON.stringify({
   schema:1,revision,version:info.version,platform:process.platform,arch:process.arch,node:process.version
 },null,2)+'\n',{flag:'wx'});
 // Verify the copied runtime and the packaged entry point, not the developer's PATH.
