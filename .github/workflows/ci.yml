@@ -57,7 +57,6 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    needs: build-test
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,7 +69,15 @@ jobs:
           docker build -f packages/agent/Dockerfile -t brc/agent:ci .
           trap 'docker rm -fv relay >/dev/null 2>&1 || true' EXIT
           docker run -d --name relay -p 127.0.0.1:3000:3000 -e PUBLIC_URL=http://localhost:3000 -e BRC_ADMIN_PASSWORD="$(openssl rand -hex 20)" -e BRC_SESSION_SECRET="$(openssl rand -hex 32)" brc/relay:ci
-          curl --fail --retry 15 --retry-delay 2 --retry-connrefused http://127.0.0.1:3000/health
+          for attempt in {1..30}; do
+            if curl --silent --fail --max-time 3 http://127.0.0.1:3000/health; then break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' relay)" != true ] || [ "$attempt" = 30 ]; then
+              docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' relay
+              docker logs --tail 20 relay 2>&1 | grep -Ei 'Error|failed|missing|invalid' | cut -c1-120 || true
+              exit 1
+            fi
+            sleep 2
+          done
           curl -fsS http://127.0.0.1:3000/.well-known/oauth-authorization-server | grep -q authorization_endpoint
           docker tag brc/relay:ci "brc-relay-local:git-${GITHUB_SHA:0:12}"
           docker save "brc-relay-local:git-${GITHUB_SHA:0:12}" | gzip -1 > brc-relay.tar.gz
