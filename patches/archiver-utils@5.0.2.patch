@@ -1,0 +1,15 @@
+diff --git a/index.js b/index.js
+index 33a316a87c9beb675a8b10304dff03c31034bffe..2ffc9edc0014ecbf385519cb5ef33d72628404fd 100644
+--- a/index.js
++++ b/index.js
+@@ -83,7 +83,9 @@ utils.normalizeInputSource = function(source) {
+     // Always pipe through a PassThrough stream to guarantee pausing the stream if it's already flowing,
+     // since it will only be processed in a (distant) future iteration of the event loop, and will lose
+     // data if already flowing now.
+-    return source.pipe(new PassThrough());
++    var normalized = new PassThrough();
++    source.pipe(normalized);
++    return normalized;
+   }
+ 
+   return source;

@@ -243,7 +243,7 @@ export async function workspaceBatch(raw: unknown): Promise<ToolResult> {
         writeConcurrency: a.writeConcurrency, durationMs: Math.round(performance.now() - started), note: 'Validate all changes, commit, read back, then run explicitly selected checks (names from checks with action=discover; only when dryRun:false). A failing check does not undo code. dryRun (default true) validates without writing; set dryRun:false to commit. New parent directories must already exist. Per-file atomic publication; multi-file rollback is best-effort, not crash-atomic. ' }, readErrors || checksFailed);
 }
 
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { zodToJsonSchema } from '../core/utils/tool-json-schema.js';
 import type { ServerResult } from '../core/types.js';
 import type { ToolDefinition } from '../core/tool-definitions.js';
 

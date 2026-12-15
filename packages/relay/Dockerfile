@@ -5,6 +5,7 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NODE_OPTIONS=--max-old-space-size=320
 RUN corepack enable
 WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc tsconfig.base.json ./
+COPY patches/ patches/
 COPY packages/shared/package.json packages/shared/tsconfig.json packages/shared/
 COPY packages/relay/package.json packages/relay/tsconfig.json packages/relay/
 COPY packages/agent/package.json packages/agent/
@@ -17,6 +18,7 @@ RUN pnpm --filter brc-relay build
 # Reuse the frozen install store, without re-resolving the complete workspace.
 RUN mkdir -p /out/packages/shared /out/packages/relay /out/packages/agent /out/deploy/arc-gateway \
  && cp package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc /out/ \
+ && cp -a patches /out/ \
  && cp packages/shared/package.json /out/packages/shared/ \
  && cp packages/relay/package.json /out/packages/relay/ \
  && cp packages/agent/package.json /out/packages/agent/ \

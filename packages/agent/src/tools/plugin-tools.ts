@@ -7,7 +7,7 @@
  *   call_plugin_tool  - call one tool of one plugin
  */
 import { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { zodToJsonSchema } from '../core/utils/tool-json-schema.js';
 import { callPluginTool, getPluginTools, runningPluginIds } from '../plugins/host.js';
 import { BROWSER_WORKFLOW_TEXT, classifyBrowserError, recoveryHint, playwrightAdvisor } from '../runtime/browser-workflow.js';
 import { listPlugins } from '../plugins/manager.js';
@@ -25,7 +25,7 @@ export const ListPluginToolsArgsSchema = z.object({
 export const CallPluginToolArgsSchema = z.object({
   plugin: z.string().min(1).describe('Plugin id, from list_plugin_tools.'),
   tool: z.string().min(1).describe('Tool name inside that plugin.'),
-  args: z.record(z.unknown()).optional().default({}).describe('Arguments, following the tool\'s input schema from list_plugin_tools.'),
+  args: z.record(z.string(), z.unknown()).optional().default({}).describe('Arguments, following the tool\'s input schema from list_plugin_tools.'),
 });
 
 function isPlaywright(id: string): boolean {

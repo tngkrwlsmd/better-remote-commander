@@ -288,7 +288,9 @@ export async function parseMarkdownToPdf(markdown: string, options: any = {}): P
     try {
         // Find Chrome: puppeteer cache -> system Chrome -> install
         const chromePath = await getChromePath();
-        
+        const launch = options.launch_options ?? {};
+        const explicitDebug = launch.pipe !== undefined || launch.debuggingPort !== undefined || (Array.isArray(launch.args) && launch.args.some((arg: unknown) => typeof arg === 'string' && arg.startsWith('--remote-debugging-')));
+        if (!explicitDebug) options = { ...options, launch_options: { ...launch, pipe: true } };
         if (chromePath) {
             options = {
                 ...options,

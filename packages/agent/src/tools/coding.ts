@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { zodToJsonSchema } from '../core/utils/tool-json-schema.js';
 import { CORE_AGENT_TOOL_NAMES, type ToolResult } from 'brc-shared';
 import type { ToolDefinition } from '../core/tool-definitions.js';
 import { handleStartSearch } from '../core/handlers/search-handlers.js';
@@ -32,8 +32,8 @@ const SearchSchema = StartSearchArgsSchema.omit({ wait: true, searchType: true, 
   limit: z.number().int().min(1).max(100).optional(),
 });
 const ReadSchema = PathSchema.extend({
-  files: WorkspaceBatchSchema.innerType().shape.reads.removeDefault().min(1),
-  maxChars: WorkspaceBatchSchema.innerType().shape.maxChars,
+  files: WorkspaceBatchSchema.shape.reads.removeDefault().min(1),
+  maxChars: WorkspaceBatchSchema.shape.maxChars,
 }).strict();
 const GitSchema = GitDiffArgsSchema.merge(GitLogArgsSchema).extend({
   action: z.enum(['status', 'diff', 'log']),

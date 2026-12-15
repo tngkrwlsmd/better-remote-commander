@@ -1,6 +1,6 @@
 /** Operations tools: batch_tools (one round trip), agent_status (live queue/health) and cancel_operation. */
 import { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { zodToJsonSchema } from '../core/utils/tool-json-schema.js';
 import type { ToolDefinition } from '../core/tool-definitions.js';
 import type { ServerResult } from '../core/types.js';
 import { BatchSchema, runBatch, BATCH_LIMITS, type BatchInvoker } from '../runtime/fast-batch.js';

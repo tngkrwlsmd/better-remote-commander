@@ -64,7 +64,7 @@ def candidate(service, revision):
         raise Refused('candidate provenance mismatch')
     # Operations-only commits may follow an image build. Do not deploy stale application code.
     paths = ['packages/shared', 'packages/relay', 'packages/agent', 'package.json',
-             'pnpm-lock.yaml','pnpm-workspace.yaml','.npmrc','tsconfig.base.json',
+             'pnpm-lock.yaml','pnpm-workspace.yaml','.npmrc','tsconfig.base.json','patches',
              'deploy/arc-gateway/Dockerfile','deploy/arc-gateway/package.json',
              'deploy/arc-gateway/arc-relay.mjs','deploy/arc-gateway/mcp.mjs',
              'deploy/arc-gateway/reverse-hub.mjs','deploy/arc-gateway/status-snapshot.mjs',

@@ -1,6 +1,6 @@
 /** discover_checks / run_project_checks: manifest-backed verification recipes. Selected IDs only; no shell interpolation, no dependency installation. */
 import { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { zodToJsonSchema } from '../core/utils/tool-json-schema.js';
 import type { ServerResult } from '../core/types.js';
 import type { ToolDefinition } from '../core/tool-definitions.js';
 import { discoverChecks, runProjectChecks } from '../runtime/harness.js';
