@@ -44,7 +44,7 @@ def git(*args):
 
 def compose(service, *args):
     name, key, project, path, _, _ = SERVICES[service]
-    files = ['-f', str(path)]
+    files = ['--env-file', str(ROOT/'.env'), '-f', str(path)] if (ROOT/'.env').is_file() else ['-f', str(path)]
     if service == 'brc':
         files = ['-f', str(ROOT/'docker-compose.yml'), *files, '--profile', 'local']
     return docker('compose', '-p', project, *files, *args, timeout=100)
@@ -248,6 +248,10 @@ def locked(path):
 
 def assess(service, revision):
     name,key,project,path,_,_=SERVICES[service]
+    if not path.is_file() or path.is_symlink():
+        raise Refused('private local Compose configuration is missing or not a regular file; see deploy/ORACLE-OPERATIONS.md')
+    if git('ls-files','--',str(path.relative_to(ROOT))):
+        raise Refused('private local Compose configuration must not be tracked in Git')
     tag,new_id=candidate(service,revision)
     old=inspect(name)
     config=path.read_text()

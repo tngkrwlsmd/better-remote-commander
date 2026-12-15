@@ -9,7 +9,18 @@ concurrency:
   group: brc-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  public-tree:
+    name: 공개 저장소 운영정보 검사
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: 공개 커밋 민감정보 검사
+        run: python3 scripts/check-public-tree.py
   build-test:
+    needs: public-tree
     name: 에이전트 빌드 및 테스트 (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
@@ -67,6 +78,7 @@ jobs:
           compression-level: 0
           retention-days: 7
   docker:
+    needs: public-tree
     name: BRC 컨테이너 이미지
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -107,6 +119,7 @@ jobs:
           retention-days: 3
 
   arc-relay:
+    needs: public-tree
     name: ARC 게이트웨이 이미지
     runs-on: ubuntu-latest
     timeout-minutes: 25

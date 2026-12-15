@@ -1,0 +1,35 @@
+# 이 파일은 예제입니다. 실제 운영 설정은 docker-compose.override.yml에 복사하여 별도로 관리하세요.
+services:
+  relay:
+    image: brc-relay-local:git-REPLACE_WITH_VERIFIED_REVISION
+    ports:
+      - "127.0.0.1:8790:3001"
+    pull_policy: never
+    stop_grace_period: 60s
+    pids_limit: 128
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    volumes:
+      - ${ARC_STATUS_DIR:?set ARC_STATUS_DIR}:/run/arc-status:ro
+      - ${ARC_AUTH_DIR:?set ARC_AUTH_DIR}:/run/arc-auth:rw
+    environment:
+      BRC_ARC_ADMIN: "1"
+      BRC_PRIVATE_ADMIN_PORT: "3001"
+      BRC_PRIVATE_ADMIN_ORIGIN: "https://admin.example.invalid:8443"
+      BRC_ARC_REVERSE: "1"
+      BRC_MAINTENANCE_SOCKET: /tmp/relay-maintenance.sock
+      BRC_ARC_AUTH_SOCKET: /run/arc-auth/auth.sock
+      BRC_ARC_AUDIT_DB: /run/arc-status/arc-audit.sqlite
+      BRC_INVITES_ENABLED: "1"
+      BRC_SECURITY_ALERT_WEBHOOK: ${BRC_SECURITY_ALERT_WEBHOOK:-}

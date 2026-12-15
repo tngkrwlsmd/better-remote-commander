@@ -1,0 +1,36 @@
+# 이 파일은 예제입니다. 실제 운영 설정은 compose.yml에 복사하여 별도로 관리하세요.
+services:
+  phone:
+    # 기존 배포 도구와 복구 호환을 위한 서비스 이름입니다.
+    container_name: arc-relay
+    image: arc-relay-local:git-REPLACE_WITH_VERIFIED_REVISION
+    pull_policy: never
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 60s
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    user: "100:101"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options: {max-size: "2m", max-file: "3"}
+    entrypoint: [node]
+    command: [/app/arc-relay/arc-relay.mjs]
+    environment:
+      ARC_PUBLIC_ORIGIN: ${ARC_PUBLIC_ORIGIN:?set ARC_PUBLIC_ORIGIN}
+      ARC_AUTH_SOCKET: /run/arc-auth/auth.sock
+      ARC_MAINTENANCE_SOCKET: /tmp/relay-maintenance.sock
+    volumes:
+      - ${ARC_AUTH_DIR:?set ARC_AUTH_DIR}:/run/arc-auth:ro
+      - ${ARC_STATUS_DIR:?set ARC_STATUS_DIR}:/run/arc-status:rw
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8889/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

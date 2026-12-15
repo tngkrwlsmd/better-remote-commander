@@ -7,3 +7,26 @@ data/
 dist-pack/
 /tools/
 *.cpuprofile
+
+# 운영 환경 전용 자료 (예제 파일은 추적 가능)
+/.env.*
+!/.env.example
+**/.env
+**/.env.*
+!**/.env.example
+/docker-compose.override.yml
+/deploy/arc-gateway/compose.yml
+**/.brc/
+**/.ssh/
+**/backups/
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.db-wal
+**/*.db-shm
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.gpg
+**/*.bak

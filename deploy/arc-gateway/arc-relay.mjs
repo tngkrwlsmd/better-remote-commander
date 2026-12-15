@@ -119,7 +119,8 @@ export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,revers
 
 if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL(realpathSync(process.argv[1])).href){
  const port=Number(process.env.ARC_RELAY_PORT??8889);
- const publicBase=process.env.ARC_PUBLIC_ORIGIN??'https://relay.example.invalid';
+ const publicBase=process.env.ARC_PUBLIC_ORIGIN;
+ if(!publicBase)throw Error('ARC_PUBLIC_ORIGIN required');
  const socket=process.env.ARC_AUTH_SOCKET;
  if(!socket)throw Error('ARC_AUTH_SOCKET required');
  const query=arcAuthClient(socket);

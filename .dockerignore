@@ -21,3 +21,16 @@ data
 dist-pack
 .cache
 **/.cache
+
+# 로컬 운영 설정 및 복구 자료를 빌드 문맥에서 제외
+docker-compose.override.yml
+deploy/arc-gateway/compose.yml
+**/backups
+**/backups/**
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.db-wal
+**/*.db-shm
+**/*.gpg
+**/*.bak

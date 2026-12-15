@@ -27,6 +27,19 @@ class Deployment(unittest.TestCase):
         with self.assertRaises(d.Refused):
             d.check_preflight(dict(good,offlineDevices=2,activeJobs=1))
 
+    def test_rejects_missing_or_tracked_private_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            path=root/'compose.yml'
+            services={'arc':('fixture','phone','fixture',path,0,'/mcp')}
+            with patch.object(d,'ROOT',root),patch.object(d,'SERVICES',services),patch.object(d,'candidate') as candidate:
+                with self.assertRaisesRegex(d.Refused,'missing'):d.assess('arc','1234567')
+                candidate.assert_not_called()
+                path.write_text('services:\n  phone:\n    image: old\n')
+                with patch.object(d,'git',return_value='compose.yml'):
+                    with self.assertRaisesRegex(d.Refused,'must not be tracked'):d.assess('arc','1234567')
+                candidate.assert_not_called()
+
     def test_image_update_preserves_config(self):
         self.assertEqual(d.replace_image('services:\n  relay:\n    image: old\n    stop_grace_period: 60s\n','new'),
                          'services:\n  relay:\n    image: new\n    stop_grace_period: 60s\n')
