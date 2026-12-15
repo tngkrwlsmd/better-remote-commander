@@ -83,6 +83,15 @@ def replace_image(source, tag):
     image_line(source)
     return re.sub(r'^    image: [^\s#]+[ \t]*$', '    image: '+tag, source, count=1, flags=re.M)
 
+def arc_bridge_config(source):
+    # Deliberately support only the known host-network configuration.
+    old = '    network_mode: host\n'
+    env = '    environment:\n'
+    if source.count(old)!=1 or source.count(env)!=1 or 'ARC_RELAY_BIND:' in source or re.search(r'^    ports:',source,re.M):
+        raise Refused('unexpected ARC network configuration; manual review required')
+    return source.replace(old,'    ports:\n      - "127.0.0.1:8889:8889"\n',1).replace(
+        env,env+'      ARC_RELAY_BIND: "0.0.0.0"\n',1)
+
 def atomic_write(path, content):
     old = path.stat()
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
@@ -284,7 +293,8 @@ def safe_stop(name, offline_review, expected=None):
     if stopped['Running'] or stopped['ExitCode']!=0 or stopped['OOMKilled']:
         raise Refused('container did not exit normally')
 
-def apply(service, revision, offline_review):
+def apply(service, revision, offline_review, arc_bridge=False):
+    if arc_bridge and service!='arc':raise Refused('bridge migration is ARC only')
     name,key,_,path,_,_=SERVICES[service]
     if os.geteuid()!=0: raise Refused('apply requires root for the existing watchdog lock')
     if git('status','--porcelain'):raise Refused('worktree is not clean')
@@ -294,6 +304,7 @@ def apply(service, revision, offline_review):
         BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True)
         directory=Path(tempfile.mkdtemp(prefix=service+'-',dir=BACKUPS))
         original=path.read_bytes()
+        new_config=replace_image(arc_bridge_config(config) if arc_bridge else config,tag)
         (directory/'compose.original').write_bytes(original)
         (directory/'images.json').write_text(json.dumps({'old':old['Image'],'new':new_id,'offlineReview':offline_review}))
         print('protected backup:',directory,flush=True)
@@ -305,7 +316,7 @@ def apply(service, revision, offline_review):
                 raise Refused('configuration or container changed after backup')
             safe_stop(name,offline_review,old['Id'])
             save_logs(old['Id'],directory/'stopped.log')
-            atomic_write(path,replace_image(config,tag).encode())
+            atomic_write(path,new_config.encode())
             changed=True
             compose(service,'up','-d','--no-build','--pull','never','--force-recreate','--no-deps',key)
             ready(service,new_id)
@@ -359,13 +370,17 @@ def main():
     p.add_argument('service',choices=SERVICES)
     p.add_argument('revision')
     p.add_argument('--apply',action='store_true')
+    p.add_argument('--arc-bridge',action='store_true',help='migrate the known ARC host network to loopback-published bridge with guarded rollback')
     p.add_argument('--offline-reviewed',default='',help='optional operator note about offline devices (audit only)')
     args=p.parse_args()
     try:
         if args.apply:
-            apply(args.service,args.revision,args.offline_reviewed)
+            apply(args.service,args.revision,args.offline_reviewed,args.arc_bridge)
         else:
             tag,_,_,_,problems=assess(args.service,args.revision)
+            if args.arc_bridge:
+                if args.service!='arc':raise Refused('bridge migration is ARC only')
+                arc_bridge_config(SERVICES['arc'][3].read_text())
             print(json.dumps({'candidate':tag,'eligible':not problems,'blockers':problems},ensure_ascii=False))
             if problems:return 2
     except (Refused,OSError,ValueError,subprocess.SubprocessError) as exc:

@@ -5,7 +5,12 @@ import {createHash} from 'node:crypto';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {createArcRelay} from './arc-relay.mjs';
+import {createArcRelay,arcBindAddress} from './arc-relay.mjs';
+test('ARC bind defaults to loopback and rejects unexpected addresses',()=>{
+ assert.equal(arcBindAddress({}),'127.0.0.1');
+ assert.equal(arcBindAddress({ARC_RELAY_BIND:'0.0.0.0'}),'0.0.0.0');
+ for(const address of ['', '::', 'localhost', '192.0.2.1'])assert.throws(()=>arcBindAddress({ARC_RELAY_BIND:address}));
+});
 import {createArcAudit} from './audit.mjs';
 const base='https://arc.example.test';
 const catalog=JSON.parse(readFileSync(new URL('./android-tools.json',import.meta.url),'utf8'));

@@ -15,6 +15,13 @@ import { createArcMcp } from './mcp.mjs';
 import { publishArcStatus } from './status-snapshot.mjs';
 import { createArcAudit } from './audit.mjs';
 
+// Loopback remains the safe default. Bridge deployments must explicitly opt in
+// and publish the container port on host loopback only.
+export function arcBindAddress(env=process.env) {
+  const address=env.ARC_RELAY_BIND??'127.0.0.1';
+  if(address!=='127.0.0.1'&&address!=='0.0.0.0')throw Error('Invalid ARC_RELAY_BIND');
+  return address;
+}
 const SCOPE = 'mcp:tools';
 const sha = value => createHash('sha256').update(value).digest('hex');
 function json(res,status,body,headers={}) {
@@ -143,5 +150,6 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
   catch{clearTimeout(timer);console.error('ARC shutdown failed');process.exit(1);}
  }
  process.on('SIGTERM',stop);process.on('SIGINT',stop);
- server.listen(port,'127.0.0.1',()=>console.log('ARC Relay listening on loopback:'+port));
+ const bind=arcBindAddress();
+ server.listen(port,bind,()=>console.log('ARC Relay listening on '+bind+':'+port));
 }

@@ -45,6 +45,16 @@ class Deployment(unittest.TestCase):
                          'services:\n  relay:\n    image: new\n    stop_grace_period: 60s\n')
         with self.assertRaises(d.Refused):d.replace_image('services:\n','new')
 
+    def test_arc_bridge_config_preserves_other_settings(self):
+        old='services:\n  phone:\n    image: old\n    network_mode: host\n    environment:\n      ARC_AUTH_SOCKET: /run/arc-auth/auth.sock\n'
+        new=d.arc_bridge_config(old)
+        self.assertNotIn('network_mode:',new)
+        self.assertIn('127.0.0.1:8889:8889',new)
+        self.assertIn('ARC_RELAY_BIND: "0.0.0.0"',new)
+        self.assertIn('ARC_AUTH_SOCKET: /run/arc-auth/auth.sock',new)
+        for invalid in (new,old+'    ports:\n',old+'    network_mode: host\n'):
+            with self.assertRaises(d.Refused):d.arc_bridge_config(invalid)
+
     def test_refuses_changed_container_before_stop(self):
         with patch.object(d,'inspect',return_value={'Id':'replacement'}),patch.object(d,'docker') as docker:
             with self.assertRaises(d.Refused):d.safe_stop('container','','old')
@@ -100,10 +110,11 @@ class Deployment(unittest.TestCase):
                 self.assertTrue(unknown.exists())
 
     def test_success_and_guarded_rollback(self):
-        for fail in (False,True):
-            with self.subTest(fail=fail),tempfile.TemporaryDirectory() as tmp:
+        for fail,bridge in ((False,False),(True,False),(False,True),(True,True)):
+            with self.subTest(fail=fail,bridge=bridge),tempfile.TemporaryDirectory() as tmp:
                 path=Path(tmp)/'compose.yml'
                 original=b'services:\n  phone:\n    image: old\n'
+                if bridge:original+=b'    network_mode: host\n    environment:\n      ARC_AUTH_SOCKET: /run/arc-auth/auth.sock\n'
                 path.write_bytes(original)
                 old={'Id':'old-container','Image':'old-id','State':{'Running':True}}
                 new={'Id':'new-container','Image':'new-id','State':{'Running':True}}
@@ -116,14 +127,17 @@ class Deployment(unittest.TestCase):
                     if fail and image=='new-id':raise d.Refused('failed health')
                 with patch.object(d,'SERVICES',{'arc':('fixture','phone','fixture',path,0,'/mcp')}),patch.object(d,'BACKUPS',Path(tmp)/'backups'),patch.object(d.os,'geteuid',return_value=0),patch.object(d,'git',return_value=''),patch.object(d,'locked',side_effect=lambda _:nullcontext()),patch.object(d,'assess',return_value=('new','new-id',old,original.decode(),[])),patch.object(d,'inspect',side_effect=lambda *a:current[0]),patch.object(d,'safe_stop') as stop,patch.object(d,'save_logs'),patch.object(d,'backup_db'),patch.object(d,'compose',side_effect=replace),patch.object(d,'ready',side_effect=verify):
                     if fail:
-                        with self.assertRaises(d.Refused):d.apply('arc','1234567','')
+                        with self.assertRaises(d.Refused):d.apply('arc','1234567','',bridge)
                         self.assertEqual(calls,['new-id','old-id'])
                         self.assertEqual(path.read_bytes(),original)
                         self.assertEqual(stop.call_count,2)
                     else:
-                        d.apply('arc','1234567','')
+                        d.apply('arc','1234567','',bridge)
                         self.assertEqual(calls,['new-id'])
                         self.assertIn(b'image: new',path.read_bytes())
+                        if bridge:
+                            self.assertIn(b'127.0.0.1:8889:8889',path.read_bytes())
+                            self.assertNotIn(b'network_mode:',path.read_bytes())
                         self.assertEqual(stop.call_count,1)
 
 if __name__=='__main__':unittest.main()
