@@ -158,7 +158,7 @@ test('real CLI M during countdown cancels autostart until an explicit choice', {
   } finally { await stop(p); }
 });
 
-test('protected background CLI pauses remote work until the device decides and persists only approval', {timeout:30000}, async () => {
+test('protected background CLI rejects elevated startup or pauses remote work until local approval', {timeout:30000}, async () => {
   const home = path.join(scratch,'review-service');
   await fs.mkdir(home,{mode:0o700});
   const relay = await buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3210',trustProxy:false,
@@ -171,8 +171,20 @@ test('protected background CLI pauses remote work until the device decides and p
   const token = relay.store.issueDeviceToken(id,owner,'Review Device','linux');
   await fs.writeFile(path.join(home,'device.json'),JSON.stringify({...saved,relayUrl:url,deviceId:id,deviceToken:token}));
   const { reviewModel } = await import('../dist/runtime/model-review.js');
+  const { detectLocalPrivilege } = await import('../dist/runtime/local-privilege.js');
+  const privilege = detectLocalPrivilege();
   const cli = childCli(home,['--non-interactive','--no-browser','--privacy-lock']);
   try {
+    // Hosted Windows runners can be elevated. Test fail-closed behavior rather
+    // than bypassing the production privilege check or silently skipping it.
+    if (privilege !== 'standard') {
+      assert.equal(await cli.exited, 2);
+      assert.match(cli.output,/Protected mode requires a non-elevated local account/);
+      assert.doesNotMatch(cli.output,/Ready: relay|Connecting to/);
+      assert.equal(relay.hub.list().length,0);
+      await assert.rejects(fs.stat(path.join(home,'privacy-model-choice.json')),{code:'ENOENT'});
+      return;
+    }
     await until(()=>cli.output.includes('Ready: relay'),cli);
     assert.equal(relay.hub.get(id).info.privacy.canChange,true);
     assert.equal(relay.hub.requestPrivacy(id,'other','off'),false);
