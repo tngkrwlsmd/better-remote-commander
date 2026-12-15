@@ -31,6 +31,12 @@ jobs:
       - run: pnpm build
       - name: Privacy and device ownership checks
         run: node --test packages/agent/test/model-review.test.mjs packages/agent/test/privacy-model.test.mjs packages/agent/test/privacy-lock.test.mjs packages/relay/test/hub-hardening.test.mjs
+      - name: Security regression, ARC gateway and deployment guard
+        if: runner.os == 'Linux'
+        run: |
+          node --test packages/agent/test/protected-maintenance.test.mjs packages/relay/test/security-hardening.test.mjs deploy/arc-gateway/access-db.test.mjs deploy/arc-gateway/mcp.test.mjs deploy/arc-gateway/device-status.test.mjs
+          python3 deploy/test-deploy-platform.py
+          pnpm audit --prod
       - run: pnpm test:unit
       - run: pnpm test:e2e
         env:
@@ -88,6 +94,47 @@ jobs:
           path: |
             brc-relay.tar.gz
             SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  arc-relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build ARC gateway and verify fail-closed loopback behavior
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="arc-relay-local:git-${GITHUB_SHA:0:12}"
+          docker build -f deploy/arc-gateway/Dockerfile --build-arg SOURCE_REVISION="$GITHUB_SHA" --build-arg SOURCE_TREE="$(git rev-parse HEAD^{tree})" -t "$tag" .
+          trap 'docker rm -fv arc-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name arc-ci --network host --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 \
+            --tmpfs /run/arc-status:rw,nosuid,nodev,noexec,uid=100,gid=101,mode=0700 \
+            -e ARC_AUTH_SOCKET=/run/arc-auth/missing.sock -e ARC_PUBLIC_ORIGIN=https://arc.example.invalid -e ARC_RELAY_PORT=18889 "$tag"
+          for attempt in {1..30}; do
+            if curl -fsS --max-time 3 http://127.0.0.1:18889/health; then break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' arc-ci)" != true ] || [ "$attempt" = 30 ]; then
+              docker logs --tail 20 arc-ci
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(curl --max-time 5 -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18889/arc/mcp)" = 401
+          test "$(curl --max-time 5 -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18889/ready)" = 503
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag")" = "$GITHUB_SHA"
+          docker save "$tag" | gzip -1 > arc-relay.tar.gz
+          sha256sum arc-relay.tar.gz > ARC-SHA256SUMS.txt
+          sha256sum -c ARC-SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arc-relay-Linux-x64
+          path: |
+            arc-relay.tar.gz
+            ARC-SHA256SUMS.txt
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
