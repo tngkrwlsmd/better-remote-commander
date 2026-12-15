@@ -15,7 +15,7 @@
 
 | 산출물 | 용도 | 기본 보관 |
 |---|---|---|
-| brc-agent-Linux-x64 / brc-agent-Windows-x64 | Node.js 24용 실행 패키지 | 7일 |
+| brc-agent-Linux-x64 / brc-agent-Windows-x64 | Node.js 24 내장 실행 패키지 | 7일 |
 | brc-relay-Linux-x64 | BRC 릴레이 Docker 이미지 | 3일 |
 | arc-relay-Linux-x64 | ARC 게이트웨이 Docker 이미지 | 3일 |
 
@@ -28,3 +28,5 @@ GitHub 빌드는 운영 서버나 기기를 변경하지 않습니다. 운영 �
 ## 공개 저장소와 운영 설정 분리
 
 실제 설정은 서버 내부의 Git 제외 파일로 유지합니다. [운영 안내 및 설정 예제](../deploy/ORACLE-OPERATIONS.md)를 참고하세요. 현재 소스의 민감정보 검사는 `python3 scripts/check-public-tree.py`로 실행합니다. 공개 이전의 Git 이력에 남은 정보는 현재 파일 삭제만으로 지워지지 않습니다. 인증정보 유출이 의심되면 폐기·교체하고 이력 정리는 별도 승인 후 수행합니다.
+
+에이전트 실행 패키지에는 Node.js 24 런타임과 라이선스가 포함됩니다. 패키지 실행 스크립트는 내장 런타임을 사용하며 `--version`으로 연결 없이 버전을 확인할 수 있습니다. 정식 설치·자동 업데이트 프로그램은 별도 개발 대상입니다.

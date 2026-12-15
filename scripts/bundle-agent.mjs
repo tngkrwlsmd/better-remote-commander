@@ -1,14 +1,49 @@
-import { writeFile, access } from 'node:fs/promises';
-import { join } from 'node:path';
-const root = '.agent-package';
+import { writeFile, access, copyFile, mkdir, chmod, stat } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+
+const root=resolve('.agent-package');
+const revision=process.env.GITHUB_SHA;
+if(!/^[a-f0-9]{40}$/.test(revision??''))throw Error('GITHUB_SHA must be the verified full source revision');
+if(process.versions.node.split('.')[0]!=='24')throw Error('Package with the supported Node.js 24 runtime');
 await access(join(root,'dist','cli.js'));
-const windows = process.platform === 'win32';
-const launch = windows
-  ? '@echo off\r\nnode "%~dp0dist\\cli.js" %*\r\nif errorlevel 1 pause\r\n'
-  : '#!/bin/sh\nexec node "$(dirname "$0")/dist/cli.js" "$@"\n';
+const windows=process.platform==='win32';
+const runtime=join(root,'runtime');
+await mkdir(runtime,{mode:0o755});
+const binary=join(runtime,windows?'node.exe':'node');
+await copyFile(process.execPath,binary);
+if(!windows)await chmod(binary,0o755);
+// Official setup-node archives contain their license beside node.exe or above bin/node.
+// The explicit path is for an equivalent distribution with a different layout.
+const licensePaths=process.env.BRC_NODE_LICENSE?[process.env.BRC_NODE_LICENSE]:
+  [join(dirname(process.execPath),'LICENSE'),join(dirname(dirname(process.execPath)),'LICENSE')];
+let license;
+for(const file of licensePaths){
+  try{
+    const info=await stat(file);
+    if(!info.isFile()||info.size>2*1024*1024)continue;
+    const bytes=await readFile(file);
+    if(bytes.toString('utf8').includes('Node.js')){license=bytes;break;}
+  }catch{}
+}
+if(!license)throw Error('Node.js distribution license not found');
+await writeFile(join(runtime,'LICENSE'),license,{flag:'wx',mode:0o644});
+const launch=windows
+  ? '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0dist\\cli.js" %*\r\nexit /b %errorlevel%\r\n'
+  : '#!/bin/sh\nexec "$(dirname "$0")/runtime/node" "$(dirname "$0")/dist/cli.js" "$@"\n';
+const review=windows
+  ? '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0dist\\cli.js" --review-model\r\npause\r\n'
+  : '#!/bin/sh\nexec "$(dirname "$0")/runtime/node" "$(dirname "$0")/dist/cli.js" --review-model\n';
 await writeFile(join(root,windows?'brc-agent.cmd':'brc-agent'),launch,{mode:0o755,flag:'wx'});
-const review = windows
-  ? '@echo off\r\nnode "%~dp0dist\\cli.js" --review-model\r\npause\r\n'
-  : '#!/bin/sh\nexec node "$(dirname "$0")/dist/cli.js" --review-model\n';
 await writeFile(join(root,windows?'review-model.cmd':'review-model'),review,{mode:0o755,flag:'wx'});
-await writeFile(join(root,'REVISION'),process.env.GITHUB_SHA+'\n',{flag:'wx'});
+await writeFile(join(root,'REVISION'),revision+'\n',{flag:'wx'});
+const info=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
+await writeFile(join(root,'PACKAGE.json'),JSON.stringify({
+  schema:1,revision,version:info.version,platform:process.platform,arch:process.arch,node:process.version
+},null,2)+'\n',{flag:'wx'});
+// Verify the copied runtime and the packaged entry point, not the developer's PATH.
+const check=spawnSync(binary,[join(root,'dist','cli.js'),'--version'],{encoding:'utf8',timeout:20000});
+if(check.status!==0||!check.stdout.startsWith('brc-agent ')||/connecting|pairing/i.test(check.stdout+check.stderr))
+  throw Error('Portable agent version smoke test failed');
+console.log('Portable agent verified: '+check.stdout.trim());

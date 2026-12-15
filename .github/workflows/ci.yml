@@ -44,7 +44,7 @@ jobs:
       - name: 소스 컴파일
         run: pnpm build
       - name: 개인정보 보호 및 기기 소유권 검사
-        run: node --test packages/agent/test/model-review.test.mjs packages/agent/test/privacy-model.test.mjs packages/agent/test/privacy-lock.test.mjs packages/relay/test/hub-hardening.test.mjs
+        run: node --test packages/agent/test/model-review.test.mjs packages/agent/test/privacy-model.test.mjs packages/agent/test/privacy-lock.test.mjs packages/agent/test/local-privilege.test.mjs packages/agent/test/protected-jobs.test.mjs packages/relay/test/hub-hardening.test.mjs
       - name: 보안 회귀 검사 및 ARC 게이트웨이·배포 보호 검사
         if: runner.os == 'Linux'
         run: |

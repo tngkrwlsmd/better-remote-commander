@@ -91,7 +91,7 @@ export class WsClient {
   }
 
   /** Pause only when idle, so opening local settings never cancels an in-flight tool call. */
-  pauseForSettings(): boolean { if (this.settingsPaused || this.callsInFlight > 0) return false; this.settingsPaused = true; return true; }
+  pauseForSettings(): boolean { if (this.settingsPaused || this.callsInFlight > 0 || this.opts.approvedCommand?.hasActiveJobs()) return false; this.settingsPaused = true; return true; }
   resumeAfterSettings(): void { this.settingsPaused = false; }
 
   start(): void { this.stopped = false; if (!this.opts.privacyLock) this.plugins.start(); this.connect(); }
@@ -100,6 +100,7 @@ export class WsClient {
     this.stopped = true;
     this.welcomed = false;
     this.plugins.stop();
+    this.opts.approvedCommand?.stopJobs();
     this.scheduler.cancelAll('Agent stopping.');
     this.privacyChange?.abort();
     this.clearPongTimer();
@@ -122,7 +123,7 @@ export class WsClient {
     ws.on('open', () => {
       this.backoff = DEFAULTS.reconnectMinMs;
       this.unauthorizedCount = 0;
-      this.send({ type: 'hello', protocol: BRC_PROTOCOL_VERSION, device: this.deviceInfo(), tools: this.opts.privacyLock ? this.opts.tools.filter(tool => tool.name === 'read_files' || ((this.opts.protectedMaintenance || this.opts.approvedCommand) && tool.name === 'run_command')) : this.opts.tools });
+      this.send({ type: 'hello', protocol: BRC_PROTOCOL_VERSION, device: this.deviceInfo(), tools: this.opts.privacyLock ? this.opts.tools.filter(tool => tool.name === 'read_files' || ((this.opts.protectedMaintenance || this.opts.approvedCommand) && tool.name === 'run_command') || (!!this.opts.approvedCommand && tool.name === 'jobs')) : this.opts.tools });
       this.armPongTimer();
       this.log('info', 'Connected, hello sent');
       try { this.opts.onConnected?.(); } catch { /* listener errors must not break the socket */ }
@@ -267,6 +268,7 @@ export class WsClient {
         return withCallContext({ id: msg.id, client: msg.client ?? null, remote: true, signal, deadline }, async () => {
           const args = msg.args && typeof msg.args === 'object' && !Array.isArray(msg.args) ? msg.args : {};
           if (this.opts.privacyLock) {
+            if (msg.tool === 'jobs' && this.opts.approvedCommand) return this.opts.approvedCommand.callJob(args,signal);
             if (msg.tool === 'run_command') {
               if (args.program === 'brc-maintenance' && this.opts.protectedMaintenance) return this.opts.protectedMaintenance.call(args, this.opts.callTool, msg.id, signal);
               if (this.opts.approvedCommand) return this.opts.approvedCommand.call(args, this.opts.callTool, signal);

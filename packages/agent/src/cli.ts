@@ -31,6 +31,7 @@ applyLegacyEnv();
 import { WsClient } from './transport/ws-client.js';
 import { PrivacyLock, loadReviewedCopy } from './runtime/privacy-lock.js';
 import { ApprovedCommand, type LocalApproval } from './runtime/approved-command.js';
+import { detectLocalPrivilege } from './runtime/local-privilege.js';
 import { ProtectedMaintenance } from './runtime/protected-maintenance.js';
 import { pairDevice, loadCredentials, type DeviceCredentials } from './transport/pairing.js';
 import { synchronizeSavedRemoval,hasPendingRemoval } from './transport/unregister.js';
@@ -52,6 +53,11 @@ function arg(name: string, env?: string, def?: string): string | undefined {
 }
 const flag = (name: string) => process.argv.includes(`--${name}`);
 
+// A version query must never pair or open a second device connection.
+if (process.argv.length===3 && (flag('version')||process.argv[2]==='-v')) {
+  console.log('brc-agent '+AGENT_VERSION+' (core '+CORE_VERSION+')'); process.exit(0);
+}
+
 const debug = flag('debug') || process.env.BRC_DEBUG === '1';
 if (debug) process.env.BRC_DEBUG = '1';
 if (flag('verbose') || debug) activity.setConsoleMode('verbose');
@@ -61,6 +67,7 @@ const log = (level: 'info' | 'warn' | 'error' | 'debug', msg: string) => activit
 if (flag('help')) {
   console.log([
     'brc-agent [options]',
+    '  --version             print version and exit without connecting',
     '  (no options)           first run asks for the relay URL; a saved connection auto-connects after 4 s (Enter = now, M = settings)',
     '  --relay <base-url>     scripted pairing (no menu); --name <name>, --no-browser',
     '  --token <t> --device-id <id>   skip pairing with a pre-issued token (needs --relay)',
@@ -122,6 +129,14 @@ if (flag('logout') || flag('forget-relay')) {
   } catch {
     console.error('Registration removal not completed. Pending work is preserved; retry --logout after connectivity returns.');
     process.exit(1);
+  }
+}
+// A protected agent must not inherit ambient administrative privilege.
+if ((flag('privacy-lock')||flag('privacy-maintenance'))&&!flag('uninstall-service')) {
+  const privilege=detectLocalPrivilege();
+  if(privilege!=='standard'){
+    console.error('Protected mode requires a non-elevated local account. Current privilege: '+privilege+'. No connection was started.');
+    process.exit(2);
   }
 }
 if (process.argv.some((a) => /^--(list-plugins|add-plugin|remove-plugin|enable-plugin|disable-plugin|update-plugins)$/.test(a))) {
@@ -255,7 +270,7 @@ const { registerInstaller } = await import('./plugins/installer.js');
 if (!privacyLock) registerInstaller();
 const pluginsOff = !!privacyLock || flag('no-plugins') || (process.env.BRC_PLUGINS ?? '').toLowerCase() === 'none';
 setCurrentClient({ name: 'brc-agent', version: AGENT_VERSION });
-const tools = privacyLock ? listTools().filter(tool => tool.name === 'read_files' || (protectedMaintenance && tool.name === 'run_command')) : listTools();
+const tools = privacyLock ? listTools().filter(tool => tool.name === 'read_files' || (protectedMaintenance && tool.name === 'run_command') || (flag('approve-commands') && tool.name === 'jobs')) : listTools();
 const terminalInfo: AgentTerminal = { name: creds.name, relay: creds.relayUrl, deviceId: creds.deviceId, version: AGENT_VERSION, coreVersion: CORE_VERSION, tools: tools.length };
 const visualConsole = !!process.stdout.isTTY && !connection.nonInteractive;
 console.log(visualConsole ? consoleBanner(terminalInfo) : `brc-agent ${AGENT_VERSION} (core ${CORE_VERSION}) - ${tools.length} tools - "${creds.name}" [${creds.deviceId}] -> ${creds.relayUrl}`);

@@ -49,7 +49,8 @@ test('protected transport denies other tools and routes approved commands',async
     await client.onMessage(Buffer.from(JSON.stringify({type:'call',id,tool,args:a})));
   assert.equal(runs,1);
   assert.equal(frames.find(f=>f.id==='exec').result.structuredContent.success,true);
-  for(const id of ['read','job'])assert.equal(frames.find(f=>f.id===id).result.structuredContent.error.code,'PRIVACY_LOCKED');
+  assert.equal(frames.find(f=>f.id==='read').result.structuredContent.error.code,'PRIVACY_LOCKED');
+  assert.equal(frames.find(f=>f.id==='job').result.structuredContent.error.code,'INVALID_ARGUMENT');
 });
 
 test('shell text result can be reviewed and withheld without leaking it',async()=>{
