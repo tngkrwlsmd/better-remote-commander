@@ -35,3 +35,13 @@ test('rejects outside paths before changing links', options, async t => {
   assert.equal(await realpath(good),await realpath(dep));
   assert.equal(await realpath(bad),await realpath(outside));
 });
+
+test('accepts a Windows absolute alias only when its real target is inside', options, async t => {
+  const {base,root,dep} = await fixture(t);
+  const alternate = join(base,'alternate');
+  await symlink(root,alternate,'junction');
+  const link = join(root,'alias');
+  await symlink(join(alternate,'dependency'),link,'junction');
+  assert.equal(await restoreWindowsAgentLinks(root),1);
+  assert.equal(await realpath(link),await realpath(dep));
+});

@@ -19,8 +19,11 @@ export async function restoreWindowsAgentLinks(packageDir) {
       const path = join(dir, name);
       const info = await lstat(path);
       if (info.isSymbolicLink()) {
-        const target = resolve(dirname(path), await readlink(path));
-        if (!inside(root, target)) throw Error('External agent link: ' + relative(root, path));
+        const link = await readlink(path);
+        const target = resolve(dirname(path), link);
+        // Absolute junction targets can use a Windows namespace, short path
+        // or another alias for the same physical package directory.
+        if (!isAbsolute(link) && !inside(root, target)) throw Error('External agent link: ' + relative(root, path));
         const canonical = await realpath(target);
         if (!inside(root, canonical)) throw Error('External agent link target: ' + relative(root, path));
         const targetInfo = await stat(canonical);
