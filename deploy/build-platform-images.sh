@@ -10,8 +10,14 @@ flock -n 9 || { echo 'A platform build is already running.' >&2; exit 1; }
 revision="$(git rev-parse HEAD)"
 tree="$(git rev-parse HEAD^{tree})"
 short="$(git rev-parse --short=12 HEAD)"
-context="$(mktemp -d)"
-trap 'rm -rf -- "$context"' EXIT
+work="$(mktemp -d /tmp/brc-platform-build-XXXXXXXX)"
+context="$work/context"
+trap 'rm -rf --one-file-system -- "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+python3 "$root/scripts/mark-workspace.py" "$(realpath "$work")" platform-build "$$"
+mkdir "$context"
 git archive "$revision" | tar -xf - -C "$context"
 build() {
   docker build --memory 480m --memory-swap 1g --cpu-period 100000 --cpu-quota 100000 \

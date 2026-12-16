@@ -15,6 +15,15 @@ d=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 
 class Deployment(unittest.TestCase):
+    def test_maintenance_is_scheduled_only_when_installed(self):
+        with patch.object(d.Path,'is_file',return_value=False),patch.object(d.subprocess,'run') as run:
+            d.request_storage_maintenance()
+            run.assert_not_called()
+        with patch.object(d.Path,'is_file',return_value=True),patch.object(d.subprocess,'run') as run:
+            d.request_storage_maintenance()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0],['systemctl','start','--no-block','brc-storage-maintenance.service'])
+
     def test_deployment_inputs_ignore_unrelated_development_changes(self):
         def git(*args):
             if args == ('rev-parse','--show-toplevel'):return str(d.ROOT)

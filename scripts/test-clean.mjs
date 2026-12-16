@@ -1,5 +1,5 @@
 // Give every test invocation its own temporary root. Never sweep shared temp.
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -18,6 +18,12 @@ const stop = (signal) => {
 const handlers = signals.map(signal => [signal, () => stop(signal)]);
 for (const [signal, handler] of handlers) process.on(signal, handler);
 try {
+  if (process.platform === 'linux') {
+    const start = readFileSync('/proc/self/stat','utf8').split(')').at(-1).trim().split(/\s+/)[19];
+    const boot = readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
+    writeFileSync(join(scratch,'.brc-workspace.json'),JSON.stringify({schema:1,purpose:'test',
+      pid:process.pid,start_ticks:start,boot_id:boot,created:Math.floor(Date.now()/1000)}),{mode:0o600,flag:'wx'});
+  }
   child = spawn(process.execPath, args, { env, stdio: 'inherit' });
   const result = await new Promise((resolve, reject) => {
     child.once('error', reject);

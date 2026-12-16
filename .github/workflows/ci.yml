@@ -50,6 +50,10 @@ jobs:
         run: |
           node --test packages/agent/test/approved-command.test.mjs packages/agent/test/protected-maintenance.test.mjs packages/relay/test/security-hardening.test.mjs deploy/arc-gateway/access-db.test.mjs deploy/arc-gateway/mcp.test.mjs deploy/arc-gateway/device-status.test.mjs
           python3 deploy/test-deploy-platform.py
+          python3 deploy/test-development-cache.py
+          python3 deploy/test-path-maintenance.py
+          python3 deploy/test-release-compaction.py
+          python3 deploy/test-storage-retention.py
           pnpm audit --prod
       - name: 단위 테스트
         run: pnpm test:unit

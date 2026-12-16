@@ -396,6 +396,16 @@ def apply(service, revision, offline_review, arc_bridge=False):
         except (OSError,ValueError,KeyError,TypeError,sqlite3.Error,Refused) as exc:
             print('backup retention incomplete; preserved remaining recovery data:',str(exc),flush=True)
 
+def request_storage_maintenance():
+    if not (Path('/usr/local/libexec/brc-image-retention.py').is_file()
+            and Path('/etc/systemd/system/brc-storage-maintenance.service').is_file()):
+        return
+    try:
+        subprocess.run(['systemctl','start','--no-block','brc-storage-maintenance.service'],
+                       check=True,capture_output=True,timeout=15)
+    except (OSError,subprocess.SubprocessError):
+        print('Verified deployment retained; storage maintenance could not be scheduled.',flush=True)
+
 def main():
     global ROOT, SERVICES
     p=argparse.ArgumentParser(description=__doc__)
@@ -412,6 +422,7 @@ def main():
     try:
         if args.apply:
             apply(args.service,args.revision,args.offline_reviewed,args.arc_bridge)
+            request_storage_maintenance()
         else:
             verify_release_inputs(args.service)
             tag,_,_,_,problems=assess(args.service,args.revision)
