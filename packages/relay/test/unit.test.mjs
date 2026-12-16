@@ -95,10 +95,11 @@ test('store: per-user device, audit and API-key reads stay isolated', () => {
 
 test('store: tokens expire and revoke', () => {
   const s = new SqliteStore(':memory:');
+  const user=s.createUser('token-owner','fixture-password');
   const now = Date.now();
   const h = (t) => createHash('sha256').update(t).digest('hex');
-  s.insertToken({ token_hash: h('t1'), kind: 'access', client_id: 'c', user_id: 'u', scopes: 'mcp:tools', resource: null, expires_at: now + 1000, created_at: now, revoked: 0 });
-  s.insertToken({ token_hash: h('t2'), kind: 'access', client_id: 'c', user_id: 'u', scopes: 'mcp:tools', resource: null, expires_at: now - 1, created_at: now, revoked: 0 });
+  s.insertToken({ token_hash: h('t1'), kind: 'access', client_id: 'c', user_id: user.id, scopes: 'mcp:tools', resource: null, expires_at: now + 1000, created_at: now, revoked: 0 });
+  s.insertToken({ token_hash: h('t2'), kind: 'access', client_id: 'c', user_id: user.id, scopes: 'mcp:tools', resource: null, expires_at: now - 1, created_at: now, revoked: 0 });
   assert.ok(s.getToken('t1', 'access'));
   assert.equal(s.getToken('t2', 'access'), undefined, 'expired');
   assert.equal(s.getToken('t1', 'refresh'), undefined, 'kind mismatch');
