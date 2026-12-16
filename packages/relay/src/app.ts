@@ -1,4 +1,5 @@
 import { mcpOriginAllowed,rpcError } from 'brc-shared/relay-transport';
+import { mcpInputWithinBudget } from './mcp/input-budget.js';
 /**
  * BRC relay HTTP server (Express; MCP SDK's auth router is Express-native).
  * Routes:
@@ -519,6 +520,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   const handleMcp = async (req: Request, res: Response, userId: string, clientId: string, access: 'read' | 'full' = 'full', allowedDeviceIds: string[] | null = null) => {
     if(!store.getUser(userId))return res.sendStatus(401);
     if(!mcpOriginAllowed(req.headers.origin,publicUrl.origin))return res.status(403).json(rpcError(null,-32600,'Invalid origin'));
+    if (!mcpInputWithinBudget(req.body)) return res.status(413).json(rpcError(null,-32600,'Request structure exceeds limit; split the operation into smaller requests'));
     const server = createMcpServer(hub, store, { userId, clientId }, cfg.relayVersion, access, { estimator, allowedDeviceIds, modelHint: typeof req.headers['x-brc-model'] === 'string' ? req.headers['x-brc-model'] : undefined });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on('close', () => { void transport.close(); void server.close(); });

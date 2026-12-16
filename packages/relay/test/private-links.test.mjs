@@ -84,6 +84,15 @@ test('expired link is rejected',async()=>{
   relay.store.db.prepare('UPDATE connection_links SET expires_at = ?').run(Date.now()-1000);
   assert.equal((await fetch(url,{method:'POST'})).status,404);
 });
+test('oversized MCP structure is refused before device dispatch',async()=>{
+  const url=(await mint('full'))[1];const before=calls.length;
+  const r=await rpc(url,'tools/call',{name:'run_command',arguments:{command:'echo fixture',extra:Array(100001).fill(0)}});
+  assert.equal(r.status,413);assert.match(r.body.error.message,/Request structure exceeds limit/);
+  assert.equal(calls.length,before);
+  const ok=await rpc(url,'tools/call',{name:'run_command',arguments:{command:'echo fixture'}});
+  assert.equal(ok.body.result.content[0].text,'ok:run_command');
+});
+
 test('repeated bad keys are rate limited',async()=>{
   let last;for(let i=0;i<35;i++)last=(await fetch(base+'/c/brc_link_'+'B'.repeat(43)+'/mcp',{method:'POST'})).status;
   assert.equal(last,429);
