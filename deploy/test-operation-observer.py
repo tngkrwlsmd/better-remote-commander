@@ -36,7 +36,9 @@ class ObserverTest(unittest.TestCase):
     def test_event_counter_parser(self):
         spec=importlib.util.spec_from_file_location('events',P(__file__).with_name('operation-events.py'))
         e=importlib.util.module_from_spec(spec);spec.loader.exec_module(e)
-        event='sched:sched_process_exec';self.assertEqual(e.parse('10.0,5,,'+event+','+e.GROUP+',100,100.00,,'),(10.0,event,5))
-        with self.assertRaises(ValueError):e.parse('10.0,<not counted>,,'+event+','+e.GROUP+',100,0.00,,')
-        with self.assertRaises(ValueError):e.parse('10.0,5,,'+event+','+e.GROUP+',100,50.00,,')
+        import struct
+        self.assertEqual(e.cpus('0-1,4'),[0,1,4])
+        with self.assertRaises(ValueError):e.cpus('0-999')
+        a=e.attribute(42);self.assertEqual(len(a),64)
+        self.assertEqual(struct.unpack_from('=IIQQQQQ',a),(2,64,42,0,0,3,0))
 if __name__=='__main__':unittest.main()

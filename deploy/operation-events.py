@@ -1,20 +1,36 @@
 #!/usr/bin/python3
-"""Count selected kernel events in the agent cgroup. Never collect event payloads."""
-import json, os, subprocess, time, tempfile, selectors
+"""Count selected kernel events in the agent cgroup without collecting payloads."""
+import ctypes, json, os, platform, struct, tempfile, time
 from pathlib import Path
 
-GROUP='system.slice/brc-managed-agent.service'
-CGROUP=Path('/sys/fs/cgroup')/GROUP
+CGROUP=Path('/sys/fs/cgroup/system.slice/brc-managed-agent.service')
+TRACE=Path('/sys/kernel/tracing/events')
+CPU_ONLINE=Path('/sys/devices/system/cpu/online')
 EVENTS={'sched:sched_process_exec':'exec','syscalls:sys_enter_openat':'open','syscalls:sys_enter_openat2':'open',
         'syscalls:sys_enter_read':'read','syscalls:sys_enter_write':'write',
         'syscalls:sys_enter_unlink':'unlink','syscalls:sys_enter_unlinkat':'unlink',
         'syscalls:sys_enter_rename':'rename','syscalls:sys_enter_renameat':'rename','syscalls:sys_enter_renameat2':'rename'}
 STATE=Path('/var/lib/brc-operation-events/last.json')
-def parse(line):
-    parts=line.strip().split(',')
-    if len(parts)<7 or parts[3] not in EVENTS:return None
-    if parts[4]!=GROUP or not parts[1].isdigit() or float(parts[6])<99.99:raise ValueError('incomplete counter')
-    return float(parts[0]),parts[3],int(parts[1])
+
+def cpus(text):
+    result=set()
+    for part in text.strip().split(','):
+        a,sep,b=part.partition('-');start=int(a);end=int(b) if sep else start
+        if not 0<=start<=end<256:raise ValueError('unsupported CPU range')
+        result.update(range(start,end+1))
+    if not result:raise ValueError('no online CPU')
+    return sorted(result)
+
+def attribute(event):
+    # Linux perf_event_attr version 0 (64 bytes), count-only tracepoint.
+    # read_format requests count, time_enabled, time_running. No sample buffer.
+    return struct.pack('=IIQQQQQ',2,64,event,0,0,3,0)+bytes(16)
+
+def counter(fd):
+    value,enabled,running=struct.unpack('=QQQ',os.read(fd,24))
+    if enabled!=running:raise ValueError('counter not continuously scheduled')
+    return value
+
 def atomic(path,data):
     fd,tmp=tempfile.mkstemp(prefix='.events-',dir=path.parent)
     try:
@@ -22,42 +38,36 @@ def atomic(path,data):
         os.replace(tmp,path)
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
+
 def main():
-    started=int(time.time());totals={k:0 for k in set(EVENTS.values())}
+    started=int(time.time());totals={k:0 for k in set(EVENTS.values())};fds=[];cg=None
     atomic(STATE,{'time':started,'started':started,'complete':False,'counts':totals})
-    p=None
     try:
-        inode=CGROUP.stat().st_ino
-        p=subprocess.Popen(['/usr/bin/perf','stat','-I','10000','--no-big-num','-x',',','-a','-e',','.join(EVENTS),'-G',GROUP],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,bufsize=0,env={'LANG':'C','PATH':'/usr/bin:/bin','HOME':'/nonexistent'})
-        assert p.stderr is not None
-        sel=selectors.DefaultSelector();sel.register(p.stderr,selectors.EVENT_READ)
-        buf=b'';batch={};interval=None;deadline=time.monotonic()+25
+        if platform.machine()!='x86_64':raise ValueError('unsupported kernel ABI')
+        cpu_list=cpus(CPU_ONLINE.read_text())
+        cg=os.open(CGROUP,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
+        inode=os.fstat(cg).st_ino
+        libc=ctypes.CDLL(None,use_errno=True);libc.syscall.restype=ctypes.c_long
+        for event,name in EVENTS.items():
+            group,trace=event.split(':');eid=int((TRACE/group/trace/'id').read_text())
+            for cpu in cpu_list:
+                attr=ctypes.create_string_buffer(attribute(eid))
+                # x86_64 perf_event_open; PID_CGROUP | FD_CLOEXEC.
+                fd=libc.syscall(298,ctypes.byref(attr),cg,cpu,-1,12)
+                if fd<0:raise OSError(ctypes.get_errno(),'counter open failed')
+                fds.append((fd,name))
         while True:
-            if time.monotonic()>deadline:raise TimeoutError('counter interval missing')
-            if not sel.select(timeout=1):continue
-            data=os.read(p.stderr.fileno(),4096)
-            if not data:raise RuntimeError('counter process exited')
-            buf+=data
-            if len(buf)>16384:raise ValueError('counter line too long')
-            while b'\n' in buf:
-                line,buf=buf.split(b'\n',1);item=parse(line.decode('ascii','replace'))
-                if item is None:continue
-                tick,event,value=item
-                if interval is None:interval=tick
-                if tick!=interval or event in batch:raise ValueError('incomplete interval')
-                batch[event]=value
-                if len(batch)==len(EVENTS):
-                    if CGROUP.stat().st_ino!=inode:raise RuntimeError('cgroup changed')
-                    for e,n in batch.items():totals[EVENTS[e]]+=n
-                    atomic(STATE,{'time':int(time.time()),'started':started,'complete':True,'counts':totals})
-                    batch={};interval=None;deadline=time.monotonic()+25
-    except (OSError,ValueError,RuntimeError,TimeoutError) as exc:
+            time.sleep(10)
+            if CGROUP.stat().st_ino!=inode or cpus(CPU_ONLINE.read_text())!=cpu_list:raise RuntimeError('cgroup or CPU set changed')
+            batch={k:0 for k in totals}
+            for fd,name in fds:batch[name]+=counter(fd)
+            totals=batch
+            atomic(STATE,{'time':int(time.time()),'started':started,'complete':True,'counts':totals})
+    except (OSError,ValueError,RuntimeError,struct.error) as exc:
         atomic(STATE,{'time':int(time.time()),'started':started,'complete':False,'counts':totals})
-        print('kernel observation incomplete:',type(exc).__name__,flush=True)
+        print('kernel observation incomplete:',type(exc).__name__,getattr(exc,'errno',None),flush=True)
         return 1
     finally:
-        if p is not None:
-            p.terminate()
-            try:p.wait(timeout=5)
-            except subprocess.TimeoutExpired:p.kill();p.wait()
+        for fd,_ in fds:os.close(fd)
+        if cg is not None:os.close(cg)
 if __name__=='__main__':raise SystemExit(main())
