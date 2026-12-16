@@ -23,7 +23,7 @@ export function pendingRemoval(db:DatabaseSync,kind:DeviceKind,id:string):Remova
 function transaction<T>(db:DatabaseSync,fn:()=>T):T{
  db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}
 }
-function beginRemoval(db:DatabaseSync,kind:DeviceKind,id:string,owner:string):Removal|null{
+export function beginRemoval(db:DatabaseSync,kind:DeviceKind,id:string,owner:string):Removal|null{
   const d=db.prepare('SELECT device_id,user_id,token_hash FROM '+table(kind)+' WHERE device_id=? AND user_id=?').get(id,owner) as Device|undefined;
   if(!d)return null;
   const previous=pendingRemoval(db,kind,id);
@@ -90,7 +90,7 @@ export function deleteRegistration(db:DatabaseSync,kind:DeviceKind,id:string,own
 export function pruneRemovalReceipts(db:DatabaseSync,now=Date.now()):void{
  db.prepare('DELETE FROM device_unregister WHERE completed_at IS NOT NULL AND completed_at<?').run(now-30*86400000);
 }
-export function registerUnregisterRoutes(app:Express,db:DatabaseSync,rateLimit:RequestHandler,onPending:(kind:DeviceKind,id:string)=>void):void{
+export function registerUnregisterRoutes(app:Express,db:DatabaseSync,rateLimit:RequestHandler,onPending:(kind:DeviceKind,id:string)=>void,onComplete:()=>void=()=>{}):void{
  const prefix='/device/unregister';
  app.post(prefix+'/:action',rateLimit,express.json({limit:'2kb',strict:true}),(req,res)=>{
   const action=req.params.action;
@@ -105,6 +105,7 @@ export function registerUnregisterRoutes(app:Express,db:DatabaseSync,rateLimit:R
      if(r.completed_at===null)finish(db,r,false);
      return r.forced?'forced':'complete';
     });
+    if(state)onComplete();
     return state?res.json({state,operation_id:req.body.operation_id}):res.status(401).json({error:'invalid_receipt'});
    }
    if(action!=='status'&&action!=='begin')return res.status(404).json({error:'unknown_action'});

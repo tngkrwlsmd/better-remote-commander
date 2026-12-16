@@ -42,6 +42,7 @@ import { workspace } from './pages/workspace.js';
 import { arcInventory, inventoryTable, dashboard, accountTable } from './pages/console.js';
 import { registerArcAdminRoutes } from './features/arc-admin.js';
 import { registerUnregisterRoutes,pendingRemoval,requestRemoval,cancelBrcRemoval,pruneRemovalReceipts } from './features/device-unregister.js';
+import { accountState,accountDevices,changeAccount,finishRemovedAccounts } from './features/account-lifecycle.js';
 import { registerArcOwnerRoutes } from './features/arc-owner.js';
 import { registerInviteSignup } from './features/invite-signup.js';
 import { LoginLimiter } from './auth/rate-limit.js';
@@ -147,7 +148,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const user=store.getUser(id)!;
     const path=req.path.replace(/\/+$/,'')||'/';
     const console=operator&&(cfg.privateAdminPort===undefined||privateRequests.has(req))&&
-      (/^\/admin(?:\/|$)/i.test(path)||/^\/auth\/clients(?:\/|$)/i.test(path)||(/^\/auth\/security(?:\/|$)/i.test(path)&&!/^\/auth\/security\/sessions$/i.test(path)));
+      (/^\/admin(?:\/|$)/i.test(path)||/^\/auth\/clients(?:\/|$)/i.test(path)||(/^\/auth\/security(?:\/|$)/i.test(path)&&!/^\/auth\/security\/(?:sessions|personal)(?:\/|$)/i.test(path)));
     workspace.run({username:user.username,operator,console,path,publicOrigin:publicUrl.origin,privateOrigin},next);
   });
   const operatorOnly = (req: Request, res: Response, next: NextFunction) => {
@@ -160,13 +161,13 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   // The ingress channel is established by the server, not by HTTP headers.
   app.use(['/admin','/auth/clients','/api/activity/security'],operatorOnly);
   app.use('/auth/security',(req,res,next)=>{
-    if (/^\/sessions\/?$/i.test(req.path)) return next();
+    if (/^\/(?:sessions\/?$|personal(?:\/|$))/i.test(req.path)) return next();
     return operatorOnly(req,res,next);
   });
 
-  const event = (kind: string, ip: string, ok: boolean) => {
-    try { security.record(kind, ip, ok); } catch { log('error', 'security audit write failed'); }
-    try { store.recordActivity(admin.id, 'security_event', { ts: Date.now(), event: kind, ip, ok }); } catch { log('error', 'security activity write failed'); }
+  const event = (kind: string, ip: string, ok: boolean, userId?:string) => {
+    try { security.record(kind, ip, ok,userId??null); } catch { log('error', 'security audit write failed'); }
+    try { store.recordActivity(admin.id, 'security_event', { ts: Date.now(), event: kind, ip, ok }); if(userId&&userId!==admin.id)store.recordActivity(userId,'security_event',{ts:Date.now(),event:kind,ip,ok}); } catch { log('error', 'security activity write failed'); }
     if (!ok) { log('warn', 'security event: ' + kind); alerts.notify(kind); }
     try { discord.notify(kind); } catch { log('warn','external security notification processing failed'); }
   };
@@ -190,7 +191,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.use('/register', limit('register', 10, 100));
   app.use('/token', limit('token', 60, 600));
   app.use('/revoke', limit('revoke', 30, 300));
-  registerUnregisterRoutes(app,store.db,limit('device_unregister',120,1200),(kind,id)=>{if(kind==='brc')hub.get(id)?.socket.close(4410,'registration removal pending');});
+  registerUnregisterRoutes(app,store.db,limit('device_unregister',120,1200),(kind,id)=>{if(kind==='brc')hub.get(id)?.socket.close(4410,'registration removal pending');},()=>{finishRemovedAccounts(store.db,admin.id);});
   app.use('/device/start', limit('device_start', 10, 100));
   app.use('/device/poll', limit('device_poll', 180, 1200, true));
   const crossSite = (req: Request) => {
@@ -283,7 +284,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
       const url = provider.denyCode(pendingId);
       return url ? res.redirect(url) : res.type('html').send(pages.messagePage('거부됨', '인증 요청을 거부했습니다.', false));
     }
-    try { const url = provider.issueCode(pendingId, userId); event('oauth_consent_approved', req.ip ?? '', true); res.redirect(url); }
+    try { const url = provider.issueCode(pendingId, userId); event('oauth_consent_approved', req.ip ?? '', true,userId); res.redirect(url); }
     catch { res.status(400).type('html').send(pages.messagePage('만료됨', '인증 요청이 만료되었습니다. AI 클라이언트에서 다시 시도하세요.', false)); }
   });
 
@@ -321,19 +322,19 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const wait = Math.max(limiter.locked(key), ipFailures.locked(ip));
     if (wait) return res.status(429).type('html').send(loginPage(safeReturn(returnTo), '시도 횟수를 초과했습니다. 잠시 후 다시 시도하세요.'));
     const user = store.getUserByName(String(username ?? ''));
-    const validPassword = !!user && verifyPassword(String(password ?? ''), user.password_hash);
+    const validPassword = !!user && accountState(store.db,user.id)==='active' && verifyPassword(String(password ?? ''), user.password_hash);
     let valid = validPassword;
     if (valid && user && security.enabled(user.id)) {
       try { valid = security.verify(user.id, String(factor ?? '').trim()); } catch { valid = false; }
     }
     if (!user || !valid) {
       limiter.fail(key); ipFailures.fail(ip);
-      event(validPassword ? 'mfa_login_failed' : 'login_failed', ip, false);
+      event(validPassword ? 'mfa_login_failed' : 'login_failed', ip, false,user?.id);
       return res.status(401).type('html').send(loginPage(safeReturn(returnTo), '로그인 정보 또는 인증번호가 올바르지 않습니다.'));
     }
     limiter.ok(key); ipFailures.ok(ip);
     sessions.issue(res, user.id);
-    event(security.enabled(user.id) ? 'mfa_login_success' : 'login_success', ip, true);
+    event(security.enabled(user.id) ? 'mfa_login_success' : 'login_success', ip, true,user.id);
     res.redirect(safeReturn(returnTo));
   });
   app.get('/auth/logout', (req,res) => {
@@ -343,7 +344,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.post('/auth/logout',(req,res)=>{
     if(!currentUser(req))return res.redirect('/');
     if(crossSite(req)||!sessions.verifyCsrf(req,req.body?.csrf))return res.sendStatus(403);
-    sessions.logout(req,res);event('session_logout',req.ip??'',true);return res.redirect('/');
+    const userId=currentUser(req)!;sessions.logout(req,res);event('session_logout',req.ip??'',true,userId);return res.redirect('/');
   });
 
   app.get('/', (req, res) => {
@@ -374,9 +375,10 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if (row.denied) { store.deleteDeviceCode(row.device_code); return res.status(400).json({ error: 'access_denied' }); }
     if (!row.approved || !row.user_id) return res.status(400).json({ error: 'authorization_pending', interval: DEVICE_POLL_INTERVAL_S });
     const deviceId = device_id || row.device_id || `dev_${row.user_code.replace('-', '').toLowerCase()}`;
+    if(!store.getUser(row.user_id))return res.status(403).json({error:'access_denied'});
     if(pendingRemoval(store.db,'brc',deviceId))return res.status(409).json({error:'unregister_pending'});
     const existing=store.getDevice(deviceId);
-    if(existing && existing.user_id!==row.user_id){event('pairing_owner_mismatch',req.ip??'',false);return res.status(403).json({error:'access_denied'});}
+    if(existing && existing.user_id!==row.user_id){event('pairing_owner_mismatch',req.ip??'',false,row.user_id);return res.status(403).json({error:'access_denied'});}
     let token: string;
     try {
       token = store.issueDeviceToken(deviceId, row.user_id, name || row.client_name, platform ?? null);
@@ -445,7 +447,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if (!row || row.expires_at < Date.now() || row.approved || row.denied) return res.status(404).type('html').send(pages.messagePage('코드 확인 실패', '등록 코드가 없거나 만료 또는 사용되었습니다.', false));
     if (req.body.decision !== 'allow') { store.denyDeviceCode(row.device_code); return res.type('html').send(pages.messagePage('거부됨', '기기 등록을 거부했습니다.', false)); }
     if(!store.approveDeviceCode(row.device_code, userId, row.device_id ?? '')) return res.sendStatus(409);
-    event('device_pairing_approved', req.ip ?? '', true);
+    event('device_pairing_approved', req.ip ?? '', true,currentUser(req)!);
     res.type('html').send(pages.messagePage('기기 등록 승인', `${row.client_name} 기기가 연결할 수 있습니다. 에이전트가 자동으로 등록을 완료합니다.`));
   });
 
@@ -497,7 +499,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const clientId=String(req.body.client_id??''),resource=String(req.body.resource??'');
     if(!userId||!store.oauthGrants(userId).some(g=>g.client_id===clientId&&g.resource===resource))return res.sendStatus(404);
     store.revokeOAuthGrant(userId,clientId,resource);
-    event('oauth_connection_revoked',req.ip??'',true);
+    event('oauth_connection_revoked',req.ip??'',true,currentUser(req)!);
     return res.redirect(303,adminMode?'/auth/clients':'/auth/connections');
   };
   app.get('/auth/connections',requireLogin,(req,res)=>res.set('Cache-Control','no-store').type('html').send(connectionsPage(store.oauthGrants(currentUser(req)!),cfg.publicUrl)));
@@ -515,6 +517,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   const bearer = requireBearerAuth({ verifier: provider, requiredScopes: SCOPES, resourceMetadataUrl: `${cfg.publicUrl}/.well-known/oauth-protected-resource/mcp` });
 
   const handleMcp = async (req: Request, res: Response, userId: string, clientId: string, access: 'read' | 'full' = 'full', allowedDeviceIds: string[] | null = null) => {
+    if(!store.getUser(userId))return res.sendStatus(401);
     if(!mcpOriginAllowed(req.headers.origin,publicUrl.origin))return res.status(403).json(rpcError(null,-32600,'Invalid origin'));
     const server = createMcpServer(hub, store, { userId, clientId }, cfg.relayVersion, access, { estimator, allowedDeviceIds, modelHint: typeof req.headers['x-brc-model'] === 'string' ? req.headers['x-brc-model'] : undefined });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -632,7 +635,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.get('/brc', requireLogin, (req, res) => {
     const userId = currentUser(req)!;
     const online = new Set(hub.list(userId).map((d) => d.deviceId));
-    const devices = store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id), privacy: hub.get(d.device_id)?.info.privacy, privacyPending:!!(hub.get(d.device_id)?.privacyRequest && hub.get(d.device_id)!.privacyRequest!.until>Date.now()), privacyOutcome:hub.get(d.device_id)?.privacyRequest && hub.get(d.device_id)!.privacyRequest!.until<=Date.now()?'timeout':hub.get(d.device_id)?.privacyOutcome, unregisterPending:!!pendingRemoval(store.db,'brc',d.device_id) }));
+    const devices = store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id), unregisterPending:!!pendingRemoval(store.db,'brc',d.device_id) }));
     const selection=auditSelection(req);
     const audit = auditViews(userId,selection);
     res.type('html').send(adminPages.adminPage(cfg.publicUrl, devices, audit, store.auditStats(userId), pluginUi.adminSections(req, userId), pluginUi.flash(req), usageSection(store, userId), store.activityState(userId).latestId,selection));
@@ -646,13 +649,9 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if(action==='delete'||action==='force-delete')return res.redirect(303,'/brc/device/unregister?device_id='+encodeURIComponent(dev.device_id));
     if(pendingRemoval(store.db,'brc',dev.device_id))return res.status(409).type('html').send(pages.messagePage('등록 해제 대기','클라이언트 정리 완료를 기다리는 중입니다.',false));
     switch (action) {
-      case 'privacy-large':
-      case 'privacy-off':
-        if(!hub.requestPrivacy(dev.device_id,userId,action==='privacy-large'?'large':'off'))return res.status(409).type('html').send(pages.messagePage('변경 요청 불가','기기 연결, 보호 모드와 진행 중인 작업을 확인하세요. 시작 옵션으로 모델을 고정한 경우 웹에서 변경할 수 없습니다.',false));
-        break;
       case 'rename': store.renameDevice(dev.device_id, String(name ?? '').trim().slice(0, 80) || dev.name); break;
       case 'pause': store.setDevicePaused(dev.device_id, true); break;
-      case 'resume': store.setDevicePaused(dev.device_id, false); break;
+      case 'resume': if(store.operatorDisabled(dev.device_id))return res.status(403).type('html').send(pages.messagePage('접근 거부','관리자가 비활성화한 기기입니다.',false));store.setDevicePaused(dev.device_id, false); break;
       default: return res.sendStatus(400);
     }
     log('info', `admin: ${action} device ${dev.device_id}`);
@@ -677,21 +676,21 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if(req.body?.confirm!=='yes')return unregisterPage(req,res,'등록 해제 확인이 필요합니다.',400);
     if(req.body.action==='cancel'){
       if(!cancelBrcRemoval(store.db,id,userId))return unregisterPage(req,res,'클라이언트 정리 시작 여부를 확인할 수 없어 취소할 수 없습니다.',409);
-      event('device_unregister_cancelled',req.ip??'',true);
+      event('device_unregister_cancelled',req.ip??'',true,userId);
       return res.redirect(303,'/brc');
     }
     if(req.body.action!=='request')return res.sendStatus(400);
     if(pendingRemoval(store.db,'brc',id))return res.redirect(303,'/brc');
     if(!requestRemoval(store.db,'brc',id,userId))return res.sendStatus(404);
     hub.get(id)?.socket.close(4410,'registration removal pending');
-    event('device_unregister_requested',req.ip??'',true);
+    event('device_unregister_requested',req.ip??'',true,userId);
     return res.redirect(303,'/brc');
   });
 
   /* ---------- Private service operator and personal ARC ---------- */
   const brcInventory=()=>{
-    const rows=store.db.prepare('SELECT d.device_id,d.name,d.platform,d.paused,d.last_seen,u.username FROM devices d JOIN users u ON u.id=d.user_id ORDER BY u.username,d.name').all() as unknown as {device_id:string;name:string;platform:string|null;paused:number;last_seen:number|null;username:string}[];
-    return rows.map(d=>({...d,online:!!hub.get(d.device_id)}));
+    const rows=store.db.prepare('SELECT d.device_id,d.user_id,d.name,d.platform,d.paused,d.last_seen,u.username FROM devices d JOIN users u ON u.id=d.user_id ORDER BY u.username,d.name').all() as unknown as {device_id:string;name:string;platform:string|null;paused:number;last_seen:number|null;username:string;user_id:string}[];
+    return rows.map(d=>{const pending=pendingRemoval(store.db,'brc',d.device_id);return {...d,online:!!hub.get(d.device_id),unregisterPending:!!pending,canCancel:!!pending&&pending.receipt_hash===null&&(pending.prior_paused===0||pending.prior_paused===1)&&accountState(store.db,d.user_id)!=='removing'};});
   };
   app.get('/admin', operatorOnly, (_req,res)=>{
     const users=store.db.prepare('SELECT COUNT(*) AS n FROM users').get() as {n:number};
@@ -700,10 +699,74 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   });
   app.get('/admin/accounts',operatorOnly,(_req,res)=>{
     const users=store.db.prepare('SELECT id,username,created_at FROM users ORDER BY username').all() as unknown as {id:string;username:string;created_at:number}[];
-    res.type('html').send(accountTable(users.map(u=>({username:u.username,created_at:u.created_at,operator:u.id===admin.id}))));
+    res.type('html').send(accountTable(users.map(u=>({id:u.id,username:u.username,created_at:u.created_at,operator:u.id===admin.id,state:accountState(store.db,u.id)}))));
   });
   app.post('/admin/accounts',operatorOnly,requireCsrf,(_req,res)=>res.sendStatus(410));
   app.get('/admin/brc',operatorOnly,(_req,res)=>res.type('html').send(inventoryTable(brcInventory())));
+  const confirmPage=(req:Request,res:Response,title:string,target:string,detail:string,route:string,id:string,action:string,back:string,reauth=false,notice='',status=200)=>{
+    const hidden=(name:string,value:string)=>'<input type="hidden" name="'+name+'" value="'+pages.esc(value)+'">';
+    return res.status(status).set('Cache-Control','no-store').type('html').send(pages.layout(title,'<h1>'+pages.esc(title)+'</h1><div class="panel"><h2>'+pages.esc(target)+'</h2><p>'+pages.esc(detail)+'</p>'+(notice?'<p role="alert" class="err">'+pages.esc(notice)+'</p>':'')+'<form method="post" action="'+route+'">'+hidden('csrf',sessions.csrfToken(req))+hidden('id',id)+hidden('action',action)+(reauth?'<label>현재 비밀번호<input name="password" type="password" required autocomplete="current-password"></label>'+(security.enabled(currentUser(req)!)?'<label>인증번호 또는 복구 코드<input name="factor" autocomplete="one-time-code" required></label>':''):'')+'<label><input type="checkbox" name="confirm" value="yes" required> 변경 내용을 확인했습니다.</label><div class="row"><button type="submit" class="danger">'+pages.esc(title)+'</button><a class="btn secondary" href="'+back+'">취소</a></div></form></div>','narrow'));
+  };
+  const formValue=(req:Request,name:string)=>{const v=req.method==='POST'?req.body?.[name]:req.query[name];return typeof v==='string'?v:'';};
+  const accountAction=(req:Request,res:Response,self:boolean)=>{
+    const id=self?currentUser(req)!:formValue(req,'id'),action=self?'remove':formValue(req,'action');
+    const u=store.db.prepare('SELECT id,username FROM users WHERE id=?').get(id);
+    if(!u)return res.sendStatus(404);
+    if(id===admin.id)return res.sendStatus(403);
+    const state=accountState(store.db,id);
+    if(state==='removing'||!['disable','enable','remove'].includes(action)||(action==='enable'&&state!=='disabled')||(action==='disable'&&state!=='active'))return res.sendStatus(409);
+    const title=self?'회원 탈퇴':action==='remove'?'계정 제거':action==='disable'?'계정 비활성화':'계정 재활성화';
+    const detail=action==='remove'?'로그인과 모든 접근 권한을 폐기합니다. 등록 기기는 클라이언트의 정리 완료까지 보존하며 모든 기기 정리 후 계정 데이터를 제거합니다. 오프라인 기기가 있으면 탈퇴 완료가 지연됩니다.':action==='disable'?'로그인·기기 연결을 차단하고 기존 세션과 접근 자격 증명을 폐기합니다. 계정과 등록 데이터는 보존합니다.':'로그인과 등록 기기 사용을 다시 허용합니다. 폐기된 접근 자격 증명은 새로 발급해야 합니다.';
+    const route=self?'/auth/account/withdraw':'/admin/accounts/confirm',back=self?'/auth/security/personal':'/admin/accounts';
+    const render=(notice='',status=200)=>confirmPage(req,res,title,String(u.username),detail,route,id,action,back,self,notice,status);
+    if(req.method==='GET')return render();
+    if(crossSite(req))return res.sendStatus(403);
+    if(req.body?.confirm!=='yes')return render('최종 확인이 필요합니다.',400);
+    if(self){
+      const key='withdraw:'+id+'|'+(req.ip??'');
+      if(setupFailures.locked(key))return render('시도 횟수를 초과했습니다.',429);
+      const user=store.getUser(id);
+      let valid=!!user&&verifyPassword(String(req.body?.password??''),user.password_hash);
+      if(valid&&security.enabled(id)){try{valid=security.verify(id,String(req.body?.factor??'').trim());}catch{valid=false;}}
+      if(!valid){setupFailures.fail(key);event('account_withdraw_auth_failed',req.ip??'',false,id);return render('본인 인증에 실패했습니다.',403);}
+      setupFailures.ok(key);
+    }
+    const devices=accountDevices(store.db,id);
+    if(!changeAccount(store.db,id,admin.id,action as 'disable'|'enable'|'remove'))return res.sendStatus(409);
+    if(action!=='enable')for(const d of devices)if(d.kind==='brc'){
+      if(action==='remove')hub.get(d.deviceId)?.socket.close(4410,'registration removal pending');
+      else hub.get(d.deviceId)?.socket.close(1012,'account disabled');
+    }
+    event('account_'+action,req.ip??'',true,action==='remove'?(self?undefined:admin.id):id);
+    finishRemovedAccounts(store.db,admin.id);
+    if(self){sessions.clear(res);return res.type('html').send(pages.messagePage('회원 탈퇴 요청 완료',devices.length?'계정 접근 권한이 폐기됐습니다. 모든 기기의 등록 정리가 확인되면 계정 데이터도 제거됩니다.':'회원 탈퇴가 완료됐습니다.',false));}
+    return res.redirect(303,back);
+  };
+  app.get('/auth/account/withdraw',requireLogin,(req,res)=>accountAction(req,res,true));
+  app.post('/auth/account/withdraw',requireLogin,requireCsrf,(req,res)=>accountAction(req,res,true));
+  app.get('/admin/accounts/confirm',operatorOnly,(req,res)=>accountAction(req,res,false));
+  app.post('/admin/accounts/confirm',operatorOnly,requireCsrf,(req,res)=>accountAction(req,res,false));
+  const adminDeviceAction=(req:Request,res:Response)=>{
+    const id=formValue(req,'id'),action=formValue(req,'action'),d=store.getDevice(id);
+    if(!d)return res.sendStatus(404);
+    const pending=pendingRemoval(store.db,'brc',id);
+    if(!['disable','enable','remove','cancel'].includes(action))return res.sendStatus(400);
+    if((pending&&action!=='cancel')||(!pending&&action==='cancel')||(action==='cancel'&&accountState(store.db,d.user_id)==='removing'))return res.sendStatus(409);
+    const title=action==='disable'?'기기 비활성화':action==='enable'?'기기 재활성화':action==='cancel'?'등록 해제 요청 취소':'기기 등록 해제';
+    const detail=action==='remove'?'클라이언트 등록 정보 정리 완료를 확인할 때까지 서버 등록과 연동 데이터를 보존합니다.':action==='cancel'?'클라이언트 정리 시작 전 요청만 취소할 수 있습니다.':action==='disable'?'기기 명령 실행을 중지하며 등록 정보는 보존합니다.':'기기 명령 실행을 다시 허용합니다.';
+    const render=(notice='',status=200)=>confirmPage(req,res,title,d.name,detail,'/admin/brc/confirm',id,action,'/admin/brc',false,notice,status);
+    if(req.method==='GET')return render();
+    if(crossSite(req))return res.sendStatus(403);
+    if(req.body?.confirm!=='yes')return render('최종 확인이 필요합니다.',400);
+    if(action==='remove'){if(!requestRemoval(store.db,'brc',id,d.user_id))return res.sendStatus(404);hub.get(id)?.socket.close(4410,'registration removal pending');}
+    else if(action==='cancel'){if(!cancelBrcRemoval(store.db,id,d.user_id))return render('정리 시작 후에는 취소할 수 없습니다.',409);}
+    else store.setOperatorDeviceDisabled(id,action==='disable');
+    event('admin_device_'+action,req.ip??'',true,d.user_id);
+    return res.redirect(303,'/admin/brc');
+  };
+  app.get('/admin/brc/confirm',operatorOnly,(req,res)=>adminDeviceAction(req,res));
+  app.post('/admin/brc/confirm',operatorOnly,requireCsrf,(req,res)=>adminDeviceAction(req,res));
+
   registerArcOwnerRoutes({app,db:store.db,currentUser,requireLogin,requireCsrf,rateLimit:limit('arc_owner',30,120),crossSite,publicUrl:cfg.publicUrl});
   registerInviteSignup({app,store,publicOrigin:publicUrl.origin,operatorOnly,requireCsrf,rateLimit:limit('signup',5,30),operatorRateLimit:limit('signup_operator',5,15),currentUser,mfaEnabled:()=>security.enabled(admin.id),reauth:(password,factor)=>{const u=store.getUser(admin.id);return !!u&&verifyPassword(password,u.password_hash)&&(!security.enabled(admin.id)||security.verify(admin.id,factor));},audit:event});
   /* ---------- Administrator security ---------- */
@@ -717,10 +780,26 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   const renderSecurity = (req: Request, res: Response, notice = '', status = 200) =>
     res.status(status).type('html').send(securityPage(security.enabled(admin.id), security.recoveryRemaining(admin.id), security.failures(), security.recent(eventFilter(req.query)), sessions.csrfToken(req), notice, eventFilter(req.query), notificationPanel(discord.view()), store.activityState(admin.id).latestId));
   app.get('/auth/security', requireLogin, requireSecurityAdmin, (req,res) => renderSecurity(req,res));
+  const personalSecurity=(req:Request)=>/^\/auth\/security\/personal(?:\/|$)/i.test(req.path);
+  const renderOwnSecurity=(req:Request,res:Response,notice='',status=200)=>{
+    const userId=currentUser(req)!;
+    const f=eventFilter(req.query);
+    return res.status(status).type('html').send(securityPage(security.enabled(userId),security.recoveryRemaining(userId),security.failures(userId),security.recent(f,userId),sessions.csrfToken(req),notice,f,'',0,true));
+  };
+  const renderAccountSecurity=(req:Request,res:Response,notice='',status=200)=>personalSecurity(req)?renderOwnSecurity(req,res,notice,status):renderSecurity(req,res,notice,status);
+  const accountSecurityAccess=(req:Request,res:Response,next:NextFunction)=>personalSecurity(req)?next():requireSecurityAdmin(req,res,next);
+  app.get('/auth/security/personal',requireLogin,(req,res)=>renderOwnSecurity(req,res));
+  app.get('/api/activity/own-security',requireLogin,(req,res)=>{
+    if(crossSite(req)||req.get('sec-fetch-site')==='same-site')return res.sendStatus(403);
+    const userId=currentUser(req)!,f=eventFilter(req.query);
+    return res.set('Cache-Control','no-store').json(securityEventSnapshot(security.recent(f,userId),sessions.csrfToken(req),f,security.failures(userId),true));
+  });
+
   app.get('/api/activity/security',limit('security_snapshot',30,120),(req,res)=>{
     if(!currentUser(req))return res.sendStatus(401);
-    if(currentUser(req)!==admin.id||crossSite(req)||req.get('sec-fetch-site')==='same-site')return res.sendStatus(403);
-    const filter=eventFilter(req.query);
+    if(crossSite(req)||req.get('sec-fetch-site')==='same-site')return res.sendStatus(403);
+    const filter=eventFilter(req.query),userId=currentUser(req)!;
+    if(userId!==admin.id)return res.sendStatus(403);
     return res.json(securityEventSnapshot(security.recent(filter),sessions.csrfToken(req),filter,security.failures()));
   });
   const sessionRender=(req:Request,res:Response,notice='',status=200)=>{
@@ -735,16 +814,16 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
       const value=req.body?.idle;
       if(typeof value!=='string'||!IDLE_OPTIONS.some(v=>String(v)===value)||!sessions.setPolicy(userId,Number(value)))return sessionRender(req,res,'유지 시간을 확인하세요.',400);
       sessions.touch(req,res);
-      event('session_policy_changed',req.ip??'',true);
+      event('session_policy_changed',req.ip??'',true,userId);
       return sessionRender(req,res,'세션 유지 시간을 저장했습니다.');
     }
     const current=sessions.status(req);
     if(action==='revoke'){
       if(typeof req.body?.id!=='string'||!sessions.revoke(req,req.body.id))return sessionRender(req,res,'세션을 찾을 수 없습니다.',404);
-      event('session_revoked',req.ip??'',true);
+      event('session_revoked',req.ip??'',true,userId);
       if(current?.id===req.body.id){sessions.clear(res);return res.redirect('/');}
-    }else if(action==='others'){sessions.revokeOthers(req);event('session_others_revoked',req.ip??'',true);}
-    else if(action==='all'){sessions.revokeAll(req);sessions.clear(res);event('session_all_revoked',req.ip??'',true);return res.redirect('/');}
+    }else if(action==='others'){sessions.revokeOthers(req);event('session_others_revoked',req.ip??'',true,userId);}
+    else if(action==='all'){sessions.revokeAll(req);sessions.clear(res);event('session_all_revoked',req.ip??'',true,userId);return res.redirect('/');}
     else return sessionRender(req,res,'잘못된 요청입니다.',400);
     return sessionRender(req,res,'선택한 세션을 종료했습니다.');
   });
@@ -794,22 +873,23 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const ret=safeReturn(req.body?.return_to);
     return res.redirect(ret==='/auth/security'||ret.startsWith('/auth/security?')?ret:'/auth/security');
   });
-  app.post('/auth/security/mfa-change',requireLogin,requireSecurityAdmin,requireCsrf,(req,res)=>{
-    if(crossSite(req))return renderSecurity(req,res,'요청 출처를 확인할 수 없습니다. 페이지를 새로고침하세요.',403);
+  app.post(['/auth/security/mfa-change','/auth/security/personal/mfa-change'],requireLogin,accountSecurityAccess,requireCsrf,(req,res)=>{
+    const userId=currentUser(req)!,personal=personalSecurity(req);
+    if(crossSite(req))return renderAccountSecurity(req,res,'요청 출처를 확인할 수 없습니다. 페이지를 새로고침하세요.',403);
     const action=req.body?.action;
-    if(!security.enabled(admin.id)||!['disable','regenerate'].includes(action)||(action==='disable'&&req.body?.confirm_disable!=='yes'))return renderSecurity(req,res,'요청한 인증 변경을 확인할 수 없습니다.',400);
-    const key=admin.id+'|'+(req.ip??'');
-    if(setupFailures.locked(key))return renderSecurity(req,res,'시도 횟수를 초과했습니다. 잠시 후 다시 시도하세요.',429);
-    const user=store.getUser(admin.id);
+    if(!security.enabled(userId)||!['disable','regenerate'].includes(action)||(action==='disable'&&req.body?.confirm_disable!=='yes'))return renderAccountSecurity(req,res,'요청한 인증 변경을 확인할 수 없습니다.',400);
+    const key=userId+'|'+(req.ip??'');
+    if(setupFailures.locked(key))return renderAccountSecurity(req,res,'시도 횟수를 초과했습니다. 잠시 후 다시 시도하세요.',429);
+    const user=store.getUser(userId);
     let result:string[]|true|null=null;
     if(user&&verifyPassword(String(req.body?.password??''),user.password_hash)){
-      try{result=security.changeMfa(admin.id,String(req.body?.factor??'').trim(),action);}catch{log('error','MFA change failed');return renderSecurity(req,res,'인증 설정을 변경하지 못했습니다.',500);}
+      try{result=security.changeMfa(userId,String(req.body?.factor??'').trim(),action);}catch{log('error','MFA change failed');return renderAccountSecurity(req,res,'인증 설정을 변경하지 못했습니다.',500);}
     }
-    if(!result){setupFailures.fail(key);event('mfa_change_failed',req.ip??'',false);return renderSecurity(req,res,'비밀번호 또는 새 인증번호 / 복구 코드를 확인하세요.',403);}
-    setupFailures.ok(key);enrollments.delete(admin.id);sessions.issue(res,admin.id);
-    event(action==='disable'?'mfa_disabled':'mfa_recovery_regenerated',req.ip??'',true);
-    if(result===true)return res.redirect('/auth/security');
-    return res.type('html').send(recoveryPage(result,true));
+    if(!result){setupFailures.fail(key);event('mfa_change_failed',req.ip??'',false,userId);return renderAccountSecurity(req,res,'비밀번호 또는 새 인증번호 / 복구 코드를 확인하세요.',403);}
+    setupFailures.ok(key);enrollments.delete(userId);sessions.issue(res,userId);
+    event(action==='disable'?'mfa_disabled':'mfa_recovery_regenerated',req.ip??'',true,userId);
+    if(result===true)return res.redirect(personal?'/auth/security/personal':'/auth/security');
+    return res.type('html').send(recoveryPage(result,true,personal));
   });
   const policyDevices=()=>[...store.listDevices(admin.id).map(d=>({id:d.device_id,name:"BRC · "+d.name})), ...((store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arc_reverse_devices'").get()?store.db.prepare("SELECT device_id,name FROM arc_reverse_devices WHERE user_id=?").all(admin.id):[]) as {device_id:string;name:string}[]).map(d=>({id:"arc:"+d.device_id,name:"ARC · "+d.name}))];
   const renderAccess = (req:Request,res:Response,notice='',status=200) => res.status(status).type('html').send(accessPage(
@@ -832,30 +912,32 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     return renderAccess(req,res,'접근 정책을 저장했습니다.');
   });
   const setupFailures = new LoginLimiter(5, 5 * 60_000);
-  app.post('/auth/security/enroll', requireLogin, requireSecurityAdmin, requireCsrf, (req,res) => {
-    if (crossSite(req)) { event('security_origin_rejected',req.ip??'',false); return renderSecurity(req,res,'요청 출처를 확인할 수 없습니다. 페이지를 새로고침하세요.',403); }
-    if (security.enabled(admin.id)) return renderSecurity(req,res,'이미 이중 인증이 활성화되어 있습니다.',409);
-    if (publicUrl.protocol !== 'https:' && !['localhost','127.0.0.1','[::1]'].includes(publicUrl.hostname)) return renderSecurity(req,res,'HTTPS 연결이 필요합니다.',400);
-    const key=admin.id+'|'+(req.ip??'');
-    if (setupFailures.locked(key)) return renderSecurity(req,res,'시도 횟수를 초과했습니다. 잠시 후 다시 시도하세요.',429);
-    const user=store.getUser(admin.id);
+  app.post(['/auth/security/enroll','/auth/security/personal/enroll'], requireLogin, accountSecurityAccess, requireCsrf, (req,res) => {
+    const userId=currentUser(req)!,personal=personalSecurity(req);
+    if (crossSite(req)) { event('security_origin_rejected',req.ip??'',false,userId); return renderAccountSecurity(req,res,'요청 출처를 확인할 수 없습니다. 페이지를 새로고침하세요.',403); }
+    if (security.enabled(userId)) return renderAccountSecurity(req,res,'이미 이중 인증이 활성화되어 있습니다.',409);
+    if (publicUrl.protocol !== 'https:' && !['localhost','127.0.0.1','[::1]'].includes(publicUrl.hostname)) return renderAccountSecurity(req,res,'HTTPS 연결이 필요합니다.',400);
+    const key=userId+'|'+(req.ip??'');
+    if (setupFailures.locked(key)) return renderAccountSecurity(req,res,'시도 횟수를 초과했습니다. 잠시 후 다시 시도하세요.',429);
+    const user=store.getUser(userId);
     if (!user || !verifyPassword(String(req.body?.password??''),user.password_hash)) {
-      setupFailures.fail(key); event('mfa_setup_password_failed',req.ip??'',false);return renderSecurity(req,res,'관리자 비밀번호가 올바르지 않습니다.',403);
+      setupFailures.fail(key); event('mfa_setup_password_failed',req.ip??'',false,userId);return renderAccountSecurity(req,res,'비밀번호가 올바르지 않습니다.',403);
     }
     const secret=randomBytes(20),csrf=sessions.csrfToken(req);
-    enrollments.set(admin.id,{secret,csrf,expires:Date.now()+600_000});
-    return res.type('html').send(enrollPage(base32(secret),csrf,'',cfg.adminUser));
+    enrollments.set(userId,{secret,csrf,expires:Date.now()+600_000});
+    return res.type('html').send(enrollPage(base32(secret),csrf,'',store.getUser(userId)!.username,personal));
   });
-  app.post('/auth/security/confirm', requireLogin, requireSecurityAdmin, requireCsrf, (req,res) => {
-    if (crossSite(req)) { event('security_origin_rejected',req.ip??'',false); return renderSecurity(req,res,'요청 출처를 확인할 수 없습니다. 페이지를 새로고침하세요.',403); }
-    const pending=enrollments.get(admin.id), csrf=sessions.csrfToken(req), key=admin.id+'|'+(req.ip??'');
-    if (security.enabled(admin.id) || !pending || pending.expires<=Date.now() || pending.csrf!==csrf) return renderSecurity(req,res,'설정이 만료되었거나 이미 완료되었습니다. 다시 시작하세요.',400);
-    if (setupFailures.locked(key)) return renderSecurity(req,res,'시도 횟수를 초과했습니다. 잠시 후 다시 시도하세요.',429);
-    const codes=security.enable(admin.id,pending.secret,String(req.body?.factor??'').trim());
-    if(!codes){setupFailures.fail(key);event('mfa_setup_code_failed',req.ip??'',false);return res.status(400).type('html').send(enrollPage(base32(pending.secret),csrf,'인증번호가 올바르지 않습니다.',cfg.adminUser));}
-    enrollments.delete(admin.id);setupFailures.ok(key);
-    sessions.issue(res,admin.id); event('mfa_enabled',req.ip??'',true);
-    return res.type('html').send(recoveryPage(codes));
+  app.post(['/auth/security/confirm','/auth/security/personal/confirm'], requireLogin, accountSecurityAccess, requireCsrf, (req,res) => {
+    const userId=currentUser(req)!,personal=personalSecurity(req);
+    if (crossSite(req)) { event('security_origin_rejected',req.ip??'',false,userId); return renderAccountSecurity(req,res,'요청 출처를 확인할 수 없습니다. 페이지를 새로고침하세요.',403); }
+    const pending=enrollments.get(userId), csrf=sessions.csrfToken(req), key=userId+'|'+(req.ip??'');
+    if (security.enabled(userId) || !pending || pending.expires<=Date.now() || pending.csrf!==csrf) return renderAccountSecurity(req,res,'설정이 만료되었거나 이미 완료되었습니다. 다시 시작하세요.',400);
+    if (setupFailures.locked(key)) return renderAccountSecurity(req,res,'시도 횟수를 초과했습니다. 잠시 후 다시 시도하세요.',429);
+    const codes=security.enable(userId,pending.secret,String(req.body?.factor??'').trim());
+    if(!codes){setupFailures.fail(key);event('mfa_setup_code_failed',req.ip??'',false,userId);return res.status(400).type('html').send(enrollPage(base32(pending.secret),csrf,'인증번호가 올바르지 않습니다.',store.getUser(userId)!.username,personal));}
+    enrollments.delete(userId);setupFailures.ok(key);
+    sessions.issue(res,userId); event('mfa_enabled',req.ip??'',true,userId);
+    return res.type('html').send(recoveryPage(codes,false,personal));
   });
 
   /* ---------- private MCP links ---------- */
@@ -890,7 +972,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if((service!=='brc'&&service!=='arc')||!['30','90','365','0'].includes(days))return res.sendStatus(400);
     const userId=currentUser(req)!,name=String(req.body.name??'').trim().slice(0,80)||'api-key';
     const {raw}=store.createApiKey(userId,name,service,days==='0'?null:Date.now()+Number(days)*86400000);
-    event('api_key_created_'+service,req.ip??'',true);
+    event('api_key_created_'+service,req.ip??'',true,currentUser(req)!);
     return renderKeys(req,res,{name,raw,service});
   });
   const revokeKey=(adminMode:boolean)=>(req:Request,res:Response)=>{
@@ -900,7 +982,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const userId=adminMode?String(req.body.user_id??''):currentUser(req)!,prefix=String(req.body.prefix??'');
     if(!userId||!store.managedApiKeys(userId).some(k=>k.prefix===prefix&&k.service===service))return res.sendStatus(404);
     store.revokeApiKey(userId,prefix,service);
-    event('api_key_revoked_'+service,req.ip??'',true);
+    event('api_key_revoked_'+service,req.ip??'',true,currentUser(req)!);
     return res.redirect(303,adminMode?'/admin/apikeys':'/auth/apikeys');
   };
   app.post('/auth/apikeys/revoke',requireLogin,requireCsrf,limit('apikey_revoke',20,100),revokeKey(false));
@@ -935,18 +1017,19 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const h = req.headers.authorization;
     const token = typeof h === 'string' && /^Bearer\s+/i.test(h) ? h.replace(/^Bearer\s+/i, '').trim() : undefined;
     const dev = token ? store.getDeviceByToken(token) : undefined;
-    if (!dev || !store.getUser(dev.user_id)) { const now=Date.now(); if(now-(rateEventAt.get('agent_auth')??0)>=60_000){rateEventAt.set('agent_auth',now);event('agent_auth_failed',ip,false);} socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); return socket.destroy(); }
+    if (!dev) { const now=Date.now(); if(now-(rateEventAt.get('agent_auth')??0)>=60_000){rateEventAt.set('agent_auth',now);event('agent_auth_failed',ip,false);} socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); return socket.destroy(); }
     if(pendingRemoval(store.db,'brc',dev.device_id)){socket.end('HTTP/1.1 410 Gone\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');return;}
+    if(!store.getUser(dev.user_id)){socket.end('HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');return;}
     wss.handleUpgrade(req, socket, head, (ws) => {
       hub.attach(ws, dev.user_id, dev.device_id,()=>{
         const current=store.getDevice(dev.device_id);
-        return !!current&&current.user_id===dev.user_id&&current.token_hash===dev.token_hash&&!pendingRemoval(store.db,'brc',dev.device_id);
+        return !!current&&!!store.getUser(dev.user_id)&&current.user_id===dev.user_id&&current.token_hash===dev.token_hash&&!pendingRemoval(store.db,'brc',dev.device_id);
       });
       store.touchDevice(dev.device_id);
     });
   });
 
-  const housekeeping = setInterval(() => { store.vacuumExpired(); sessions.prune(); pruneRemovalReceipts(store.db); }, 10 * 60_000);
+  const housekeeping = setInterval(() => { store.vacuumExpired(); sessions.prune(); pruneRemovalReceipts(store.db); try{finishRemovedAccounts(store.db,admin.id);}catch{log('error','Account removal reconciliation failed');} }, 10 * 60_000);
   housekeeping.unref();
   const usagePrune = setInterval(() => { try { store.pruneUsage(); } catch { /* best effort */ } }, 6 * 3_600_000);
   usagePrune.unref();

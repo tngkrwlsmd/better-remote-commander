@@ -107,7 +107,7 @@ const NAV: { heading: string; items: { href: string; label: string; icon: IconNa
     { href: '/auth/links', label: 'Private links', icon: 'link', titles: ['Private MCP links'] },
     { href: '/auth/apikeys', label: 'API keys', icon: 'keys', titles: ['API keys'] },
     { href: '/auth/connections', label: 'OAuth 연결 관리', icon:'oauth',titles:['OAuth 연결 관리'] },
-    { href: '/auth/security/sessions', label: 'Security', icon: 'oauth', titles: ['보안','보안 알림 설정','클라이언트 접근 권한','로그인 세션 관리'] },
+    { href: '/auth/security/personal', label: 'Security', icon: 'oauth', titles: ['내 보안','로그인 세션 관리'] },
   ] },
 ];
 

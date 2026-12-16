@@ -3,6 +3,7 @@
  * Tables: users, oauth_clients, auth_codes, tokens, devices, device_codes, audit.
  */
 import { DatabaseSync } from 'node:sqlite';
+import { createAccountLifecycleSchema,accountState } from '../features/account-lifecycle.js';
 import { createUnregisterSchema,pendingRemoval } from '../features/device-unregister.js';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -104,6 +105,8 @@ export class SqliteStore {
     this.db.exec(SCHEMA);
     this.db.exec(PLUGIN_SCHEMA);
     createUnregisterSchema(this.db);
+    createAccountLifecycleSchema(this.db);
+    this.db.exec("CREATE TABLE IF NOT EXISTS operator_disabled_devices(device_id TEXT PRIMARY KEY REFERENCES devices(device_id) ON DELETE CASCADE)");
     this.ensureApiKeys();
     this.ensureOAuthGrants();
   }
@@ -113,6 +116,7 @@ export class SqliteStore {
     return this.db.prepare('SELECT * FROM users WHERE username = ?').get(username) as UserRow | undefined;
   }
   getUser(id: string): UserRow | undefined {
+    if(accountState(this.db,id)!=='active')return undefined;
     return this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow | undefined;
   }
   upsertUser(username: string, password: string): UserRow {
@@ -172,7 +176,7 @@ export class SqliteStore {
   }
   getToken(raw: string, kind: 'access' | 'refresh'): TokenRow | undefined {
     const row = this.db.prepare('SELECT * FROM tokens WHERE token_hash = ? AND kind = ? AND revoked = 0').get(sha256(raw), kind) as TokenRow | undefined;
-    if (!row) return undefined;
+    if (!row || !this.getUser(row.user_id)) return undefined;
     if (row.expires_at !== null && row.expires_at <= Date.now()) return undefined;
     return row;
   }
@@ -211,8 +215,18 @@ export class SqliteStore {
   touchDevice(deviceId: string): void {
     this.db.prepare('UPDATE devices SET last_seen = ? WHERE device_id = ?').run(Date.now(), deviceId);
   }
+  operatorDisabled(deviceId:string):boolean{return !!this.db.prepare('SELECT 1 FROM operator_disabled_devices WHERE device_id=?').get(deviceId);}
+  setOperatorDeviceDisabled(deviceId:string,disabled:boolean):void{
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      if(disabled)this.db.prepare('INSERT OR IGNORE INTO operator_disabled_devices VALUES(?)').run(deviceId);
+      else this.db.prepare('DELETE FROM operator_disabled_devices WHERE device_id=?').run(deviceId);
+      this.setDevicePaused(deviceId,disabled);
+      this.db.exec('COMMIT');
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
   setDevicePaused(deviceId: string, paused: boolean): void {
-    if(!paused&&pendingRemoval(this.db,'brc',deviceId))return;
+    if(!paused&&(pendingRemoval(this.db,'brc',deviceId)||this.operatorDisabled(deviceId)))return;
     this.db.prepare('UPDATE devices SET paused = ? WHERE device_id = ?').run(paused ? 1 : 0, deviceId);
   }
   deleteDevice(deviceId: string): void {
@@ -396,6 +410,7 @@ export class SqliteStore {
   getApiKey(raw: string): {user_id:string;name:string;prefix:string}|undefined {
     const now=Date.now(),hash=sha256(raw);
     const row=this.db.prepare("SELECT k.user_id,k.name,k.prefix FROM api_keys k JOIN users u ON u.id=k.user_id WHERE k.key_hash=? AND k.service='brc' AND k.revoked=0 AND (k.expires_at IS NULL OR k.expires_at>?)").get(hash,now) as {user_id:string;name:string;prefix:string}|undefined;
+    if(row&&!this.getUser(row.user_id))return undefined;
     if(row)this.db.prepare('UPDATE api_keys SET last_used=? WHERE key_hash=?').run(now,hash);
     return row;
   }
@@ -483,7 +498,8 @@ export class SqliteStore {
   getConnectionLink(key: string): ConnectionLinkRow | undefined {
     if (!/^brc_link_[A-Za-z0-9_-]{43}$/.test(key)) return undefined;
     this.ensureConnectionLinks();
-    return this.db.prepare('SELECT * FROM connection_links WHERE key_hash = ? AND expires_at > ?').get(sha256(key), Date.now()) as ConnectionLinkRow | undefined;
+    const row=this.db.prepare('SELECT * FROM connection_links WHERE key_hash = ? AND expires_at > ?').get(sha256(key), Date.now()) as ConnectionLinkRow | undefined;
+    return row&&this.getUser(row.user_id)?row:undefined;
   }
   revokeConnectionLink(userId: string, id: string): boolean {
     this.ensureConnectionLinks();

@@ -58,10 +58,11 @@ export function layout(title: string, body: string, kind: PageKind = 'narrow', l
   const publicOrigin=ctx?.publicOrigin??'';
   const account=ctx?'<details class="account-menu"><summary class="btn secondary">'+esc(ctx.username)+(operatorMode?' <span class="pill ok">관리자</span>':'')+'</summary><div class="account-popover">'+
     (ctx.operator?(operatorMode?'<a href="'+esc(publicOrigin+'/brc')+'">사용자 작업 공간</a>':'<a href="'+esc(ctx.privateOrigin+'/admin')+'">관리자 콘솔</a>'):'')+
+    (!operatorMode&&!ctx.operator?'<a href="/auth/account/withdraw">회원 탈퇴</a>':'')+
     '<a href="/auth/logout">로그아웃</a></div></details>':'<a class="btn secondary" href="/auth/logout">로그아웃</a>';
   const nav=operatorMode?['/admin/brc','/admin/arc']:['/brc','/arc/manage'];
   return `${head}<div class="shell" data-workspace="${operatorMode?'operator':'user'}">${sidebar(title,lang,ctx)}<div class="main"><header class="topbar"><div class="crumb">${root} / <strong>${esc(displayTitle)}</strong></div>
-<div class="top-right"><a class="btn secondary" href="${nav[0]}">BRC</a><a class="btn secondary" href="${nav[1]}">ARC</a>${operatorMode?'<a class="btn secondary" href="/auth/security">'+(lang==='ko'?'보안':'Security')+'</a>':''}${account}</div></header>
+<div class="top-right"><a class="btn secondary" href="${nav[0]}">BRC</a><a class="btn secondary" href="${nav[1]}">ARC</a>${account}</div></header>
 <main class="content ${kind}" id="main"><p class="err" role="status" data-session-warning hidden></p>${body}</main></div></div><script src="/assets/ui.js" defer></script></body></html>`;
 }
 

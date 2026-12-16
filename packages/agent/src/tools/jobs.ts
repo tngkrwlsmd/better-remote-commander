@@ -27,7 +27,6 @@ import { homeDir } from '../transport/pairing.js';
 import { isMutatingStep, runExclusiveMutation } from '../runtime/mutations.js';
 import { getCallContext, withCallContext, type CallContext } from '../context.js';
 import type { ServerResult } from '../core/types.js';
-import type { ToolResult } from 'brc-shared';
 import type { ToolDefinition } from '../core/tool-definitions.js';
 
 // ---------------------------------------------------------------------------
@@ -157,11 +156,6 @@ interface Job {
   reported: boolean;
   recoveryNote?: string;
   persistenceWarning?: boolean;
-  protected?: boolean;
-  protectedSummary?: Record<string, unknown>;
-  // runtime only
-  privateResult?: ToolResult;
-  discardPrivateResult?: boolean;
   abort?: AbortController;
   cancelRequested?: boolean;
   timedOut?: boolean;
@@ -187,7 +181,7 @@ function stepName(s: Step): string {
   return s.label ?? s.tool;
 }
 
-function createJob(steps: Step[], opts: { label?: string; group?: string; continueOnError?: boolean; timeoutMs?: number; protected?: boolean }): Job {
+function createJob(steps: Step[], opts: { label?: string; group?: string; continueOnError?: boolean; timeoutMs?: number }): Job {
   const caller = getCallContext();
   const job: Job = {
     id: newId(),
@@ -201,7 +195,6 @@ function createJob(steps: Step[], opts: { label?: string; group?: string; contin
     timeoutMs: opts.timeoutMs ?? DEFAULT_JOB_TIMEOUT_MS,
     createdAt: Date.now(),
     reported: false,
-    protected: opts.protected,
     abort: new AbortController(),
     context: { client: caller?.client ?? null, remote: caller?.remote ?? false },
   };
@@ -218,10 +211,10 @@ function resultText(r: ServerResult): string {
     : s;
 }
 
-async function execStep(step: Step, signal: AbortSignal, remainingMs: number, protectedJob=false): Promise<ServerResult> {
+async function execStep(step: Step, signal: AbortSignal, remainingMs: number): Promise<ServerResult> {
   if ('command' in step) {
     return runCommandCore(
-      { command: step.command, cwd: step.cwd, shell: step.shell, raw: step.raw, ...(protectedJob ? {maxOutputChars:8000} : {}), timeout_ms: Math.max(1, Math.min(step.timeout_ms ?? remainingMs, remainingMs)) },
+      { command: step.command, cwd: step.cwd, shell: step.shell, raw: step.raw, timeout_ms: Math.max(1, Math.min(step.timeout_ms ?? remainingMs, remainingMs)) },
       { maxTimeoutMs: remainingMs, signal, failOnNonZero: true },
     );
   }
@@ -262,25 +255,12 @@ async function runJob(job: Job): Promise<void> {
           const deadline = startedAt + job.timeoutMs;
           const { client, remote } = job.context ?? { client: null, remote: false };
           res = await withCallContext({ id: job.id + ':' + i, client, remote, signal, deadline, depth: 1 },
-            () => execStep(step, signal, Math.max(1, deadline - t0), job.protected === true));
+            () => execStep(step, signal, Math.max(1, deadline - t0)));
         } catch (e) {
           res = text(`Error: ${e instanceof Error ? e.message : String(e)}`, true);
         }
-        const data=res.structuredContent as Record<string,unknown>|undefined;
-        const exitCode=typeof data?.exitCode==='number'?data.exitCode:null;
-        const ok = job.protected
-          ? exitCode===0 && !res.isError && data?.commandExecuted===true && !data?.timedOut && !data?.cancelled && !data?.completionUnconfirmed
-          : !res.isError;
-        if(job.protected){
-          job.protectedSummary={exitCode,success:ok,timedOut:data?.timedOut===true,cancelled:data?.cancelled===true,completionUnconfirmed:data?.completionUnconfirmed===true,outputTruncated:data?.outputTruncated===true};
-          // Raw output is never checkpointed and is available only for a new local review.
-          if(!job.discardPrivateResult)job.privateResult={
-            content:(res.content??[]).filter(c=>c.type==='text'&&typeof c.text==='string').map(c=>({type:'text',text:String(c.text)})),
-            structuredContent:{...job.protectedSummary,commandExecuted:data?.commandExecuted===true,stdout:typeof data?.stdout==='string'?data.stdout:undefined,stderr:typeof data?.stderr==='string'?data.stderr:undefined},
-            isError:res.isError
-          };
-        }
-        job.results.push({ index: i, name: job.protected?'approved protected command':stepName(step), ok, ms: Date.now() - t0, output: job.protected?'':resultText(res) });
+        const ok = !res.isError;
+        job.results.push({ index: i, name: stepName(step), ok, ms: Date.now() - t0, output: resultText(res) });
         if(!persist(job)){anyFailed=true;job.recoveryNote='Step completed, but its checkpoint could not be saved; remaining steps were not dispatched.';break;}
         if (!ok) {
           anyFailed = true;
@@ -294,13 +274,12 @@ async function runJob(job: Job): Promise<void> {
     } else await execute();
   } catch(e) {
     anyFailed=true;
-    job.recoveryNote=job.protected?'Protected job stopped; inspect local state before retrying.':'Job stopped: '+(e instanceof Error?e.message:String(e)).slice(0,500);
+    job.recoveryNote='Job stopped: '+(e instanceof Error?e.message:String(e)).slice(0,500);
   } finally {
     clearTimeout(timer);
     job.status = job.cancelRequested ? 'cancelled' : job.timedOut ? 'timed_out' : anyFailed ? 'failed' : 'succeeded';
     job.endedAt = Date.now();
     job.currentStep = -1;
-    if(job.protected)job.steps=[{command:'[protected command]'}];
     persist(job);
     job.resolveDone!();
     prune();
@@ -321,8 +300,7 @@ function markInternalJobFailure(job:Job,error:unknown):void {
   job.status='failed';
   job.endedAt=Date.now();
   job.currentStep=-1;
-  if(job.protected){job.steps=[{command:'[protected command]'}];job.privateResult=undefined;}
-  job.results.push({index:job.results.length,name:'internal job execution',ok:false,ms:0,output:job.protected?'':'JOB_FAILED: '+message});
+  job.results.push({index:job.results.length,name:'internal job execution',ok:false,ms:0,output:'JOB_FAILED: '+message});
   persist(job);
   job.resolveDone?.();
 }
@@ -343,7 +321,6 @@ function cancel(job: Job): boolean {
   if (job.status === 'queued') {
     job.status = 'cancelled';
     job.endedAt = Date.now();
-    if(job.protected)job.steps=[{command:'[protected command]'}];
     persist(job);
     job.resolveDone?.();
   } else {
@@ -356,8 +333,7 @@ function cancel(job: Job): boolean {
 // Persistence (best effort)
 // ---------------------------------------------------------------------------
 function serialisable(job: Job) {
-  const { abort, done, resolveDone, cancelRequested, timedOut, context, privateResult, discardPrivateResult, ...rest } = job;
-  if(job.protected)return {...rest,steps:[{command:'[protected command]'}],results:rest.results.map(r=>({...r,name:'approved protected command',output:''}))};
+  const { abort, done, resolveDone, cancelRequested, timedOut, context, ...rest } = job;
   return rest;
 }
 
@@ -386,10 +362,16 @@ function persist(job: Job): boolean {
   }
 }
 function recoverRecord(j:Job):Job {
+  // Old records may contain withheld output. Never recover or expose it.
+  const legacy=j as Job & {protected?:boolean;protectedSummary?:unknown;privateResult?:unknown;discardPrivateResult?:unknown};
+  if(legacy.protected){
+    j.steps=[{command:'[retired job]'}];
+    j.results=j.results.map(r=>({...r,name:'retired job',output:''}));
+  }
+  delete legacy.protected;delete legacy.protectedSummary;delete legacy.privateResult;delete legacy.discardPrivateResult;
   if(j.status==='queued'||j.status==='running'){
     j.status='failed';j.endedAt=Date.now();
     j.recoveryNote='Agent restarted before the job finished. A dispatched step may still have side effects or be running; execution outcome is unknown. Check the actual state before retrying. No step was replayed.';
-    if(j.protected)j.protectedSummary={...j.protectedSummary,success:false,completionUnconfirmed:true};
     persist(j);
   }
   j.reported=true;j.done=Promise.resolve();
@@ -458,7 +440,7 @@ function headline(j: Job): string {
   const now = Date.now();
   let timing = '';
   if (j.status === 'queued') timing = `queued ${secs(now - j.createdAt)}`;
-  else if (j.status === 'running') timing = `running ${secs(now - (j.startedAt ?? now))}, step ${j.currentStep + 1}/${j.steps.length}: ${j.protected?'approved protected command':stepName(j.steps[j.currentStep] ?? j.steps[0])}`;
+  else if (j.status === 'running') timing = `running ${secs(now - (j.startedAt ?? now))}, step ${j.currentStep + 1}/${j.steps.length}: ${stepName(j.steps[j.currentStep] ?? j.steps[0])}`;
   else timing = `${secs((j.endedAt ?? now) - (j.startedAt ?? j.createdAt))}`;
   const okCount = j.results.filter((r) => r.ok).length;
   const failCount = j.results.length - okCount;
@@ -535,81 +517,6 @@ async function waitUntil(picked: Job[], cond: () => boolean, timeoutMs: number):
     await Promise.race([...pending.map((p) => p.then(() => undefined)), new Promise<void>((r) => { t = setTimeout(r, left); })]);
     if (t) clearTimeout(t);
   }
-}
-
-// Protected maintenance reuses the same execution pool, cancellation and durable
-// checkpoints, but never exposes ordinary job history, arguments or raw output.
-function protectedText(message:string,isError=false):ToolResult {
-  return {content:[{type:'text',text:message}],isError};
-}
-function protectedInfo(j:Job) {
-  return {id:j.id,status:j.status,createdAt:j.createdAt,startedAt:j.startedAt,endedAt:j.endedAt,
-    ...(j.protectedSummary??{}),success:j.status==='succeeded'&&j.protectedSummary?.success===true,outputWithheld:true,persistenceWarning:j.persistenceWarning===true,
-    ...(j.recoveryNote?{recoveryNote:j.recoveryNote}:{})};
-}
-export function hasActiveProtectedJobs():boolean {
-  return [...jobs.values()].some(j=>j.protected&&!isFinished(j));
-}
-export function discardProtectedJobResults():void {
-  for(const j of jobs.values())if(j.protected){
-    j.discardPrivateResult=true;
-    j.privateResult=undefined;
-    if(!isFinished(j))cancel(j);
-  }
-}
-export async function startProtectedJob(command:string,cwd:string,timeoutMs:number,signal:AbortSignal):Promise<ToolResult> {
-  await loadHistory();
-  if(signal.aborted)return protectedText('CANCELLED: no job was dispatched',true);
-  if(hasActiveProtectedJobs())return protectedText('BUSY: an approved protected job is already active',true);
-  const job=createJob([{command,cwd}],{timeoutMs,protected:true});
-  if(!persist(job)){jobs.delete(job.id);return protectedText('JOB_PERSISTENCE_FAILED: no job was dispatched',true);}
-  enqueue(job);
-  return {...protectedText('Protected job accepted: '+job.id),structuredContent:protectedInfo(job)};
-}
-export async function inspectProtectedJobs(args:Record<string,unknown>,signal:AbortSignal,
-    review:(raw:ToolResult,signal:AbortSignal)=>Promise<ToolResult>):Promise<ToolResult> {
-  await loadHistory();
-  if(signal.aborted)return protectedText('CANCELLED',true);
-  const action=args.action;
-  const finish=(data:Record<string,unknown>):ToolResult=>({content:[{type:'text',text:JSON.stringify(data)}],structuredContent:data});
-  if(action==='list'){
-    if(Object.keys(args).some(k=>!['action','status','limit'].includes(k))||
-       (args.status!==undefined&&!['active','finished','queued','running','succeeded','failed','cancelled','timed_out'].includes(String(args.status)))||
-       (args.limit!==undefined&&(!Number.isInteger(args.limit)||Number(args.limit)<1||Number(args.limit)>500)))return protectedText('INVALID_ARGUMENT',true);
-    let list=[...jobs.values()].filter(j=>j.protected);
-    if(args.status==='active')list=list.filter(j=>!isFinished(j));
-    else if(args.status==='finished')list=list.filter(isFinished);
-    else if(args.status)list=list.filter(j=>j.status===args.status);
-    const count=args.status==='active'?[...jobs.values()].filter(j=>!isFinished(j)).length:list.length;
-    return finish({count,jobs:list.sort((a,b)=>b.createdAt-a.createdAt).slice(0,Number(args.limit??50)).map(protectedInfo)});
-  }
-  if(action==='get'){
-    if(Object.keys(args).some(k=>!['action','id'].includes(k))||typeof args.id!=='string'||!validId(args.id))return protectedText('INVALID_ARGUMENT',true);
-    const j=restoreJobById(args.id);
-    if(!j?.protected)return protectedText('Unknown protected job',true);
-    const info=protectedInfo(j);
-    if(!isFinished(j)||!j.privateResult)return finish(info);
-    const reviewed=await review(j.privateResult,signal);
-    // Preserve status even if the user denies sharing or the model is unavailable.
-    return finish({...info,...reviewed.structuredContent,id:j.id,status:j.status,success:info.success});
-  }
-  if(action==='wait'||action==='cancel'){
-    const allowed=action==='wait'?['action','ids','mode','timeout_ms']:['action','ids'];
-    if(Object.keys(args).some(k=>!allowed.includes(k))||!Array.isArray(args.ids)||args.ids.length<1||args.ids.length>16||
-      !args.ids.every((id:unknown)=>typeof id==='string'&&validId(id)))return protectedText('INVALID_ARGUMENT',true);
-    const selected=[...new Set(args.ids as string[])].map(restoreJobById);
-    if(selected.some(j=>!j?.protected))return protectedText('Unknown protected job',true);
-    const picked=selected as Job[];
-    if(action==='cancel'){
-      for(const j of picked)cancel(j);
-    }else{
-      if((args.mode!==undefined&&args.mode!=='all'&&args.mode!=='any')||
-         (args.timeout_ms!==undefined&&(!Number.isInteger(args.timeout_ms)||Number(args.timeout_ms)<0||Number(args.timeout_ms)>60_000)))return protectedText('INVALID_ARGUMENT',true);
-      await waitUntil(picked,args.mode==='any'?()=>signal.aborted||picked.some(isFinished):()=>signal.aborted||picked.every(isFinished),Number(args.timeout_ms??30_000));
-    }
-    return finish({jobs:picked.map(protectedInfo)});
-  }
-  return protectedText('INVALID_ARGUMENT: protected jobs accept start, list, get, wait or cancel',true);
 }
 
 // ---------------------------------------------------------------------------

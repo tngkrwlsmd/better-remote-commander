@@ -50,6 +50,7 @@ export function createMuMuNavigator(hub:DeviceHub,store:SqliteStore,audience:str
       if(!key||typeof key.user_id!=='string'||typeof key.prefix!=='string')return error('MuMu navigation is not authorized.');
       userId=key.user_id;clientId='apikey:'+key.prefix;
     }
+    if(!store.getUser(userId))return error('MuMu navigation is not authorized.');
     if(!db.prepare('SELECT 1 FROM arc_reverse_devices WHERE device_id=? AND user_id=? AND enabled=1').get(arcId,userId))return error('MuMu navigation is not authorized.');
     const host=hub.get(binding.hostDeviceId),registration=store.getDevice(binding.hostDeviceId);
     if(!host||host.ownerId!==userId||!host.info.platform.startsWith('win32')||!registration||registration.user_id!==userId||registration.paused)return error('Bound MuMu host is offline, paused or not authorized.');

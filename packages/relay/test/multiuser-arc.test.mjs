@@ -50,9 +50,9 @@ test('private operator ingress, BRC and ARC account ownership, one-use registrat
     assert.match(ba,/data-workspace="user"/);assert.match(ba,/href="https:\/\/relay.example.test:8443\/admin">관리자 콘솔/);assert.doesNotMatch(bb,/href="https:\/\/relay.example.test:8443\/admin"/);
     // The user workspace has one personal-security entry, in the sidebar only.
     const assertSingleSecurityEntry=html=>{
-      assert.equal([...html.matchAll(/<a\b[^>]*href="(?:https:\/\/relay\.example\.test)?\/auth\/security\/sessions"/g)].length,1);
+      assert.equal([...html.matchAll(/<a\b[^>]*href="(?:https:\/\/relay\.example\.test)?\/auth\/security\/personal"/g)].length,1);
       assert.doesNotMatch(html,/내 로그인 세션/);
-      assert.match(html,/<a[^>]*class="nav-link[^"]*"[^>]*href="\/auth\/security\/sessions"/);
+      assert.match(html,/<a[^>]*class="nav-link[^"]*"[^>]*href="\/auth\/security\/personal"/);
     };
     for(const html of [ba,bb])assertSingleSecurityEntry(html);
     for(const cookie of [ca,cb]){

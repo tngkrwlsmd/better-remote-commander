@@ -42,6 +42,8 @@ export class SecurityState {
     db.exec('CREATE TABLE IF NOT EXISTS security_mfa (user_id TEXT PRIMARY KEY, sealed TEXT NOT NULL, last_counter INTEGER NOT NULL, epoch TEXT NOT NULL, recovery_hashes TEXT NOT NULL); CREATE TABLE IF NOT EXISTS security_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, event TEXT NOT NULL, ip TEXT NOT NULL, ok INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS security_client_access (client_id TEXT PRIMARY KEY REFERENCES oauth_clients(client_id) ON DELETE CASCADE, mode TEXT NOT NULL CHECK(mode IN (\'read\',\'full\')), device_ids TEXT);');
     db.exec('CREATE TABLE IF NOT EXISTS security_session_epochs (user_id TEXT PRIMARY KEY, epoch TEXT NOT NULL)');
     const columns=db.prepare('PRAGMA table_info(security_events)').all();
+    if(!columns.some(c=>c.name==='user_id'))db.exec('ALTER TABLE security_events ADD COLUMN user_id TEXT');
+    db.exec('CREATE INDEX IF NOT EXISTS security_events_owner ON security_events(user_id,id)');
     if(!columns.some(c=>c.name==='review'))db.exec("ALTER TABLE security_events ADD COLUMN review TEXT NOT NULL DEFAULT 'unreviewed' CHECK(review IN ('unreviewed','check','suspicious'))");
   }
   private row(userId:string): MfaRow | undefined { return this.db.prepare('SELECT sealed,last_counter,epoch,recovery_hashes FROM security_mfa WHERE user_id=?').get(userId) as MfaRow|undefined; }
@@ -104,12 +106,13 @@ export class SecurityState {
     if(!['read','full'].includes(mode) || (deviceIds!==null&&(!Array.isArray(deviceIds)||deviceIds.length>100||deviceIds.some(id=>typeof id!=='string'||!id))))throw Error('Invalid access policy');
     this.db.prepare('INSERT INTO security_client_access(client_id,mode,device_ids) VALUES(?,?,?) ON CONFLICT(client_id) DO UPDATE SET mode=excluded.mode, device_ids=excluded.device_ids').run(clientId,mode,deviceIds===null?null:JSON.stringify([...new Set(deviceIds)]));
   }
-  record(event:string,ip:string,ok:boolean):void {
-    this.db.prepare('INSERT INTO security_events(ts,event,ip,ok) VALUES(?,?,?,?)').run(Date.now(),event,ip.slice(0,64),ok?1:0);
+  record(event:string,ip:string,ok:boolean,userId:string|null=null):void {
+    this.db.prepare('INSERT INTO security_events(ts,event,ip,ok,user_id) VALUES(?,?,?,?,?)').run(Date.now(),event,ip.slice(0,64),ok?1:0,userId);
     this.db.exec('DELETE FROM security_events WHERE id <= (SELECT MAX(id)-2000 FROM security_events)');
   }
-  recent(filter:EventFilter=eventFilter({})):SecurityEvent[]{
+  recent(filter:EventFilter=eventFilter({}),userId?:string):SecurityEvent[]{
     const clauses:string[]=[],params:(string|number)[]=[];
+    if(userId!==undefined){clauses.push('user_id=?');params.push(userId);}
     if(filter.q){clauses.push('(instr(lower(event),lower(?))>0 OR instr(lower(ip),lower(?))>0 OR instr(lower(security_event_label(event)),lower(?))>0)');params.push(filter.q,filter.q,filter.q);}
     if(filter.status!=='all'){clauses.push('ok=?');params.push(filter.status==='success'?1:0);}
     if(filter.review!=='all'){clauses.push('ok=0 AND review=?');params.push(filter.review);}
@@ -121,7 +124,7 @@ export class SecurityState {
     if(!Number.isSafeInteger(id)||id<1||!['unreviewed','check','suspicious'].includes(review))return false;
     return Number(this.db.prepare('UPDATE security_events SET review=? WHERE id=? AND ok=0').run(review,id).changes)===1;
   }
-  failures():number{return Number(this.db.prepare("SELECT count(*) AS n FROM security_events WHERE ok=0 AND review<>'check' AND ts>?").get(Date.now()-86400000)?.n ?? 0);}
+  failures(userId?:string):number{return Number(this.db.prepare("SELECT count(*) AS n FROM security_events WHERE ok=0 AND review<>'check' AND ts>?"+(userId===undefined?'':' AND user_id=?')).get(Date.now()-86400000,...(userId===undefined?[]:[userId]))?.n ?? 0);}
 }
 export class RequestBudget {
   private readonly windows=new Map<string,{start:number;n:number}>();

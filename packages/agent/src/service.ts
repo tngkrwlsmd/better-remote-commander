@@ -22,18 +22,9 @@ function refuseOnTermux(): void {
 }
 const run = (cmd: string, args: string[]) => execFileSync(cmd, args, { stdio: 'pipe' }).toString();
 
-export function serviceRestrictions(args: readonly string[]): string {
-  if (!args.includes('--privacy-lock') && !args.includes('--privacy-maintenance')) return '';
-  return ['NoNewPrivileges=yes', 'CapabilityBoundingSet=', 'AmbientCapabilities=', 'RestrictSUIDSGID=yes',
-    'RestrictRealtime=yes', 'LockPersonality=yes', 'UMask=0077', ''].join('\n');
-}
-
 /** keepLog: opt-in (--service-log). By default service output is discarded, matching the live-only diagnostics policy. */
 export function installService(extraArgs: string[], keepLog = false): string {
   refuseOnTermux();
-  if (process.platform === 'linux' && serviceRestrictions(extraArgs) && process.getuid?.() === 0) {
-    throw new Error('Install a protected service under a non-root account.');
-  }
   mkdirSync(home(), { recursive: true });
   const node = process.execPath;
   const args = [cliPath(), '--no-browser', '--non-interactive', ...extraArgs];
@@ -56,7 +47,7 @@ export function installService(extraArgs: string[], keepLog = false): string {
     const dir = path.join(os.homedir(), '.config', 'systemd', 'user');
     mkdirSync(dir, { recursive: true });
     const unit = path.join(dir, `${NAME}.service`);
-    writeFileSync(unit, `[Unit]\nDescription=Better Remote Commander (BRC) device agent\nAfter=network-online.target\n\n[Service]\n${serviceRestrictions(extraArgs)}ExecStart=${node} ${args.join(' ')}\n${keepLog ? '' : 'StandardOutput=null\nStandardError=null\n'}Restart=always\nRestartSec=5\nEnvironment=BRC_HOME=${home()}\n\n[Install]\nWantedBy=default.target\n`);
+    writeFileSync(unit, `[Unit]\nDescription=Better Remote Commander (BRC) device agent\nAfter=network-online.target\n\n[Service]\nExecStart=${node} ${args.join(' ')}\n${keepLog ? '' : 'StandardOutput=null\nStandardError=null\n'}Restart=always\nRestartSec=5\nEnvironment=BRC_HOME=${home()}\n\n[Install]\nWantedBy=default.target\n`);
     run('systemctl', ['--user', 'daemon-reload']);
     run('systemctl', ['--user', 'enable', '--now', `${NAME}.service`]);
     return `Installed systemd user unit ${unit}.\nTo keep it running when logged out: sudo loginctl enable-linger ${os.userInfo().username}\n${keepLog ? `Logs: journalctl --user -u ${NAME} -f` : 'Output is discarded (use --service-log for journalctl logs).'}`;

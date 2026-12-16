@@ -3,7 +3,6 @@ import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { preparePortableLinks } from './portable-agent-links.mjs';
-import { trimServerAgent } from './trim-agent-server.mjs';
 
 const root=resolve('.agent-package');
 const revision=process.env.GITHUB_SHA;
@@ -32,29 +31,15 @@ for(const file of licensePaths){
   }catch{}
 }
 if(!license)throw Error('Node.js distribution license not found');
-const profile=process.env.BRC_AGENT_PROFILE||'full';
-if(!['full','linux-server-cpu'].includes(profile))throw Error('Unknown agent package profile');
-if(profile==='linux-server-cpu'){
-  if(!process.env.BRC_AGENT_MODEL_HOME)throw Error('Verified offline privacy model assets are required');
-  console.log(JSON.stringify(await trimServerAgent(root)));
-  const tested=spawnSync(binary,['--max-old-space-size=192',resolve('scripts/verify-server-agent.mjs'),root,
-    resolve(process.env.BRC_AGENT_MODEL_HOME)],{encoding:'utf8',timeout:150000,stdio:'inherit'});
-  if(tested.status!==0)throw Error('Server CPU profile validation failed');
-}
 await writeFile(join(runtime,'LICENSE'),license,{flag:'wx',mode:0o644});
 const launch=windows
   ? '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0restore-windows-agent-links.mjs" --if-needed\r\nif errorlevel 1 exit /b 1\r\n"%~dp0runtime\\node.exe" "%~dp0dist\\cli.js" %*\r\nexit /b %errorlevel%\r\n'
   : '#!/bin/sh\nexec "$(dirname "$0")/runtime/node" "$(dirname "$0")/dist/cli.js" "$@"\n';
-const review=windows
-  ? '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0restore-windows-agent-links.mjs" --if-needed\r\nif errorlevel 1 exit /b 1\r\n"%~dp0runtime\\node.exe" "%~dp0dist\\cli.js" --review-model\r\npause\r\n'
-  : '#!/bin/sh\nexec "$(dirname "$0")/runtime/node" "$(dirname "$0")/dist/cli.js" --review-model\n';
 await writeFile(join(root,windows?'brc-agent.cmd':'brc-agent'),launch,{mode:0o755,flag:'wx'});
-await writeFile(join(root,windows?'review-model.cmd':'review-model'),review,{mode:0o755,flag:'wx'});
 await writeFile(join(root,'REVISION'),revision+'\n',{flag:'wx'});
 const info=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
 await writeFile(join(root,'brc-package.json'),JSON.stringify({
-  schema:1,revision,version:info.version,platform:process.platform,arch:process.arch,node:process.version,
-  ...(profile==='full'?{}:{profile})
+  schema:1,revision,version:info.version,platform:process.platform,arch:process.arch,node:process.version
 },null,2)+'\n',{flag:'wx'});
 // Verify the copied runtime and the packaged entry point, not the developer's PATH.
 const check=spawnSync(binary,[join(root,'dist','cli.js'),'--version'],{encoding:'utf8',timeout:20000});

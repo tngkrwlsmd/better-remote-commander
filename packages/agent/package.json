@@ -17,7 +17,6 @@
                     "dev":  "tsc -p tsconfig.json --watch"
                 },
     "dependencies":  {
-                         "@newmean-ai/pii": "1.7.3",
                          "brc-shared":  "workspace:*",
                          "@modelcontextprotocol/sdk":  "^1.32.0",
                          "@opendocsg/pdf2md":  "^0.2.2",

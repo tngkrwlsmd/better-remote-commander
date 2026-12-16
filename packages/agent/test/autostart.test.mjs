@@ -158,49 +158,11 @@ test('real CLI M during countdown cancels autostart until an explicit choice', {
   } finally { await stop(p); }
 });
 
-test('protected background CLI rejects elevated startup or pauses remote work until local approval', {timeout:30000}, async () => {
-  const home = path.join(scratch,'review-service');
-  await fs.mkdir(home,{mode:0o700});
-  const relay = await buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3210',trustProxy:false,
-    dbFile:path.join(scratch,'review-test.sqlite'),sessionSecret:'review-fixture',adminUser:'admin',
-    adminPassword:'review-fixture',relayVersion:'review-test'},()=>{});
-  await new Promise(resolve=>relay.http.listen(0,'127.0.0.1',resolve));
-  const url = 'http://127.0.0.1:' + relay.http.address().port;
-  const owner = relay.store.getUserByName('admin').id;
-  const id = 'review-device';
-  const token = relay.store.issueDeviceToken(id,owner,'Review Device','linux');
-  await fs.writeFile(path.join(home,'device.json'),JSON.stringify({...saved,relayUrl:url,deviceId:id,deviceToken:token}));
-  const { reviewModel } = await import('../dist/runtime/model-review.js');
-  const { detectLocalPrivilege } = await import('../dist/runtime/local-privilege.js');
-  const privilege = detectLocalPrivilege();
-  const cli = childCli(home,['--non-interactive','--no-browser','--privacy-lock']);
-  try {
-    // Hosted Windows runners can be elevated. Test fail-closed behavior rather
-    // than bypassing the production privilege check or silently skipping it.
-    if (privilege !== 'standard') {
-      assert.equal(await cli.exited, 2);
-      assert.match(cli.output,/Protected mode requires a non-elevated local account/);
-      assert.doesNotMatch(cli.output,/Ready: relay|Connecting to/);
-      assert.equal(relay.hub.list().length,0);
-      await assert.rejects(fs.stat(path.join(home,'privacy-model-choice.json')),{code:'ENOENT'});
-      return;
-    }
-    await until(()=>cli.output.includes('Ready: relay'),cli);
-    assert.equal(relay.hub.get(id).info.privacy.canChange,true);
-    assert.equal(relay.hub.requestPrivacy(id,'other','off'),false);
-    assert.equal(relay.hub.requestPrivacy(id,owner,'large'),true);
-    const awaiting = async ()=>(await fs.readdir(home)).some(name=>name.startsWith('model-review-'));
-    await until(awaiting,cli);
-    assert.equal(await reviewModel(home,async choice=>{assert.equal(choice,'large');return false;}),false);
-    await until(()=>relay.hub.get(id)?.privacyOutcome==='denied',cli);
-    const file=path.join(home,'privacy-model-choice.json');
-    await assert.rejects(fs.stat(file),{code:'ENOENT'});
-    assert.equal(relay.hub.requestPrivacy(id,owner,'off'),true);
-    await until(awaiting,cli);
-    assert.equal(await reviewModel(home,async choice=>choice==='off'),true);
-    await until(()=>relay.hub.get(id)?.privacyOutcome==='applied',cli);
-    assert.equal(JSON.parse(await fs.readFile(file,'utf8')),'off');
-    assert.equal(await awaiting(),false);
-    assert.equal(relay.hub.get(id).info.privacy.mode,'locked');
-  } finally { await stop(cli);relay.http.closeAllConnections();await relay.close(); }
+test('retired local-mode options do not silently connect with unrestricted access', {timeout:30000},async()=>{
+ const home=path.join(scratch,'retired-options');await fs.mkdir(home);
+ await fs.writeFile(path.join(home,'device.json'),JSON.stringify(saved));
+ const p=childCli(home,['--privacy-lock','--non-interactive']);
+ try{
+  assert.equal(await p.exited,2);assert.match(p.output,/Unsupported legacy option/);assert.doesNotMatch(p.output,/Connecting to/);
+ }finally{await stop(p);}
 });

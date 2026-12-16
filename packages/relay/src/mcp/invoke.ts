@@ -41,6 +41,7 @@ export async function invokeTool(
   hub: DeviceHub, store: SqliteStore, ctx: InvokeContext,
   tool: string, rawArgs: Record<string, unknown> | undefined, opts: { timeoutMs?: number; signal?: AbortSignal; modelHint?: string } = {},
 ): Promise<InvokeOutcome> {
+  if(!store.getUser(ctx.userId))return {ok:false,status:403,message:"Account access unavailable."};
   const args = { ...(rawArgs ?? {}) };
   const requested = typeof args.deviceId === 'string' && args.deviceId ? args.deviceId : undefined;
   delete args.deviceId;
@@ -65,12 +66,12 @@ export async function invokeTool(
     const client = { name: ctx.clientId, ...(model && /^(?:gpt-|o[1-9]|claude-|gemini-|deepseek-|qwen)[a-z0-9._-]{0,63}$/i.test(model) ? { model } : {}) };
     const result = await hub.call(deviceId, tool, args, { client, timeoutMs: opts.timeoutMs, signal: opts.signal });
     const ms = Date.now() - started;
-    store.audit({ ts: started, user_id: ctx.userId, device_id: deviceId, client: ctx.clientId, tool, args_hash: argsHash(args), ok: result.isError ? 0 : 1, ms, error: null });
+    if(store.getUser(ctx.userId))store.audit({ ts: started, user_id: ctx.userId, device_id: deviceId, client: ctx.clientId, tool, args_hash: argsHash(args), ok: result.isError ? 0 : 1, ms, error: null });
     store.touchDevice(deviceId);
     return { ok: true, deviceId, deviceName: dev.info.name, result, ms };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    store.audit({ ts: started, user_id: ctx.userId, device_id: deviceId, client: ctx.clientId, tool, args_hash: argsHash(args), ok: 0, ms: Date.now() - started, error: message });
+    if(store.getUser(ctx.userId))store.audit({ ts: started, user_id: ctx.userId, device_id: deviceId, client: ctx.clientId, tool, args_hash: argsHash(args), ok: 0, ms: Date.now() - started, error: message });
     const status = message.startsWith('UNKNOWN_TOOL') ? 404 : message.startsWith('CALL_TIMEOUT') ? 504 : /^(?:RELAY_BUSY|DEVICE_BUSY|RELAY_BACKPRESSURE)/.test(message) ? 503 : message.startsWith('CALL_TOO_LARGE') ? 413 : 502;
     return { ok: false, status, message: `Relay error: ${message}` };
   }

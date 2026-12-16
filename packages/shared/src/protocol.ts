@@ -13,21 +13,6 @@ export interface ToolDefinition {
   annotations?: Record<string, unknown>;
 }
 
-export interface PrivacyStatus {
-  mode: 'normal' | 'locked' | 'maintenance';
-  model: 'off' | 'large';
-  state: 'disabled' | 'ready' | 'unavailable';
-  canChange?: boolean;
-}
-export function sanitizePrivacyStatus(value: unknown): PrivacyStatus | undefined {
-  if (!value || typeof value !== 'object') return;
-  const v=value as Record<string,unknown>;
-  if (v.mode!=='normal'&&v.mode!=='locked'&&v.mode!=='maintenance') return;
-  if (v.model!=='off'&&v.model!=='large') return;
-  if (v.model==='off' ? v.state!=='disabled' : v.mode==='normal'||(v.state!=='ready'&&v.state!=='unavailable')) return;
-  return {mode:v.mode,model:v.model,state:v.state as PrivacyStatus['state'],...(v.canChange===true&&v.mode!=='normal'?{canChange:true}:{})};
-}
-
 export interface DeviceInfo {
   deviceId: string;
   name: string;
@@ -36,7 +21,6 @@ export interface DeviceInfo {
   hostname: string;
   agentVersion: string;
   coreVersion: string;
-  privacy?: PrivacyStatus;
 }
 
 /** MCP-compatible tool result content block (subset we relay). */
@@ -87,13 +71,7 @@ export interface PluginAdminResultMessage {
   plugin?: PluginStatusSummary;
 }
 
-export interface PrivacyResultMessage {
-  type: 'privacy_result';
-  id: string;
-  outcome: 'applied' | 'denied' | 'failed';
-  privacy: PrivacyStatus;
-}
-export type AgentMessage = HelloMessage | ResultMessage | PongMessage | PluginsMessage | PluginAdminResultMessage | PrivacyResultMessage;
+export type AgentMessage = HelloMessage | ResultMessage | PongMessage | PluginsMessage | PluginAdminResultMessage;
 
 /* ---------- relay -> agent ---------- */
 export interface WelcomeMessage {
@@ -141,12 +119,7 @@ export interface PluginAdminMessage {
 
 /** relay -> agent: stop work for call `id` (client cancelled or relay deadline). Older agents ignore it. */
 export interface CancelMessage { type: 'cancel'; id: string; reason?: string }
-export interface PrivacyRequestMessage {
-  type: 'privacy_request';
-  id: string;
-  model: PrivacyStatus['model'];
-}
-export type RelayMessage = WelcomeMessage | CallMessage | PingMessage | ErrorMessage | CancelMessage | PluginAdminMessage | PrivacyRequestMessage;
+export type RelayMessage = WelcomeMessage | CallMessage | PingMessage | ErrorMessage | CancelMessage | PluginAdminMessage;
 
 export const DEFAULTS = {
   pingIntervalMs: 20_000,
