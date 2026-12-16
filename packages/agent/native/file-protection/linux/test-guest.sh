@@ -3,7 +3,7 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 : "${BRC_TEST_KERNEL:?Set BRC_TEST_KERNEL to a local x86_64 Linux bzImage with BTF and BPF LSM}"
-qemu=${BRC_TEST_QEMU:-/usr/libexec/qemu-kvm}
+qemu=${BRC_TEST_QEMU:-$(command -v qemu-system-x86_64 || command -v qemu-kvm || printf /usr/libexec/qemu-kvm)}
 libbpf=${BRC_TEST_LIBBPF:?Use libbpf >= 1.6, built locally or provided by the development environment}
 test -r "$BRC_TEST_KERNEL"
 test -x "$qemu"
@@ -13,19 +13,29 @@ trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
 root=$scratch/root
 mkdir -p "$root"
 clang -target bpf -O2 -g -Wall -Werror -c "$here/protection.bpf.c" -o "$root/protection.bpf.o"
-cc -O2 -Wall -Wextra -Werror "$here/guest-test.c" "$libbpf" /usr/lib64/libelf.so.1 /usr/lib64/libz.so.1 -o "$root/init"
+cc -O2 -Wall -Wextra -Werror "$here/guest-test.c" "$libbpf" -lelf -lz -o "$root/init"
 copy_libs(){
  ldd "$1" | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' |
  while IFS= read -r p; do mkdir -p "$root$(dirname "$p")"; cp -L "$p" "$root$p"; done
 }
-for p in /bin/sh /usr/bin/coreutils /usr/bin/cat /usr/bin/mkdir /usr/bin/rm /usr/bin/git /usr/bin/python3; do
+# Use actual system binaries and their runtime libraries. Rocky may ship
+# coreutils dispatch wrappers; Ubuntu ships separate executable files.
+for p in /bin/sh /usr/bin/cat /usr/bin/mkdir /usr/bin/rm /usr/bin/git /usr/bin/python3; do
+ test -x "$p"
  mkdir -p "$root$(dirname "$p")"; cp -L "$p" "$root$p"
- case "$p" in */cat|*/mkdir|*/rm) ;; *) copy_libs "$p";; esac
+ if file -Lb "$p" | grep -q 'ELF'; then copy_libs "$p"; fi
 done
-# Python standard library only, no user packages or settings.
-for p in /usr/lib/python3.6 /usr/lib64/python3.6; do
- if [ -d "$p" ]; then mkdir -p "$root$p"; (cd "$p" && tar --exclude=site-packages --exclude=__pycache__ -cf - .) | (cd "$root$p" && tar -xf -); fi
-done
+if [ -x /usr/bin/coreutils ]; then
+ cp -L /usr/bin/coreutils "$root/usr/bin/coreutils"; copy_libs /usr/bin/coreutils
+fi
+# Preserve the interpreter's own stdlib paths, not the runner's user packages.
+# Include extension-module runtime dependencies without copying user settings.
+/usr/bin/python3 -c 'import sysconfig; print("\n".join(dict.fromkeys([sysconfig.get_path("stdlib"),sysconfig.get_path("platstdlib")])))' |
+ while IFS= read -r p; do
+  test -d "$p"; mkdir -p "$root$p"
+  (cd "$p" && tar --exclude=site-packages --exclude=dist-packages --exclude=__pycache__ -cf - .) | (cd "$root$p" && tar -xf -)
+  find "$p/lib-dynload" -type f -name '*.so' 2>/dev/null | while IFS= read -r f; do copy_libs "$f"; done
+ done
 copy_libs "$root/init"
 mem=768
 if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
@@ -35,13 +45,13 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  for p in node_modules packages/agent/dist packages/agent/node_modules packages/agent/package.json packages/shared/dist packages/shared/package.json; do
   mkdir -p "$root/brc/$(dirname "$p")"; cp -a "$repo/$p" "$root/brc/$p"
  done
- cp -L /usr/bin/node "$root/usr/bin/node"; copy_libs /usr/bin/node
+ node_bin=$(command -v node); cp -L "$node_bin" "$root/usr/bin/node"; copy_libs "$node_bin"
  cp "$here/agent-test.mjs" "$root/brc-test.mjs"
  mem=4096
 fi
 (cd "$root" && find . -print0 | cpio --null -o -H newc --quiet | gzip -1 > "$scratch/initramfs.gz")
 set +e
-timeout -k 5 120 "$qemu" -no-user-config -nodefaults -display none -serial stdio -monitor none \
+timeout -k 5 "${BRC_GUEST_TIMEOUT:-240}" "$qemu" -no-user-config -nodefaults -display none -serial stdio -monitor none \
  -nic none -no-reboot -machine pc,accel=kvm:tcg -m "$mem" -smp 2 \
  -kernel "$BRC_TEST_KERNEL" -initrd "$scratch/initramfs.gz" \
  -append 'console=ttyS0 rootfstype=ramfs rdinit=/init panic=-1 oops=panic lsm=landlock,lockdown,yama,bpf quiet' > "$scratch/guest.log" 2>&1
@@ -50,4 +60,5 @@ set -e
 cat "$scratch/guest.log"
 test "$rc" -eq 0
 grep -q 'BRC_GUEST_PASS' "$scratch/guest.log"
+if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then grep -q 'BRC_NATIVE_AGENT_PASS 13' "$scratch/guest.log"; fi
 grep -q 'BRC_GUEST_EXIT 0' "$scratch/guest.log"

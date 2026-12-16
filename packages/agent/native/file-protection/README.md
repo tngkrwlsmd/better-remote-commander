@@ -13,8 +13,9 @@ command strings. Unscoped processes are unaffected.
 
 Run from a dedicated development checkout with clang BPF target, C compiler,
 libbpf >= 1.6 (static library), libelf, zlib, QEMU, cpio and gzip. The script
-uses the Rocky Linux host's local binaries/libraries and Python 3.6 standard
-library; adapt those paths for other development hosts. Supply an x86-64 kernel
+uses local system binaries, shared libraries and the system Python standard
+library. The development CI runs the guest on Ubuntu and builds the Windows
+callback and event test on Windows; neither job deploys to a user machine. Supply an x86-64 kernel
 with BTF, BPF LSM and cgroups. No host LSM attachment takes place.
 
 ```sh
@@ -54,3 +55,13 @@ tests. Do not register the callback until these are implemented and verified.
 There is no web-to-native enforcement bridge yet. New saved restrictions are
 drafts; old restrictive policies cannot silently become active or unenforced.
 Existing BRC commands are not translated or filtered by this feature.
+
+## CI scope
+
+The native prototype workflow must pass independently of the existing full BRC
+CI. Its Linux job loads LSM hooks only in a diskless guest and checks the real
+BRC dispatcher. Its Windows job builds the WDK callback and runs the native
+classification tests only. A successful run does not establish production
+readiness: the web-to-native controller, privileged worker isolation, complete
+Windows driver, WSL shared-file enforcement, concurrent policy activation,
+recovery and performance tests remain required.

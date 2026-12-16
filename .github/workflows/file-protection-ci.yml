@@ -1,0 +1,127 @@
+name: Native file protection prototype verification
+on:
+  push:
+    branches: ['dev/file-protection-ci']
+    paths:
+      - 'packages/agent/native/file-protection/**'
+      - 'packages/agent/src/**'
+      - 'packages/relay/src/**'
+      - 'packages/shared/src/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/file-protection-ci.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: file-protection-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-guest:
+    name: Linux isolated kernel enforcement (prototype)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CI: "true"
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check public source
+        run: python3 scripts/check-public-tree.py
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.24.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+      - name: Build development agent
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Prepare ephemeral guest toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends clang gcc make libelf-dev zlib1g-dev qemu-system-x86 cpio gzip file
+          tmp="$RUNNER_TEMP/native-file-protection"
+          mkdir -p "$tmp"
+          git clone --depth 1 --branch v1.6.3 https://github.com/libbpf/libbpf.git "$tmp/libbpf"
+          test "$(git -C "$tmp/libbpf" rev-parse HEAD)" = 3b4f0ef5a6fa247ce1958d909c0e85e760249840
+          make -C "$tmp/libbpf/src" -j2 BUILD_STATIC_ONLY=1 OBJDIR="$tmp/lib"
+          test -f "$tmp/lib/libbpf.a"
+          # Download a previously verified, public kernel package. Never boot it on the runner host.
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 'https://security.ubuntu.com/ubuntu/pool/main/l/linux-signed-oracle/linux-image-7.0.0-1017-oracle_7.0.0-1017.21_amd64.deb' -o "$tmp/kernel.deb"
+          echo "6f32e21ec98629f59dae76afc7aa0f5a3c4fc60f83328b9103c3dfb1a010ded3  $tmp/kernel.deb" | sha256sum -c -
+          dpkg-deb -x "$tmp/kernel.deb" "$tmp/kernel"
+          image="$tmp/kernel/boot/vmlinuz-7.0.0-1017-oracle"
+          echo "972aed5532b2d78605ede4ae9d24dea6e1469e0afd9018b3d6265741b63c825f  $image" | sha256sum -c -
+          echo "BRC_TEST_KERNEL=$image" >> "$GITHUB_ENV"
+          echo "BRC_TEST_LIBBPF=$tmp/lib/libbpf.a" >> "$GITHUB_ENV"
+      - name: Actual guest LSM and original BRC dispatcher tests
+        shell: bash
+        env:
+          BRC_GUEST_TIMEOUT: "420"
+        run: |
+          set -euo pipefail
+          export PATH="/usr/bin:$PATH"
+          BRC_TEST_AGENT_ROOT="$GITHUB_WORKSPACE" sh packages/agent/native/file-protection/linux/test-guest.sh
+      - name: Clean guest dependencies
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/native-file-protection"
+  windows-events:
+    name: Windows WDK build and native event tests (not kernel enforcement)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Compile WDK callback component and run native event tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP 'native-file-protection'
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+          $version = '10.0.26100.6584'
+          foreach ($package in @('microsoft.windows.wdk.x64','microsoft.windows.sdk.cpp')) {
+            $archive = Join-Path $tmp "$package.$version.nupkg"
+            Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/$package/$version/$package.$version.nupkg" -OutFile $archive
+            dotnet nuget verify $archive --all
+            if ($LASTEXITCODE -ne 0) { throw "NuGet signature verification failed: $package" }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+            try {
+              foreach ($entry in $zip.Entries) {
+                if ($entry.FullName -notlike 'c/Include/10.0.26100.0/*' -or !$entry.Name) { continue }
+                $dest = [IO.Path]::GetFullPath((Join-Path $tmp $entry.FullName))
+                if (!$dest.StartsWith(([IO.Path]::GetFullPath($tmp) + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid archive path' }
+                New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$dest,$true)
+              }
+            } finally { $zip.Dispose() }
+          }
+          $inc = Join-Path $tmp 'c/Include/10.0.26100.0'
+          $src = Join-Path $env:GITHUB_WORKSPACE 'packages/agent/native/file-protection/windows'
+          $llvm = Join-Path $env:ProgramFiles 'LLVM/bin'
+          $env:PATH = "$llvm;$env:PATH"
+          & clang-cl.exe /nologo /c /GS- /Zl /kernel /D_AMD64_ /DAMD64 /DNTDDI_VERSION=0x0A000000 /D_WIN32_WINNT=0x0A00 "/I$inc/km" "/I$inc/shared" "/I$inc/km/crt" "/I$inc/ucrt" "$src/minifilter-events.c" "/Fo$tmp/minifilter-events.obj"
+          if ($LASTEXITCODE -ne 0) { throw 'WDK callback compile failed' }
+          @('LIBRARY KERNEL32.dll','EXPORTS','ExitProcess','GetStdHandle','WriteFile') | Set-Content -Encoding ascii "$tmp/kernel32.def"
+          & llvm-dlltool.exe -m i386:x86-64 -d "$tmp/kernel32.def" -l "$tmp/kernel32.lib"
+          if ($LASTEXITCODE -ne 0) { throw 'Import library build failed' }
+          & clang-cl.exe /nologo /c /O2 /GS- /Zl /W4 /WX "$src/event-test.c" "/Fo$tmp/event-test.obj"
+          if ($LASTEXITCODE -ne 0) { throw 'Event test compile failed' }
+          & lld-link.exe /entry:mainCRTStartup /subsystem:console /machine:x64 /nodefaultlib "/out:$tmp/event-test.exe" "$tmp/event-test.obj" "$tmp/kernel32.lib"
+          if ($LASTEXITCODE -ne 0) { throw 'Event test link failed' }
+          $output = & "$tmp/event-test.exe"
+          if ($LASTEXITCODE -ne 0 -or $output -notcontains 'BRC_WINDOWS_EVENT_PASS 24/24') { throw 'Event test failed' }
+          $output
+          'Windows kernel interception is not implemented or tested by this job.' | Out-File -Append $env:GITHUB_STEP_SUMMARY
+      - name: Remove ephemeral WDK files
+        if: always()
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP 'native-file-protection'
+          if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
