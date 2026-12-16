@@ -20,12 +20,14 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 WATCHDOG_LOCK = Path('/var/lib/brc-health-watchdog/lock')
 BACKUPS = Path('/var/lib/brc-platform-deploy')
-SERVICES = {
-    'brc': ('better-remote-commander-relay-1', 'relay', 'better-remote-commander',
-            ROOT/'docker-compose.override.yml', 8788, '/mcp'),
-    'arc': ('arc-relay', 'phone', 'arc-gateways',
-            ROOT/'deploy/arc-gateway/compose.yml', 8889, '/arc/mcp'),
-}
+def service_paths(root):
+    return {
+        'brc': ('better-remote-commander-relay-1', 'relay', 'better-remote-commander',
+                root/'docker-compose.override.yml', 8788, '/mcp'),
+        'arc': ('arc-relay', 'phone', 'arc-gateways',
+                root/'deploy/arc-gateway/compose.yml', 8889, '/arc/mcp'),
+    }
+SERVICES = service_paths(ROOT)
 class Refused(RuntimeError):
     pass
 
@@ -40,7 +42,19 @@ def docker(*args, **kw):
     return run('docker', *args, **kw)
 
 def git(*args):
-    return run('git', '-c', f'safe.directory={ROOT}', *args)
+    return run('git', '--no-optional-locks', '-c', f'safe.directory={ROOT}', *args)
+
+def verify_release_inputs(service):
+    # Deployment consumes a committed script and an immutable image. Other
+    # development changes are not deployment inputs and remain untouched.
+    if git('rev-parse','--show-toplevel') != str(ROOT):
+        raise Refused('project root is not the repository root')
+    expected = git('rev-parse','--verify','HEAD:deploy/deploy-platform.py')
+    actual = git('hash-object','--no-filters','--',str(Path(__file__).resolve()))
+    if actual != expected:
+        raise Refused('use the committed deployment script (see operations guide)')
+    if service == 'brc' and git('status','--porcelain','--','docker-compose.yml'):
+        raise Refused('deployment Compose input has uncommitted changes')
 
 def compose(service, *args):
     name, key, project, path, _, _ = SERVICES[service]
@@ -125,14 +139,17 @@ s.on('data',c=>{b+=c;if(b.length>8192)s.destroy()});
 s.on('end',()=>console.log(b));s.on('error',()=>process.exit(1));"""
     return json.loads(docker('exec',name,'node','-e',js,cmd,timeout=15))
 
+class WorkNotIdle(Refused):
+    pass
+
 def check_preflight(result, offline_review=''):
-    if result.get('ready') is not True:
-        raise Refused('preflight not ready')
-    for field in ('pending','activeJobs','unknownDevices','offlineDevices'):
+    fields = ('pending','activeJobs','unknownDevices','offlineDevices')
+    for field in fields:
         if type(result.get(field)) is not int or result[field] < 0:
             raise Refused('missing or invalid preflight field: '+field)
-    if any(result[k] for k in ('pending','activeJobs','unknownDevices')):
-        raise Refused('active or unknown work')
+    if result.get('ready') is not True or any(result[k] for k in fields[:3]):
+        counts = ', '.join(f'{field}={result[field]}' for field in fields)
+        raise WorkNotIdle('work not idle: '+counts)
     if result['offlineDevices']:
         print(f"Offline devices: {result['offlineDevices']} (local work not observable; relay-only deployment permitted)",flush=True)
 
@@ -279,13 +296,26 @@ def assess(service, revision):
         problems.append('legacy running relay has no maintenance socket; work state unknown')
     return tag,new_id,old,config,problems
 
+def wait_for_idle(name, offline_review, attempts=4):
+    # A failed valid prepare response releases the relay's drain automatically.
+    # Retry transient work/agent delays, never infer readiness from a timeout.
+    for attempt in range(1, attempts+1):
+        try:
+            check_preflight(control(name,'prepare'),offline_review)
+            return
+        except WorkNotIdle as exc:
+            print(f'preflight {attempt}/{attempts}: {exc}',flush=True)
+            if attempt == attempts:
+                raise
+            time.sleep(3)
+
 def safe_stop(name, offline_review, expected=None):
     current=inspect(name)
     if expected is not None and current['Id']!=expected:
         raise Refused('container changed during deployment')
     name=current['Id']
     if current['State']['Running']:
-        check_preflight(control(name,'prepare'),offline_review)
+        wait_for_idle(name,offline_review)
         if control(name,'status').get('prepared') is not True:
             raise Refused('maintenance lease not held')
         docker('stop','--time','10',name,timeout=20)
@@ -297,8 +327,9 @@ def apply(service, revision, offline_review, arc_bridge=False):
     if arc_bridge and service!='arc':raise Refused('bridge migration is ARC only')
     name,key,_,path,_,_=SERVICES[service]
     if os.geteuid()!=0: raise Refused('apply requires root for the existing watchdog lock')
-    if git('status','--porcelain'):raise Refused('worktree is not clean')
+    verify_release_inputs(service)
     with locked(Path(git('rev-parse','--path-format=absolute','--git-common-dir'))/'brc-platform-build.lock'),locked(WATCHDOG_LOCK):
+        verify_release_inputs(service)
         tag,new_id,old,config,problems=assess(service,revision)
         if problems:raise Refused('; '.join(problems))
         BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -366,17 +397,23 @@ def apply(service, revision, offline_review, arc_bridge=False):
             print('backup retention incomplete; preserved remaining recovery data:',str(exc),flush=True)
 
 def main():
+    global ROOT, SERVICES
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('service',choices=SERVICES)
     p.add_argument('revision')
     p.add_argument('--apply',action='store_true')
+    p.add_argument('--project-root',type=Path,help='repository path when using a committed script copy')
     p.add_argument('--arc-bridge',action='store_true',help='migrate the known ARC host network to loopback-published bridge with guarded rollback')
     p.add_argument('--offline-reviewed',default='',help='optional operator note about offline devices (audit only)')
     args=p.parse_args()
+    if args.project_root is not None:
+        ROOT=args.project_root.resolve()
+        SERVICES=service_paths(ROOT)
     try:
         if args.apply:
             apply(args.service,args.revision,args.offline_reviewed,args.arc_bridge)
         else:
+            verify_release_inputs(args.service)
             tag,_,_,_,problems=assess(args.service,args.revision)
             if args.arc_bridge:
                 if args.service!='arc':raise Refused('bridge migration is ARC only')

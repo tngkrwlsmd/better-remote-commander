@@ -4,6 +4,8 @@ import tempfile
 import hashlib
 import json
 import sqlite3
+import subprocess
+import shutil
 import unittest
 from unittest.mock import patch
 from contextlib import nullcontext
@@ -13,6 +15,65 @@ d=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d)
 
 class Deployment(unittest.TestCase):
+    def test_deployment_inputs_ignore_unrelated_development_changes(self):
+        def git(*args):
+            if args == ('rev-parse','--show-toplevel'):return str(d.ROOT)
+            if args[:2] == ('rev-parse','--verify'):return 'fixture'
+            if args[0] == 'hash-object':return 'fixture'
+            if args == ('status','--porcelain','--','docker-compose.yml'):return ''
+            self.fail(f'unexpected Git call: {args}')
+        with patch.object(d,'git',side_effect=git):
+            d.verify_release_inputs('brc')
+        with patch.object(d,'git',side_effect=[str(d.ROOT),'fixture','other']):
+            with self.assertRaisesRegex(d.Refused,'committed deployment script'):
+                d.verify_release_inputs('brc')
+        with patch.object(d,'git',side_effect=[str(d.ROOT),'fixture','fixture',' M docker-compose.yml']):
+            with self.assertRaisesRegex(d.Refused,'Compose input'):
+                d.verify_release_inputs('brc')
+
+    def test_real_repository_preserves_dirty_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            (root/'deploy').mkdir()
+            script=root/'deploy/deploy-platform.py'
+            shutil.copyfile(d.__file__,script)
+            (root/'docker-compose.yml').write_text('services: {}\n')
+            (root/'application.txt').write_text('committed')
+            def git(*args):
+                return subprocess.run(['git',*args],cwd=root,check=True,capture_output=True)
+            git('init','-q')
+            git('add','.')
+            git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture')
+            (root/'application.txt').write_text('local modification')
+            (root/'untracked.txt').write_text('untracked')
+            before=git('status','--porcelain').stdout
+            self.assertTrue(before)
+            with patch.object(d,'ROOT',root),patch.object(d,'__file__',str(script)):
+                d.verify_release_inputs('brc')
+                self.assertEqual(git('status','--porcelain').stdout,before)
+                script.write_text('uncommitted script')
+                with self.assertRaisesRegex(d.Refused,'committed deployment script'):
+                    d.verify_release_inputs('brc')
+                git('restore','deploy/deploy-platform.py')
+                (root/'docker-compose.yml').write_text('changed')
+                with self.assertRaisesRegex(d.Refused,'Compose input'):
+                    d.verify_release_inputs('brc')
+
+    def test_transient_work_rechecked_without_stopping_early(self):
+        good=dict(ready=True,pending=0,activeJobs=0,unknownDevices=0,offlineDevices=0)
+        busy=dict(good,ready=False,unknownDevices=1)
+        with patch.object(d,'control',side_effect=[busy,good]) as control,patch.object(d.time,'sleep'):
+            d.wait_for_idle('fixture','')
+            self.assertEqual(control.call_count,2)
+        with patch.object(d,'control',return_value=busy) as control,patch.object(d.time,'sleep'):
+            with self.assertRaisesRegex(d.Refused,'unknownDevices=1'):
+                d.wait_for_idle('fixture','')
+            self.assertEqual(control.call_count,4)
+        with patch.object(d,'control',return_value={'ready':False}) as control,patch.object(d.time,'sleep'):
+            with self.assertRaises(d.Refused):
+                d.wait_for_idle('fixture','')
+            control.assert_called_once()
+
     def test_preflight_requires_known_idle_counts(self):
         good=dict(ready=True,pending=0,activeJobs=0,unknownDevices=0,offlineDevices=0)
         d.check_preflight(good)
@@ -125,7 +186,7 @@ class Deployment(unittest.TestCase):
                     calls.append(current[0]['Image'])
                 def verify(service,image):
                     if fail and image=='new-id':raise d.Refused('failed health')
-                with patch.object(d,'SERVICES',{'arc':('fixture','phone','fixture',path,0,'/mcp')}),patch.object(d,'BACKUPS',Path(tmp)/'backups'),patch.object(d.os,'geteuid',return_value=0),patch.object(d,'git',return_value=''),patch.object(d,'locked',side_effect=lambda _:nullcontext()),patch.object(d,'assess',return_value=('new','new-id',old,original.decode(),[])),patch.object(d,'inspect',side_effect=lambda *a:current[0]),patch.object(d,'safe_stop') as stop,patch.object(d,'save_logs'),patch.object(d,'backup_db'),patch.object(d,'compose',side_effect=replace),patch.object(d,'ready',side_effect=verify):
+                with patch.object(d,'SERVICES',{'arc':('fixture','phone','fixture',path,0,'/mcp')}),patch.object(d,'BACKUPS',Path(tmp)/'backups'),patch.object(d.os,'geteuid',return_value=0),patch.object(d,'git',return_value=''),patch.object(d,'verify_release_inputs'),patch.object(d,'locked',side_effect=lambda _:nullcontext()),patch.object(d,'assess',return_value=('new','new-id',old,original.decode(),[])),patch.object(d,'inspect',side_effect=lambda *a:current[0]),patch.object(d,'safe_stop') as stop,patch.object(d,'save_logs'),patch.object(d,'backup_db'),patch.object(d,'compose',side_effect=replace),patch.object(d,'ready',side_effect=verify):
                     if fail:
                         with self.assertRaises(d.Refused):d.apply('arc','1234567','',bridge)
                         self.assertEqual(calls,['new-id','old-id'])
