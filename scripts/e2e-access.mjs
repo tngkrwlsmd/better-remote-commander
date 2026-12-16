@@ -5,7 +5,7 @@ export async function grantTestDevice(base, cookie, password, client_id, csrf, i
     throw Error('A local test relay, device and client are required');
   const response = await fetch(new URL('/auth/security/access',url),{
     method:'POST',redirect:'manual',headers:{cookie,'content-type':'application/x-www-form-urlencoded'},
-    body:new URLSearchParams({password,client_id,csrf,mode:'full',device_scope:'selected',device_ids:id})
+    body:new URLSearchParams({password,client_id,csrf,service:'brc',mode:'full',device_scope:'selected',device_ids:id})
   });
   if(response.status!==200)throw Error('Fixture policy failed with HTTP '+response.status);
 }
