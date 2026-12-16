@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {buildRelay} from '../../relay/dist/app.js';
 import {issueArcCode,redeemArcCode} from '../../relay/dist/features/arc-owner.js';
-import {requestRemoval,forceRemoval} from '../../relay/dist/features/device-unregister.js';
+import {requestRemoval,forceRemoval,cancelBrcRemoval} from '../../relay/dist/features/device-unregister.js';
 import {createReverseHub} from '../../../deploy/arc-gateway/reverse-hub.mjs';
 import {createServer} from 'node:http';
 import {WebSocket,WebSocketServer} from 'ws';
@@ -55,7 +55,7 @@ test('actual HTTP: ARC token-only, WebSocket authorization, BRC local-first and 
   assert.ok(requestRemoval(db,'brc','pc',owner.id));assert.throws(()=>r.store.issueDeviceToken('pc',owner.id,'Replacement','linux'));
   r.store.setDevicePaused('pc',false);assert.equal(r.store.getDevice('pc').paused,1);
   const original=globalThis.fetch;
-  globalThis.fetch=async (...args)=>{if(String(args[0]).endsWith('/device/unregister/ack')){assert.equal(loadCredentials(),null);assert.ok(hasPendingRemoval());await original(...args);throw Error('lost response');}return original(...args)};
+  globalThis.fetch=async (...args)=>{if(String(args[0]).endsWith('/device/unregister/ack')){assert.equal(loadCredentials(),null);assert.ok(hasPendingRemoval());assert.equal(cancelBrcRemoval(db,'pc',owner.id),false);await original(...args);throw Error('lost response');}return original(...args)};
   try{await assert.rejects(synchronizeSavedRemoval(false,saved));}finally{globalThis.fetch=original;}
   assert.equal(r.store.getDevice('pc'),undefined);assert.ok(hasPendingRemoval());assert.equal(loadCredentials(),null);
   assert.equal(await synchronizeSavedRemoval(),'complete');assert.equal(hasPendingRemoval(),false);
@@ -92,15 +92,47 @@ test('compiled BRC client handles server-initiated removal both connected and of
    const id=randomUUID(),home=path.join(dir,id),token=r.store.issueDeviceToken(id,owner.id,'Fixture','linux');
    mkdirSync(home);writeFileSync(path.join(home,'device.json'),JSON.stringify({relayUrl:base,deviceId:id,deviceToken:token,name:'Fixture',pairedAt:'fixture'}));
    writeFileSync(path.join(home,'config.json'),JSON.stringify({allowedDirectories:[home],telemetryEnabled:false}));
-   const remove=async()=>{const res=await form('/brc/device',{csrf:session.csrf,device_id:id,action:'delete'},cookie);assert.equal(res.status,302);};
-   if(offline){await remove();assert.ok(r.store.getDevice(id));assert.equal(r.store.getDevice(id).paused,1);}
+   const route='/brc/device/unregister',query=route+'?device_id='+id;
+   const fields={csrf:session.csrf,device_id:id,confirm:'yes'};
+   const lookup=()=>r.store.getDevice(id);
+   const db=r.store.db;
+   db.prepare('INSERT INTO device_plugins(device_id,plugins,updated_at) VALUES(?,?,?)').run(id,'[]',Date.now());
+   const related=()=>db.prepare('SELECT * FROM device_plugins WHERE device_id=?').get(id);
+   const originalRelated=related();
+   const page=await fetch(base+query,{headers:{cookie}});
+   assert.equal(page.status,200);assert.match(await page.text(),/정말 해제하시겠습니까/);
+   assert.ok(lookup());assert.equal(lookup().paused,0);assert.deepEqual(related(),originalRelated);
+   const legacy=await form('/brc/device',{csrf:session.csrf,device_id:id,action:'delete'},cookie);
+   assert.equal(legacy.status,303);assert.equal(legacy.headers.get('location'),query);
+   assert.ok(lookup());assert.equal(lookup().paused,0);assert.deepEqual(related(),originalRelated);
+   assert.equal((await form(route,{...fields,action:'request',confirm:''},cookie)).status,400);
+   assert.equal((await form(route,{...fields,action:'request',csrf:''},cookie)).status,403);
+   const remove=async()=>{const res=await form(route,{...fields,action:'request'},cookie);assert.equal(res.status,303);};
+   if(offline){
+    // Offline cancel restores the exact pre-request paused flag.
+    r.store.setDevicePaused(id,true);
+    await remove();
+    assert.ok(lookup());
+    assert.equal((await form('/brc/device',{...fields,action:'force-delete'},cookie)).status,303);
+    assert.ok(lookup());
+    const pending=await fetch(base+query,{headers:{cookie}});
+    assert.match(await pending.text(),/등록 해제 요청 취소/);
+    assert.equal((await form(route,{...fields,action:'cancel'},cookie)).status,303);
+    assert.equal(lookup().paused,1);
+    r.store.setDevicePaused(id,false);
+    await remove();
+    assert.equal((await form(route,{...fields,action:'cancel'},cookie)).status,303);
+    assert.equal(lookup().paused,0);assert.deepEqual(related(),originalRelated);
+   }
+   if(offline){await remove();assert.ok(r.store.getDevice(id));assert.equal(r.store.getDevice(id).paused,1);assert.deepEqual(related(),originalRelated);}
    const env={...process.env,BRC_HOME:home,BRC_PLUGINS:'none',BRC_LOG_LEVEL:'info'};
    for(const key of ['BRC_RELAY','BRC_TOKEN','BRC_DEVICE_ID','BRC_NAME','NODE_TEST_CONTEXT'])delete env[key];
    child=spawn(process.execPath,[path.resolve('packages/agent/dist/cli.js'),'--non-interactive','--no-plugins'],{env,stdio:['ignore','pipe','pipe']});
    let output='';child.stdout.on('data',v=>output+=v);child.stderr.on('data',v=>output+=v);
    const exited=once(child,'exit');
-   if(!offline){await wait(()=>!!r.hub.get(id),'initial agent connection');await remove();}
+   if(!offline){await wait(()=>{if(child.exitCode!==null)throw Error('Fixture agent exited: '+child.exitCode);return !!r.hub.get(id);},'initial agent connection');await remove();}
    await wait(()=>!r.store.getDevice(id),'server removed after client acknowledgement');
+   assert.equal(related(),undefined);
    await wait(()=>!existsSync(path.join(home,'unregister.json')),'receipt cleanup');
    assert.equal(existsSync(path.join(home,'device.json')),false);
    assert.ok(existsSync(path.join(home,'config.json')));

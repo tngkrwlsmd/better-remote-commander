@@ -81,7 +81,7 @@ test('home, admin, clients, links, keys render forms, keep names, escape hostile
 
   const admin = adminPage('https://relay.example', devices, [{ ts: now, device: XSS, client: XSS, tool: XSS, ok: 0, ms: 3, error: XSS }], { total: 1, failed: 1, last24h: 1 });
   assert.ok(admin.includes(ESCAPED) && !admin.includes(XSS));
-  for (const s of ['action="/brc/device"', 'name="device_id" value="d1&quot;x"', 'name="action" value="rename"', 'name="action" value="resume"', 'name="action" value="delete"', 'id="devices"', 'id="activity"', '최근 MCP 호출']) assert.ok(admin.includes(s), s);
+  for (const s of ['action="/brc/device"', 'name="device_id" value="d1&quot;x"', 'name="action" value="rename"', 'name="action" value="resume"', 'href="/brc/device/unregister?device_id=d1%22x"', 'id="devices"', 'id="activity"', '최근 MCP 호출']) assert.ok(admin.includes(s), s);
 
   const clients = clientsPage([{ client_id: 'c"1', name: XSS, redirect_uris: [XSS], hasSecret: false, created_at: now }],
     { authorizeUrl: 'https://r/authorize?a=1&b="2"', clientId: XSS, redirectUri: 'https://cb.example/x' }, { ok: false, message: XSS });

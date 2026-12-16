@@ -33,14 +33,14 @@ test('OAuth and API keys retain complete IDs, action labels and timestamps',()=>
  assert.ok(oauth.includes('2026-12-14 22:40:52'));
  const keys=managedKeysPage([{name:'Example',service:'arc',prefix:'arc_ak_fixture',username:'example',created_at:ts,last_used:null,expires_at:null,revoked:0}],'https://fixture.example');
  assert.ok(keys.includes(stamp));
- assert.match(keys,/<td>기록 없음<\/td><td>무기한<\/td>/);
+ assert.match(keys,/<td>기록 없음<\/td><td>무기한\(교체 권장\)<\/td>/);
 });
 test('device, account, security and session pages share KST format',()=>{
  assert.ok(accountTable([{username:'example',created_at:ts,operator:false}]).includes(stamp));
  assert.ok(inventoryTable([{name:'PC',username:'example',platform:'win32/x64',online:true,paused:0,last_seen:ts}]).includes(stamp));
  const security=securityEventSnapshot([{id:1,ts,event:'login_success',ip:'127.0.0.1',ok:true,review:'unreviewed'}],'fixture',{q:'',status:'all',review:'all',period:'all',page:1},0);
  assert.ok(security.rows.includes(stamp));
- assert.ok(sessionsPage([{id:'fixture',browser:'Chrome Linux',ip:'127.0.0.1',current:true,createdAt:ts,lastAt:ts,expiresAt:ts+3600000}],{idle:30,max:12},'fixture',false).includes(stamp));
+ assert.ok(sessionsPage([{id:'fixture',browser:'Chrome Linux',ip:'127.0.0.1',current:true,createdAt:ts,lastAt:ts,expiresAt:ts+3600000}],{idle:30},'fixture').includes(stamp));
 });
 test('shared table rules keep timestamps, identifiers and buttons intact',()=>{
  assert.match(CSS,/\.table-wrap\{[^}]*overflow-x:auto/);

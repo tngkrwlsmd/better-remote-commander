@@ -4,7 +4,7 @@ import express,{type Express,type RequestHandler} from 'express';
 
 export type DeviceKind='brc'|'arc';
 type Device={device_id:string;user_id:string;token_hash:string};
-type Removal={id:string;kind:DeviceKind|null;device_id:string|null;user_id:string|null;token_hash:string|null;receipt_hash:string|null;requested_at:number;completed_at:number|null;forced:number};
+type Removal={id:string;kind:DeviceKind|null;device_id:string|null;user_id:string|null;token_hash:string|null;receipt_hash:string|null;requested_at:number;completed_at:number|null;forced:number;prior_paused:number|null};
 const table=(kind:DeviceKind)=>kind==='brc'?'devices':'arc_reverse_devices';
 const exists=(db:DatabaseSync,t:string)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t);
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
@@ -13,7 +13,8 @@ const idOk=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9-]{36}$/.test(
 const kindOk=(v:unknown):v is DeviceKind=>v==='brc'||v==='arc';
 const tokenKind=(token:string):DeviceKind|null=>/^brc_dev_[A-Za-z0-9_-]{43}$/.test(token)?'brc':/^arc_dev_[A-Za-z0-9_-]{43}$/.test(token)?'arc':null;
 export function createUnregisterSchema(db:DatabaseSync):void{
- db.exec("CREATE TABLE IF NOT EXISTS device_unregister (id TEXT PRIMARY KEY,kind TEXT,device_id TEXT,user_id TEXT,token_hash TEXT,receipt_hash TEXT,requested_at INTEGER NOT NULL,completed_at INTEGER,forced INTEGER NOT NULL DEFAULT 0,UNIQUE(kind,device_id)); CREATE INDEX IF NOT EXISTS device_unregister_completed ON device_unregister(completed_at);");
+ db.exec("CREATE TABLE IF NOT EXISTS device_unregister (id TEXT PRIMARY KEY,kind TEXT,device_id TEXT,user_id TEXT,token_hash TEXT,receipt_hash TEXT,requested_at INTEGER NOT NULL,completed_at INTEGER,forced INTEGER NOT NULL DEFAULT 0,prior_paused INTEGER,UNIQUE(kind,device_id)); CREATE INDEX IF NOT EXISTS device_unregister_completed ON device_unregister(completed_at);");
+ if(!db.prepare("PRAGMA table_info(device_unregister)").all().some(c=>c.name==="prior_paused"))db.exec("ALTER TABLE device_unregister ADD COLUMN prior_paused INTEGER");
 }
 export function pendingRemoval(db:DatabaseSync,kind:DeviceKind,id:string):Removal|undefined{
  if(!exists(db,'device_unregister'))return;
@@ -28,12 +29,24 @@ function beginRemoval(db:DatabaseSync,kind:DeviceKind,id:string,owner:string):Re
   const previous=pendingRemoval(db,kind,id);
   if(previous)return previous;
   const op=randomUUID();
-  db.prepare('INSERT INTO device_unregister(id,kind,device_id,user_id,token_hash,requested_at) VALUES(?,?,?,?,?,?)').run(op,kind,id,owner,d.token_hash,Date.now());
+  const prior=kind==='brc'?Number(db.prepare('SELECT paused FROM devices WHERE device_id=? AND user_id=?').get(id,owner)?.paused):null;
+  db.prepare('INSERT INTO device_unregister(id,kind,device_id,user_id,token_hash,requested_at,prior_paused) VALUES(?,?,?,?,?,?,?)').run(op,kind,id,owner,d.token_hash,Date.now(),prior);
   db.prepare('UPDATE '+table(kind)+' SET '+(kind==='brc'?'paused=1':'enabled=0')+' WHERE device_id=? AND user_id=?').run(id,owner);
   return pendingRemoval(db,kind,id)!;
 }
 export function requestRemoval(db:DatabaseSync,kind:DeviceKind,id:string,owner:string):Removal|null{
  return transaction(db,()=>beginRemoval(db,kind,id,owner));
+}
+export function cancelBrcRemoval(db:DatabaseSync,id:string,owner:string):boolean{
+ return transaction(db,()=>{
+  const r=pendingRemoval(db,'brc',id);
+  // Once a receipt is issued the client may already have erased credentials.
+  if(!r||r.user_id!==owner||r.receipt_hash!==null||(r.prior_paused!==0&&r.prior_paused!==1))return false;
+  const updated=db.prepare('UPDATE devices SET paused=? WHERE device_id=? AND user_id=? AND token_hash=?').run(r.prior_paused,id,owner,r.token_hash);
+  if(Number(updated.changes)!==1)return false;
+  db.prepare('DELETE FROM device_unregister WHERE id=? AND receipt_hash IS NULL AND completed_at IS NULL').run(r.id);
+  return true;
+ });
 }
 function finish(db:DatabaseSync,r:Removal,forced:boolean):void{
  const kind=r.kind!,id=r.device_id!,owner=r.user_id!;
@@ -57,7 +70,7 @@ function finish(db:DatabaseSync,r:Removal,forced:boolean):void{
  }
  db.prepare('DELETE FROM '+table(kind)+' WHERE device_id=? AND user_id=? AND token_hash=?').run(id,owner,r.token_hash);
  // Keep a minimal replay receipt, not the deleted registration or its credential.
- db.prepare('UPDATE device_unregister SET kind=NULL,device_id=NULL,user_id=NULL,token_hash=NULL,completed_at=?,forced=? WHERE id=?').run(Date.now(),forced?1:0,r.id);
+ db.prepare('UPDATE device_unregister SET kind=NULL,device_id=NULL,user_id=NULL,token_hash=NULL,prior_paused=NULL,completed_at=?,forced=? WHERE id=?').run(Date.now(),forced?1:0,r.id);
 }
 export function forceRemoval(db:DatabaseSync,kind:DeviceKind,id:string,owner:string):boolean{
  return transaction(db,()=>{
