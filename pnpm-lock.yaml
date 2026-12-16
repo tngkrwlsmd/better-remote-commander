@@ -20,6 +20,7 @@ overrides:
   exceljs>archiver: 7.0.1
   archiver-utils>glob: 14.0.9
   md-to-pdf>puppeteer: 26.1.0
+  semver@>=7.0.0 <7.8.6: 7.8.6
 
 patchedDependencies:
   archiver-utils@5.0.2: 7c666af0a8eb1d49c6abc59a68a3965a5a52b091c54b3b921ae0140d37ebace5
@@ -2088,11 +2089,6 @@ packages:
     resolution: {integrity: sha512-vfD3pmTzGpufjScBh50YHKzEu2lxBWhVEHsNGoEXmCmn2hKGfeNLYMzCJpe8cD7gqX7TJluOVpBkAequ6dgMmA==}
     engines: {node: '>=4'}
 
-  semver@7.8.5:
-    resolution: {integrity: sha512-Y7/KDsb8LjooZpwaqGyulO6DQlksgCncchHGk+sZIY4SBvUocMBEFH5Ur1fI4dV+Jvl0w6cjvucaIi40puRioA==}
-    engines: {node: '>=10'}
-    hasBin: true
-
   semver@7.8.6:
     resolution: {integrity: sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==}
     engines: {node: '>=10'}
@@ -3768,7 +3764,7 @@ snapshots:
       listr: 0.14.3
       marked: 4.3.0
       puppeteer: 26.1.0
-      semver: 7.8.5
+      semver: 7.8.6
       serve-handler: 6.1.7
     transitivePeerDependencies:
       - bufferutil
@@ -4481,8 +4477,6 @@ snapshots:
     dependencies:
       extend-shallow: 2.0.1
       kind-of: 6.0.3
-
-  semver@7.8.5: {}
 
   semver@7.8.6: {}
 

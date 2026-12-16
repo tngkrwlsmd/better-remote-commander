@@ -21,6 +21,7 @@ overrides:
   'exceljs>archiver': '7.0.1'
   'archiver-utils>glob': '14.0.9'
   'md-to-pdf>puppeteer': '26.1.0'
+  'semver@>=7.0.0 <7.8.6': '7.8.6'
 patchedDependencies:
   archiver-utils@5.0.2: patches/archiver-utils@5.0.2.patch
   md-to-pdf@5.2.5: patches/md-to-pdf@5.2.5.patch
