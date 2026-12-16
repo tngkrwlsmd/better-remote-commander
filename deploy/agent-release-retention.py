@@ -15,7 +15,7 @@ sys.dont_write_bytecode=True
 
 ROOT=Path("/opt/brc-managed-agent")
 HISTORY=Path("/var/lib/brc-platform-deploy/managed-agent-releases/history.json")
-ROLLBACK=Path("/var/backups/brc-agent-rollback-current")
+ROLLBACK=Path("/home/backups/brc-agent-rollback-current")
 UNIT=Path("/etc/systemd/system/brc-managed-agent.service")
 MARKER=Path("/var/lib/brc-storage-guard/agent-compaction-last.json")
 def trusted(path,name):
@@ -32,7 +32,7 @@ c=trusted("/usr/local/libexec/brc-release-compaction.py","compaction")
 REFS=[x for x in [
     "/etc/systemd/system","/usr/lib/systemd/system","/run/systemd/system","/run/systemd/transient",
     "/etc/cron.d","/etc/crontab","/var/spool/cron","/usr/local/libexec","/usr/local/bin","/usr/local/sbin",
-    "/etc/brc-managed-agent","/etc/brc-managed-agent-web-mode.json","/var/backups",
+    "/etc/brc-managed-agent-web-mode.json","/var/backups", "/home/backups/brc-agent-rollback-current", "/home/backups/brc-arc-current",
     "/home/ubuntu/.config/systemd","/home/ubuntu/.bashrc","/home/ubuntu/.profile"
 ] if Path(x).exists()]
 def active():

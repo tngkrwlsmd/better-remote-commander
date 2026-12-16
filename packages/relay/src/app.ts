@@ -54,7 +54,7 @@ import { McpTrafficEstimator, mcpEstimatesEnabled } from './features/mcp-estimat
 import { ActivityStreams } from './features/activity-stream.js';
 import { ACTIVITY_CLIENT_JS } from './features/activity-client.js';
 import { UI_CLIENT_JS } from './features/ui-client.js';
-import { sessionsPage } from './pages/sessions.js';
+import { sessionsPanel } from './pages/sessions.js';
 
 export interface RelayConfig {
   port: number;
@@ -781,10 +781,10 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     res.status(status).type('html').send(securityPage(security.enabled(admin.id), security.recoveryRemaining(admin.id), security.failures(), security.recent(eventFilter(req.query)), sessions.csrfToken(req), notice, eventFilter(req.query), notificationPanel(discord.view()), store.activityState(admin.id).latestId));
   app.get('/auth/security', requireLogin, requireSecurityAdmin, (req,res) => renderSecurity(req,res));
   const personalSecurity=(req:Request)=>/^\/auth\/security\/personal(?:\/|$)/i.test(req.path);
-  const renderOwnSecurity=(req:Request,res:Response,notice='',status=200)=>{
+  const renderOwnSecurity=(req:Request,res:Response,notice='',status=200,sessionNotice='')=>{
     const userId=currentUser(req)!;
     const f=eventFilter(req.query);
-    return res.status(status).type('html').send(securityPage(security.enabled(userId),security.recoveryRemaining(userId),security.failures(userId),security.recent(f,userId),sessions.csrfToken(req),notice,f,'',0,true));
+    return res.status(status).type('html').send(securityPage(security.enabled(userId),security.recoveryRemaining(userId),security.failures(userId),security.recent(f,userId),sessions.csrfToken(req),notice,f,'',0,true,sessionsPanel(sessions.list(req),sessions.policy(userId),sessions.csrfToken(req),sessionNotice,status>=400)));
   };
   const renderAccountSecurity=(req:Request,res:Response,notice='',status=200)=>personalSecurity(req)?renderOwnSecurity(req,res,notice,status):renderSecurity(req,res,notice,status);
   const accountSecurityAccess=(req:Request,res:Response,next:NextFunction)=>personalSecurity(req)?next():requireSecurityAdmin(req,res,next);
@@ -803,10 +803,10 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     return res.json(securityEventSnapshot(security.recent(filter),sessions.csrfToken(req),filter,security.failures()));
   });
   const sessionRender=(req:Request,res:Response,notice='',status=200)=>{
-    const userId=currentUser(req);if(!userId){sessions.clear(res);return res.redirect('/auth/login?returnTo=/auth/security/sessions');}
-    return res.status(status).type('html').send(sessionsPage(sessions.list(req),sessions.policy(userId),sessions.csrfToken(req),notice,status>=400));
+    const userId=currentUser(req);if(!userId){sessions.clear(res);return res.redirect('/auth/login?returnTo=/auth/security/personal');}
+    return renderOwnSecurity(req,res,'',status,notice);
   };
-  app.get('/auth/security/sessions',requireLogin,(req,res)=>sessionRender(req,res));
+  app.get('/auth/security/sessions',requireLogin,(_req,res)=>res.redirect(302,'/auth/security/personal#login-sessions'));
   app.post('/auth/security/sessions',requireLogin,requireCsrf,(req,res)=>{
     if(crossSite(req))return res.sendStatus(403);
     const userId=currentUser(req)!;const action=req.body?.action;

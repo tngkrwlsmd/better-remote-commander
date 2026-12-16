@@ -115,3 +115,13 @@ python3 "$work/deploy-platform.py" brc <검증한_리비전> --project-root "$pr
 Linux 빌드·테스트 작업은 생성한 비공개 작업 디렉터리 내부에 작업 목적, 부팅 ID, 프로세스 ID 및 시작 식별자를 기록합니다. 정상 종료와 처리 가능한 중단 신호에서는 작업 생성자가 정리합니다. 비정상 종료로 남은 작업은 24시간 이상 변경이 없고 생성 프로세스가 종료되었으며 다른 프로세스·빌드·배포 참조가 없을 때만 해당 사용자 권한으로 제거합니다. 작업 표시는 산출물에 포함하지 않습니다. 소유권이 다르거나 외부 마운트·특수 파일이 있으면 삭제하지 않습니다.
 
 pnpm 프로젝트 등록 링크는 사용자 홈 내부에서 대상이 사라진 링크만 최소 24시간의 유예 기간과 공유 잠금·사용 검사를 거쳐 정리합니다. 공유 저장소 본체와 정상 프로젝트 링크는 유지합니다. 표시 없는 임시 작업 디렉터리, 사용자 소스, 인증정보 및 복구 자료는 자동 삭제 대상이 아닙니다.
+
+### 백업 저장 위치 통합
+
+자체 관리 백업의 실제 원본은 /home/backups/에 보관합니다. 루트 디렉터리는 root:root 0700이며, 기존 백업의 파일명·내부 구조·소유권·권한을 보존합니다. 모든 백업을 조회할 때는 관리자 권한으로 /home/backups/README.md를 확인합니다. 백업별 파일 이름, 용도, 수정 시각은 .descriptions/에, SHA-256과 원래 위치는 backup-index.json 및 .backup-origins.json에 기록합니다.
+
+현재 에이전트 복구 설정은 /home/backups/brc-agent-rollback-current, 배포 전 DB·Compose와 검증 기록은 /home/backups/brc-platform-deploy, 과거 복구 기록은 /home/backups/brc-retired-recovery, 일일 암호화 백업은 /home/backups/brc-encrypted에 보관합니다. 기존 설치/전환 도구와 수동 작업도 신규 백업을 같은 루트에 저장합니다. 배포 원본의 검증 목록과 DB 해시를 변경하지 않습니다.
+
+매시간 기존 디스크 유지보수 서비스가 백업 목록을 갱신합니다. 변경되지 않은 파일은 기록된 식별 정보가 일치할 때만 기존 해시를 재사용합니다. 외부 업데이트 도구가 이전 경로에 별도 백업을 만들면 검토 목록에 표시합니다. 활성 운영 DB와 인증 키, 에이전트 릴리스 등록 이력과 잠금 파일은 서비스 관리 위치에 유지합니다. Ubuntu가 직접 순환시키는 /var/backups의 패키지 백업은 기존 위치를 유지하고 통합 목록에 표시합니다.
+
+통합 유지보수 실행 코드는 `deploy/storage-maintenance.py`, 백업 목록 코드는 `deploy/backup-catalog.py`에서 관리합니다. 기존 운영 서버의 검증된 보조 모듈을 유지하고 두 파일을 각각 `/usr/local/libexec/brc-storage-maintenance`, `/usr/local/libexec/brc-backup-catalog.py`로 관리자 소유(0755)로 설치합니다. 유지보수 서비스의 ExecStart는 `/usr/local/libexec/brc-storage-maintenance --project-root <저장소_절대_경로>`로 지정합니다. 실제 저장소 경로는 운영 설정에만 저장하며, 기존 시간 단위 타이머와 공유 잠금 및 자원 제한을 유지합니다. 삭제된 백업 그룹의 이전 자동 설명 문서는 목록 갱신 시 정리하며 백업 원본이나 수동 문서는 삭제하지 않습니다.

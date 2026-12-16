@@ -5,7 +5,7 @@ import {when,accountTable,inventoryTable} from '../dist/pages/console.js';
 import {renderAuditRows,allAuditPage,adminPage} from '../dist/pages/admin.js';
 import {connectionsPage,managedKeysPage} from '../dist/pages/credentials.js';
 import {securityEventSnapshot} from '../dist/pages/security.js';
-import {sessionsPage} from '../dist/pages/sessions.js';
+import {sessionsPanel} from '../dist/pages/sessions.js';
 import {CSS} from '../dist/pages/theme.js';
 
 const ts=Date.parse('2026-12-14T12:40:52Z');
@@ -40,7 +40,7 @@ test('device, account, security and session pages share KST format',()=>{
  assert.ok(inventoryTable([{name:'PC',username:'example',platform:'win32/x64',online:true,paused:0,last_seen:ts}]).includes(stamp));
  const security=securityEventSnapshot([{id:1,ts,event:'login_success',ip:'127.0.0.1',ok:true,review:'unreviewed'}],'fixture',{q:'',status:'all',review:'all',period:'all',page:1},0);
  assert.ok(security.rows.includes(stamp));
- assert.ok(sessionsPage([{id:'fixture',browser:'Chrome Linux',ip:'127.0.0.1',current:true,createdAt:ts,lastAt:ts,expiresAt:ts+3600000}],{idle:30},'fixture').includes(stamp));
+ assert.ok(sessionsPanel([{id:'fixture',browser:'Chrome Linux',ip:'127.0.0.1',current:true,createdAt:ts,lastAt:ts,expiresAt:ts+3600000}],{idle:30},'fixture').includes(stamp));
 });
 test('shared table rules keep timestamps, identifiers and buttons intact',()=>{
  assert.match(CSS,/\.table-wrap\{[^}]*overflow-x:auto/);

@@ -19,7 +19,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 WATCHDOG_LOCK = Path('/var/lib/brc-health-watchdog/lock')
-BACKUPS = Path('/var/lib/brc-platform-deploy')
+BACKUPS = Path('/home/backups/brc-platform-deploy')
 def service_paths(root):
     return {
         'brc': ('better-remote-commander-relay-1', 'relay', 'better-remote-commander',

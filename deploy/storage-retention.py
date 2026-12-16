@@ -16,8 +16,8 @@ import stat
 import subprocess
 import sys
 
-BACKUPS = Path("/var/lib/brc-platform-deploy")
-HISTORY = Path("/var/lib/brc-retired-recovery/platform")
+BACKUPS = Path("/home/backups/brc-platform-deploy")
+HISTORY = Path("/home/backups/brc-retired-recovery/platform")
 LOCKS = (
     Path(os.environ.get("BRC_PROJECT_ROOT", str(Path(__file__).resolve().parent.parent))) / ".git/brc-platform-build.lock",
     Path("/var/lib/brc-health-watchdog/lock"),

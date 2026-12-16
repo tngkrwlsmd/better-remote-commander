@@ -54,6 +54,7 @@ jobs:
           python3 deploy/test-path-maintenance.py
           python3 deploy/test-release-compaction.py
           python3 deploy/test-storage-retention.py
+          python3 deploy/test-backup-catalog.py
           pnpm audit --prod
       - name: 단위 테스트
         run: pnpm test:unit

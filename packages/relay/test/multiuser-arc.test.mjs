@@ -58,8 +58,10 @@ test('private operator ingress, BRC and ARC account ownership, one-use registrat
     for(const cookie of [ca,cb]){
       for(const path of ['/arc/manage','/auth/security/sessions']){
         const response=await get(pub+path,cookie);
-        assert.equal(response.status,200);
-        assertSingleSecurityEntry(await response.text());
+        if(path.endsWith('/sessions')){assert.equal(response.status,302);assert.equal(response.headers.get('location'),'/auth/security/personal#login-sessions');}
+        else {assert.equal(response.status,200);assertSingleSecurityEntry(await response.text());}
+        const personal=await (await get(pub+'/auth/security/personal',cookie)).text();
+        assert.match(personal,/id="login-sessions"/);assert.match(personal,/id="security-events"/);assert.doesNotMatch(personal,/href="\/auth\/security\/sessions"|사용자 작업 공간/);
       }
     }
     const consoleHtml=await (await get(priv+'/admin',ca)).text();assert.match(consoleHtml,/data-workspace="operator"/);assert.match(consoleHtml,/사용자 작업 공간/);assert.doesNotMatch(consoleHtml,/계정 생성/);
