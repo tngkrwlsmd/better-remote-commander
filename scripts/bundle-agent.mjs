@@ -2,12 +2,14 @@ import { writeFile, access, copyFile, mkdir, chmod, stat } from 'node:fs/promise
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { preparePortableLinks } from './portable-agent-links.mjs';
 
 const root=resolve('.agent-package');
 const revision=process.env.GITHUB_SHA;
 if(!/^[a-f0-9]{40}$/.test(revision??''))throw Error('GITHUB_SHA must be the verified full source revision');
 if(process.versions.node.split('.')[0]!=='24')throw Error('Package with the supported Node.js 24 runtime');
 await access(join(root,'dist','cli.js'));
+await preparePortableLinks(root, resolve('packages/agent'));
 const windows=process.platform==='win32';
 const runtime=join(root,'runtime');
 await mkdir(runtime,{mode:0o755});

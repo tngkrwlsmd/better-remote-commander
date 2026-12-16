@@ -63,10 +63,25 @@ jobs:
           set -euo pipefail
           pnpm --filter brc-agent --prod deploy --legacy .agent-package
           node .agent-package/dist/cli.js --help | grep -F -- --review-model
+          node --test scripts/portable-agent-links.test.mjs
           node scripts/bundle-agent.mjs
           tar -czf "brc-agent-${{ runner.os }}-x64.tar.gz" -C .agent-package .
           sha256sum brc-agent-*.tar.gz > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
+      - name: Linux 배포 압축파일 안전 추출 검증
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'PY'
+          import pathlib, subprocess, tarfile, tempfile
+          with tempfile.TemporaryDirectory() as tmp:
+              root = pathlib.Path(tmp)
+              with tarfile.open("brc-agent-Linux-x64.tar.gz", "r:gz") as archive:
+                  archive.extractall(root, filter="data")
+              for path in root.rglob("*"):
+                  if path.is_symlink() and not path.resolve(strict=True).is_relative_to(root):
+                      raise RuntimeError("Non-portable symlink: " + str(path.relative_to(root)))
+              subprocess.run([str(root / "runtime/node"), str(root / "dist/cli.js"), "--version"], check=True, timeout=30)
+          PY
       - name: 빌드 결과 보관
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
