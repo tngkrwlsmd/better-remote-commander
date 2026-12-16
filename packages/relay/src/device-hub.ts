@@ -5,6 +5,7 @@ import { releasePending } from 'brc-shared/relay-transport';
  */
 import type WebSocket from 'ws';
 import { randomUUID } from 'node:crypto';
+import {validFilePermissionRequest,parseFilePermissionReply,type FilePermissionRequest,type FilePermissionReply} from 'brc-shared';
 import {
   DEFAULTS, BRC_PROTOCOL_VERSION, parseMessage, sanitizePluginSummary, parsePrivacyStatus, canPrivacyAction,
   type PrivacyStatus, type PrivacyAction,
@@ -23,6 +24,7 @@ export interface ConnectedDevice {
   plugins?: PluginStatusSummary[];
   pluginsAt?: number;
   privacy?: PrivacyStatus;
+  filePermissions?:boolean;
 }
 
 export interface PluginAdminOutcome { ok: boolean; error?: string; plugin?: PluginStatusSummary }
@@ -56,13 +58,14 @@ export class DeviceHub {
   private devices = new Map<string, ConnectedDevice>();
   private pending = new Map<string, Pending>();
   private adminPending = new Map<string, { deviceId: string; resolve: (r: PluginAdminOutcome) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  private filePending=new Map<string,{socket:WebSocket;resolve:(r:FilePermissionReply)=>void;reject:(e:Error)=>void;timer:NodeJS.Timeout}>();
   private heartbeat: NodeJS.Timeout;
   private draining = false;
   private closed = false;
 
   beginDrain(): void { this.draining = true; }
   resume(): void { if (!this.closed) this.draining = false; }
-  pendingCount(): number { return this.pending.size + this.adminPending.size + [...this.devices.values()].filter(d=>d.privacy?.busy).length; }
+  pendingCount(): number { return this.pending.size + this.adminPending.size + this.filePending.size + [...this.devices.values()].filter(d=>d.privacy?.busy).length; }
 
   /** Query only active-job counts from connected agents. Unknown is never treated as idle. */
   async deploymentCheck(): Promise<{ready:boolean; pending:number; activeJobs:number; unknownDevices:number}> {
@@ -177,6 +180,14 @@ export class DeviceHub {
         else p.resolve(msg.result ?? { content: [] });
         return;
       }
+      if(msg.type==='file_permission_status'){dev.filePermissions=msg.supported===true;return;}
+      if(msg.type==='file_permission_result'){
+        const p=this.filePending.get(msg.id);if(!p||p.socket!==socket)return;
+        this.filePending.delete(msg.id);clearTimeout(p.timer);
+        const reply=parseFilePermissionReply(msg.reply);
+        if(reply)p.resolve(reply);else p.reject(new Error('INVALID_FILE_PERMISSION_REPLY'));
+        return;
+      }
       if (msg.type === 'privacy_status') {
         const status=parsePrivacyStatus(msg.status);
         if(status){dev.privacy=status;try{this.onPrivacy?.(deviceId,status);}catch{/* status persistence failure must not break the connection */}}
@@ -200,6 +211,7 @@ export class DeviceHub {
     });
 
     socket.on('close', () => {
+      for(const [id,p] of this.filePending)if(p.socket===socket){this.filePending.delete(id);clearTimeout(p.timer);p.reject(new Error('DEVICE_DISCONNECTED'));}
       // Calls in flight on this socket can never be answered: fail them now instead of waiting for the timeout.
       for (const [id, p] of this.pending) {
         if (p.socket !== socket) continue;
@@ -277,6 +289,17 @@ export class DeviceHub {
     });
   }
 
+  filePermissionAdmin(deviceId:string,request:FilePermissionRequest):Promise<FilePermissionReply>{
+    const dev=this.devices.get(deviceId);
+    if(this.draining||!dev?.filePermissions||dev.socket.readyState!==1||!validFilePermissionRequest(request))return Promise.reject(new Error('FILE_PERMISSION_UNAVAILABLE'));
+    if([...this.filePending.values()].filter(p=>p.socket===dev.socket).length>=4)return Promise.reject(new Error('FILE_PERMISSION_BUSY'));
+    const id=randomUUID();
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{this.filePending.delete(id);reject(new Error('FILE_PERMISSION_TIMEOUT'));},15000);
+      this.filePending.set(id,{socket:dev.socket,resolve,reject,timer});
+      this.sendTo(dev.socket,{type:'file_permission_admin',id,request});
+    });
+  }
   privacyAction(deviceId:string,action:PrivacyAction):boolean {
     const dev=this.devices.get(deviceId);
     if(this.draining||!dev?.privacy||dev.socket.readyState!==1||!canPrivacyAction(dev.privacy,action))return false;
@@ -332,6 +355,7 @@ export class DeviceHub {
     this.pending.clear();
     for (const p of this.adminPending.values()) { clearTimeout(p.timer); p.reject(new Error('RELAY_SHUTDOWN: operation outcome may be unknown')); }
     this.adminPending.clear();
+    for(const p of this.filePending.values()){clearTimeout(p.timer);p.reject(new Error('RELAY_SHUTDOWN'));}this.filePending.clear();
     for (const d of this.devices.values()) d.socket.close(1001, 'relay shutdown');
   }
 }

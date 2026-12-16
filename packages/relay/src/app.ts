@@ -35,6 +35,8 @@ import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { DeviceHub } from './device-hub.js';
 import { PRIVACY_ACTIONS, parsePrivacyStatus, type PrivacyAction } from 'brc-shared';
 import { privacyCards, privacySection, type PrivacyDeviceView } from './pages/privacy.js';
+import {filePermissionsPage} from './pages/file-permissions.js';
+import {validFilePermissionRequest,type FilePermissionRequest,type FileKind} from 'brc-shared';
 import { DeviceOwnershipError, SqliteStore, verifyPassword, type ConnectionLinkRow, type AuditFilter } from './store/sqlite.js';
 import { parseAuthorizeRequest, approveCallback } from './auth/client-recovery.js';
 import { RelayOAuthProvider, SCOPES } from './auth/provider.js';
@@ -647,7 +649,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const stale=!status;
     if(stale){const row=store.db.prepare('SELECT status FROM device_privacy WHERE device_id=?').get(dev.device_id) as {status:string}|undefined;
       try{if(row)status=parsePrivacyStatus(JSON.parse(row.status));}catch{/* invalid cache */}}
-    return {id:dev.device_id,name:dev.name,platform:dev.platform,online,paused:!!dev.paused||store.operatorDisabled(dev.device_id)||!!pendingRemoval(store.db,'brc',dev.device_id),status,stale};
+    return {id:dev.device_id,name:dev.name,platform:dev.platform,online,paused:!!dev.paused||store.operatorDisabled(dev.device_id)||!!pendingRemoval(store.db,'brc',dev.device_id),status,stale,filePermissions:online&&live?.filePermissions===true};
   });
   app.get('/brc/privacy/status',requireLogin,(req,res)=>res.set('Cache-Control','no-store').json({html:privacyCards(privacyViews(currentUser(req)!),sessions.csrfToken(req))}));
   app.post('/brc/privacy/action',requireLogin,requireCsrf,(req,res)=>{
@@ -659,6 +661,46 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if(dev.paused||store.operatorDisabled(id)||pendingRemoval(store.db,'brc',id)||hub.get(id)?.ownerId!==user||!hub.privacyAction(id,action))
       return res.status(409).type('html').send(pages.messagePage('개인정보보호','기기가 오프라인이거나 현재 이 작업을 실행할 수 없습니다. 관리 화면에서 상태를 확인하세요.',false));
     return res.redirect(303,'/brc#privacy');
+  });
+
+
+  /* Owner-only live file policy management. Never expose these actions as MCP tools. */
+  const filePermissionDevice=(req:Request,res:Response,id:string)=>{
+    const user=currentUser(req)!,dev=store.getDevice(id),live=hub.get(id);
+    if(!dev||dev.user_id!==user){res.sendStatus(404);return null;}
+    if(dev.paused||store.operatorDisabled(id)||pendingRemoval(store.db,'brc',id)||live?.ownerId!==user||!live.filePermissions||live.socket.readyState!==1){res.sendStatus(409);return null;}
+    return dev;
+  };
+  app.get('/brc/file-permissions',requireLogin,async(req,res)=>{
+    const id=typeof req.query.device_id==='string'?req.query.device_id:'',kind=req.query.kind as FileKind;
+    if(!['folder','file'].includes(kind))return res.sendStatus(400);
+    const dev=filePermissionDevice(req,res,id);if(!dev)return;
+    try{const r=await hub.filePermissionAdmin(id,{action:'list',kind});return res.type('html').send(filePermissionsPage(id,dev.name,kind,sessions.csrfToken(req),r));}
+    catch{return res.sendStatus(503);}
+  });
+  app.post('/brc/file-permissions',requireLogin,requireCsrf,async(req,res)=>{
+    if(crossSite(req))return res.sendStatus(403);
+    const b=req.body??{},id=typeof b.device_id==='string'?b.device_id:'',kind=b.kind as FileKind;
+    if(!['folder','file'].includes(kind))return res.sendStatus(400);
+    const dev=filePermissionDevice(req,res,id);if(!dev)return;
+    const action=b.action==='select'?'list':b.action;
+    const reqData:FilePermissionRequest={action,kind};
+    if(typeof b.path==='string'&&['add','retarget','browse'].includes(action))reqData.path=b.path;
+    if(typeof b.id==='string'&&['update','remove','retarget'].includes(action))reqData.id=b.id;
+    if(action==='browse'&&b.offset!==undefined)reqData.offset=Number(b.offset);
+    if(['add','update'].includes(action)){
+      const keys=kind==='folder'?['read','write','create','delete']:['read','write','delete'];
+      if(!keys.every(k=>b[k]==='allow'||b[k]==='deny'))return res.sendStatus(400);
+      reqData.rights={read:b.read==='allow',write:b.write==='allow',create:kind==='file'||b.create==='allow',delete:b.delete==='allow'};
+    }
+    if(!validFilePermissionRequest(reqData)||(b.action==='select'&&(typeof b.path!=='string'||!b.path||b.path.length>4096||b.path.includes('\0'))))return res.sendStatus(400);
+    try{
+      const r=await hub.filePermissionAdmin(id,reqData);
+      if(b.format==='json'&&action==='list')return res.status(r.error?409:200).json(r);
+      const result=action==='browse'?{...await hub.filePermissionAdmin(id,{action:'list',kind}),...r}:r;
+      if(['add','update','remove','retarget'].includes(action)&&!r.error)return res.redirect(303,'/brc/file-permissions?device_id='+encodeURIComponent(id)+'&kind='+kind);
+      return res.status(r.error?409:200).type('html').send(filePermissionsPage(id,dev.name,kind,sessions.csrfToken(req),result,{path:action==='browse'?reqData.path:undefined,retarget:typeof b.id==='string'&&['browse','select'].includes(b.action)?b.id:undefined,selected:b.action==='select'?b.path:undefined}));
+    }catch{return res.sendStatus(503);}
   });
 
   /* ---------- admin dashboard ---------- */

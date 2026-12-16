@@ -170,6 +170,7 @@ let runningPooled = 0;
 let historyLoaded: Promise<void>|undefined;
 
 const isFinished = (j: Job) => j.status !== 'queued' && j.status !== 'running';
+export function hasActiveJobs(){return [...jobs.values()].some(j=>!isFinished(j));}
 const jobsDir = () => path.join(homeDir(), 'jobs');
 
 function newId(): string {

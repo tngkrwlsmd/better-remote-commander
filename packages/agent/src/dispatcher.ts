@@ -9,6 +9,7 @@ import { recordToolFailure } from './runtime/failure-log.js';
 import { invalidateNavCaches } from './runtime/nav-cache.js';
 import { codingTools } from './tools/coding.js';
 import { setJobToolExecutor } from './tools/jobs.js';
+import { assertFileProtectionAvailable } from './runtime/file-permissions.js';
 
 type Args = Record<string, unknown>;
 const tools = new Map(codingTools.map(tool => [tool.definition.name, tool]));
@@ -33,6 +34,7 @@ export async function callTool(name: string, args: Args = {}): Promise<ToolResul
   try {
     checkCancelled();
     if (!tool) throw new AgentError('UNKNOWN_TOOL', 'This tool is not available in BRC.');
+    assertFileProtectionAvailable();
     output = await tool.handler(args);
   } catch (error) {
     output = failure(error, context.id);

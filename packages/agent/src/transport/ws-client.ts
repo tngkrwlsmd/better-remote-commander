@@ -15,6 +15,9 @@ import { OperationScheduler, cancelOperation } from '../runtime/operations.js';
 import { isMutatingTool, runExclusiveMutation } from '../runtime/mutations.js';
 
 import { PrivacyManager } from './privacy.js';
+import {FilePermissions,setFilePermissions} from '../runtime/file-permissions.js';
+import {hasActiveJobs} from '../tools/jobs.js';
+import {hasOpenCommandSessions} from '../tools/command-session.js';
 import { PluginAdmin } from './plugin-admin.js';
 import { boundedAgentFrame } from './result-budget.js';
 
@@ -61,6 +64,8 @@ export class WsClient {
   /** Plugin status reports + relay-driven plugin administration (protocol additions, v1-compatible). */
   private readonly plugins: PluginAdmin;
   private readonly privacy: PrivacyManager;
+  private readonly filePermissions=new FilePermissions();
+  private fileAdminBusy=false;
 
   constructor(private readonly opts: WsClientOptions) {
     this.log = opts.log ?? (() => {});
@@ -87,7 +92,7 @@ export class WsClient {
   pauseForSettings(): boolean { if (this.settingsPaused || this.callsInFlight > 0) return false; this.settingsPaused = true; return true; }
   resumeAfterSettings(): void { this.settingsPaused = false; }
 
-  start(): void { this.stopped = false; this.plugins.start(); this.privacy.start(); this.connect(); }
+  start(): void { setFilePermissions(this.filePermissions); this.stopped = false; this.plugins.start(); this.privacy.start(); this.connect(); }
 
   stop(): void {
     this.stopped = true;
@@ -176,6 +181,7 @@ export class WsClient {
         this.log('info', `Ready: relay ${msg.relayVersion} (protocol ${msg.protocol}); ${this.opts.tools.length} tools`);
         this.plugins.sendStatus();
         this.send({type:'privacy_status',status:this.privacy.status()});
+        this.send({type:'file_permission_status',supported:this.filePermissions.supported});
         return;
       case 'ping':
         this.armPongTimer();
@@ -188,6 +194,16 @@ export class WsClient {
         return this.handleCall(msg);
       case 'plugin_admin':
         return this.plugins.handle(msg);
+      case 'file_permission_admin': {
+        if(!this.welcomed||this.settingsPaused||this.fileAdminBusy){this.send({type:'file_permission_result',id:msg.id,reply:{error:'기기가 현재 권한 관리 요청을 처리할 수 없습니다.'}});return;}
+        const mutation=!['list','browse'].includes(msg.request?.action);
+        if(mutation&&(this.callsInFlight||hasActiveJobs()||hasOpenCommandSessions())){this.send({type:'file_permission_result',id:msg.id,reply:{error:'실행 중인 작업과 명령 세션을 종료한 후 권한을 변경하세요.'}});return;}
+        if(mutation)this.fileAdminBusy=true;
+        try{const reply=await this.filePermissions.admin(msg.request);this.send({type:'file_permission_result',id:msg.id,reply});}
+        catch{this.send({type:'file_permission_result',id:msg.id,reply:{error:'권한 관리 요청 실패'}});}
+        finally{if(mutation)this.fileAdminBusy=false;}
+        return;
+      }
       case 'privacy_admin':
         if(this.welcomed&&!this.settingsPaused) await this.privacy.action(msg.action);
         this.send({type:'privacy_status',status:this.privacy.status()});
@@ -229,6 +245,8 @@ export class WsClient {
       }
       this.send({ type: 'result', id: msg.id, result });
     };
+    if(this.fileAdminBusy){await reply(failure(new AgentError('FILE_PERMISSION_BUSY','Owner is changing file permissions; request was not executed.',true),msg.id));return;}
+    try{this.filePermissions.assertWorkAvailable();}catch(e){await reply(failure(e,msg.id));return;}
     if (this.settingsPaused) {
       await reply(failure(new AgentError('SETTINGS_OPEN', 'Local connection settings are open on the device; this call was not executed. Retry shortly.', true), msg.id));
       return;

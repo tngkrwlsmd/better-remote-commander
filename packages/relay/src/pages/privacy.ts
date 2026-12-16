@@ -2,7 +2,7 @@ import { PRIVACY_MODEL_BYTES, canPrivacyAction, type PrivacyStatus, type Privacy
 import { esc } from './html.js';
 
 export interface PrivacyDeviceView {
-  id:string; name:string; platform:string|null; online:boolean; paused:boolean; status?:PrivacyStatus; stale:boolean;
+  id:string; name:string; platform:string|null; online:boolean; paused:boolean; status?:PrivacyStatus; stale:boolean; filePermissions?:boolean;
 }
 const labels:Record<PrivacyAction,string>={download:'모델 다운로드',remove:'모델 제거',enable:'기능 켜기',disable:'기능 끄기'};
 const busyLabels:Record<PrivacyAction,string>={download:'다운로드 중',remove:'모델 제거 중',enable:'모델 확인 중',disable:'기능 끄는 중'};
@@ -19,7 +19,7 @@ export function privacyCards(devices:PrivacyDeviceView[],csrf:string):string {
 <p>개인정보보호: <strong class="${s?.enabled&&!s.error?'ok':''}">${protection}</strong></p><p>모델: <strong>${modelState}</strong>${s?.installed?' · '+(PRIVACY_MODEL_BYTES/1_000_000).toFixed(1)+' MB':''}</p>
 ${s?.busy==='download'?'<progress max="100" value="'+s.progress+'" style="width:100%"></progress><p>'+s.progress+'%</p>':''}
 ${d.stale&&s?'<p class="muted">마지막 확인 상태</p>':''}${d.online&&!s?'<p class="muted">개인정보보호를 지원하는 에이전트로 업데이트하세요.</p>':''}
-<div class="actions">${actions.map(button).join('')}</div></div>`;
+<div class="actions">${actions.map(button).join('')}${(['folder','file'] as const).map(k=>'<form method="get" action="/brc/file-permissions"><input type="hidden" name="device_id" value="'+esc(d.id)+'"><input type="hidden" name="kind" value="'+k+'"><button class="secondary"'+(d.online&&!d.paused&&d.filePermissions?'':' disabled')+'>'+(k==='folder'?'폴더':'파일')+' 권한 관리</button></form>').join('')}</div></div>`;
   }).join('');
 }
 export function privacySection(devices:PrivacyDeviceView[],csrf:string):string {

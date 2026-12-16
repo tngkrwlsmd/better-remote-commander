@@ -306,6 +306,7 @@ class CommandSession {
     }
 }
 
+export function hasOpenCommandSessions(){return sessions.size>0||closing.size>0;}
 export async function closeCommandSessions(): Promise<void> {
     await Promise.all([...closing, ...Array.from(sessions.values(), session => session.close())]);
 }

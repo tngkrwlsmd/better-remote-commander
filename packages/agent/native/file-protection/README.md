@@ -1,0 +1,56 @@
+# Native file protection — isolated proof of concept
+
+This directory is development-only. No production loader or installation is provided.
+The web editor stores draft rules; it does not activate these native prototypes.
+Neither backend is a finished security boundary.
+
+## Linux
+
+The eBPF LSM hooks check the actual kernel filesystem objects and access operations
+for the selected cgroup. The fixture loader populates identity, parent/name and
+ancestor protection maps before launching the test process. It does not inspect
+command strings. Unscoped processes are unaffected.
+
+Run from a dedicated development checkout with clang BPF target, C compiler,
+libbpf >= 1.6 (static library), libelf, zlib, QEMU, cpio and gzip. The script
+uses the Rocky Linux host's local binaries/libraries and Python 3.6 standard
+library; adapt those paths for other development hosts. Supply an x86-64 kernel
+with BTF, BPF LSM and cgroups. No host LSM attachment takes place.
+
+```sh
+BRC_TEST_KERNEL=/path/to/bzImage \
+BRC_TEST_LIBBPF=/path/to/libbpf.a \
+sh packages/agent/native/file-protection/linux/test-guest.sh
+```
+
+After building the development workspace, optionally set
+`BRC_TEST_AGENT_ROOT="$PWD"` to exercise the original compiled BRC dispatcher,
+shell/direct execution, file tools, Git and background jobs inside that same
+diskless, networkless guest. The script stages only development runtime files.
+
+Remaining: real policy compiler/controller, protected worker lifecycle and
+privilege separation, atomic activation and recovery, dynamic descendant and
+alias indexing, mount/namespace and cross-filesystem semantics, inode reuse,
+concurrent replacement, already-mapped pages, special I/O paths, service
+delegation and Windows/WSL cross-boundary access. The fixture is not a test of
+a hostile root process trying to disable enforcement.
+
+## Windows
+
+The event classifier and pre-operation callback adapter compile against WDK
+10.0.26100.0 headers (NuGet WDK/SDK package version 10.0.26100.6584). On a
+case-sensitive host, clang-cl requires a case-insensitive VFS overlay for the
+SDK headers. The adapter is only a COFF object, not an installable driver.
+The freestanding event-test executable tests classifications and decisions
+in Windows user mode; it does not intercept real filesystem requests.
+
+Remaining: trusted process attribution, race-safe identity and target-name
+resolution, minifilter registration and lifetime management, paging and
+section synchronization semantics, driver signing, and isolated Windows kernel
+tests. Do not register the callback until these are implemented and verified.
+
+## Activation
+
+There is no web-to-native enforcement bridge yet. New saved restrictions are
+drafts; old restrictive policies cannot silently become active or unenforced.
+Existing BRC commands are not translated or filtered by this feature.

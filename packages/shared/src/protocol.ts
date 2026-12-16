@@ -5,6 +5,7 @@
 export const BRC_PROTOCOL_VERSION = 1;
 
 import type { PrivacyStatus, PrivacyAction } from './privacy.js';
+import type { FilePermissionRequest, FilePermissionReply } from './file-permissions.js';
 import type { PluginAdminAction, PluginDefinition, PluginStatusSummary } from './plugins.js';
 
 export interface ToolDefinition {
@@ -74,7 +75,10 @@ export interface PluginAdminResultMessage {
 
 export interface PrivacyStatusMessage { type: 'privacy_status'; status: PrivacyStatus }
 export interface PrivacyAdminMessage { type: 'privacy_admin'; action: PrivacyAction }
-export type AgentMessage = HelloMessage | ResultMessage | PongMessage | PluginsMessage | PluginAdminResultMessage | PrivacyStatusMessage;
+export interface FilePermissionStatusMessage {type:'file_permission_status';supported:boolean}
+export interface FilePermissionResultMessage {type:'file_permission_result';id:string;reply:FilePermissionReply}
+export interface FilePermissionAdminMessage {type:'file_permission_admin';id:string;request:FilePermissionRequest}
+export type AgentMessage = HelloMessage | ResultMessage | PongMessage | PluginsMessage | PluginAdminResultMessage | PrivacyStatusMessage | FilePermissionStatusMessage | FilePermissionResultMessage;
 
 /* ---------- relay -> agent ---------- */
 export interface WelcomeMessage {
@@ -122,7 +126,7 @@ export interface PluginAdminMessage {
 
 /** relay -> agent: stop work for call `id` (client cancelled or relay deadline). Older agents ignore it. */
 export interface CancelMessage { type: 'cancel'; id: string; reason?: string }
-export type RelayMessage = WelcomeMessage | CallMessage | PingMessage | ErrorMessage | CancelMessage | PluginAdminMessage | PrivacyAdminMessage;
+export type RelayMessage = WelcomeMessage | CallMessage | PingMessage | ErrorMessage | CancelMessage | PluginAdminMessage | PrivacyAdminMessage | FilePermissionAdminMessage;
 
 export const DEFAULTS = {
   pingIntervalMs: 20_000,

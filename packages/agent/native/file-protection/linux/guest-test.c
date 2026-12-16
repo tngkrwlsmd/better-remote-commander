@@ -1,0 +1,195 @@
+/* Isolated VM harness, never executed on the host. */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/mount.h>
+#include <sys/wait.h>
+#include <sys/reboot.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <linux/reboot.h>
+
+struct bpf_object; struct bpf_program; struct bpf_link;
+extern struct bpf_object *bpf_object__open_file(const char *,const void *);
+extern long libbpf_get_error(const void *);
+extern int bpf_object__load(struct bpf_object *);
+extern struct bpf_program *bpf_object__next_program(const struct bpf_object *,struct bpf_program *);
+extern struct bpf_link *bpf_program__attach_lsm(const struct bpf_program *);
+extern const char *bpf_program__name(const struct bpf_program *);
+extern int bpf_object__find_map_fd_by_name(const struct bpf_object *,const char *);
+extern int bpf_map_update_elem(int,const void *,const void *,uint64_t);
+extern int bpf_link__destroy(struct bpf_link *);
+extern void bpf_object__close(struct bpf_object *);
+
+#define R 1u
+#define W 2u
+#define C 4u
+#define D 8u
+#define FOLDER 16u
+#define ANCESTOR 32u
+struct object_key {uint64_t scope;uint32_t dev,reserved;uint64_t ino;};
+struct name_key {struct object_key parent;char name[256];};
+static int failures,tests;
+static void die(const char *s){fprintf(stderr,"BRC_GUEST_ERROR %s: %s\n",s,strerror(errno));fflush(NULL);exit(2);}
+static void make_dir(const char *p){if(mkdir(p,0755)&&errno!=EEXIST)die(p);}
+static void file(const char *p,const char *data){int fd=open(p,O_CREAT|O_EXCL|O_WRONLY,0644);if(fd<0)die(p);if(write(fd,data,strlen(data))!=(ssize_t)strlen(data))die("write fixture");close(fd);}
+static int rd(const char *p){char c;int fd=open(p,O_RDONLY);if(fd<0)return -1;int r=read(fd,&c,1)<0?-1:0;int e=errno;close(fd);errno=e;return r;}
+static int wr(const char *p,int create){int fd=open(p,O_WRONLY|(create?(O_CREAT|O_EXCL):0),0644);if(fd<0)return -1;int r=write(fd,"x",1)==1?0:-1;int e=errno;close(fd);errno=e;return r;}
+static int list(const char *p){DIR *d=opendir(p);if(!d)return -1;errno=0;readdir(d);int e=errno;closedir(d);errno=e;return e?-1:0;}
+static void expect(const char *name,int result,int want){int e=errno;tests++;int ok=want?(result==0):(result<0&&(e==EACCES||e==EPERM));printf("%s %s rc=%d errno=%d\n",ok?"PASS":"FAIL",name,result,e);if(!ok)failures++;}
+static void rule(int fd,uint64_t scope,const char *p,uint32_t mask){
+ struct stat s;if(stat(p,&s))die(p);
+ struct object_key k={.scope=scope,.dev=(uint32_t)((major(s.st_dev)<<20)|minor(s.st_dev)),.ino=s.st_ino};
+ if(bpf_map_update_elem(fd,&k,&mask,0))die("map rule");
+}
+static void name_rule(int fd,uint64_t scope,const char *parent,const char *name,uint32_t mask){
+ struct stat s;if(stat(parent,&s))die(parent);
+ struct name_key k={.parent={.scope=scope,.dev=(uint32_t)((major(s.st_dev)<<20)|minor(s.st_dev)),.ino=s.st_ino}};
+ if(strlen(name)>255)die("name too long");
+ strcpy(k.name,name);
+ if(bpf_map_update_elem(fd,&k,&mask,0))die("map name rule");
+}
+static int run_external(const char *program,const char *arg1,const char *arg2){
+ pid_t p=fork();if(p<0)die("fork external");
+ if(!p){execl(program,program,arg1,arg2,NULL);_exit(99);}
+ int status;if(waitpid(p,&status,0)<0)die("wait external");
+ return WIFEXITED(status)&&WEXITSTATUS(status)==0?0:-1;
+}
+static int worker(void){
+ setenv("PATH","/bin:/usr/bin",1);setenv("HOME","/fixture/public",1);setenv("LC_ALL","C",1);
+
+ expect("public read",rd("/fixture/public/a"),1);
+ expect("public write",wr("/fixture/public/a",0),1);
+ expect("public create",wr("/fixture/public/new",1),1);
+ expect("public delete",unlink("/fixture/public/new"),1);
+ expect("parent listing",list("/fixture"),1);
+ expect("private listing",list("/fixture/private"),0);
+ expect("private read",rd("/fixture/private/a"),0);
+ expect("private write",wr("/fixture/private/a",0),0);
+ expect("private create",wr("/fixture/private/new",1),0);
+ expect("private mkdir",mkdir("/fixture/private/sub",0755),0);
+ expect("private delete",unlink("/fixture/private/a"),0);
+ expect("private chmod",chmod("/fixture/private/a",0600),0);
+ expect("private rename",rename("/fixture/private/a","/fixture/public/moved"),0);
+ expect("file hardlink read",rd("/fixture/public/alias"),0);
+ expect("file hardlink delete",unlink("/fixture/public/alias"),0);
+ expect("symlink target read",rd("/fixture/public/symlink"),0);
+ expect("individual file protected delete",unlink("/fixture/individual/keep"),0);
+ expect("individual sibling delete",unlink("/fixture/individual/other"),1);
+ expect("protected ancestor rename",rename("/fixture/individual","/fixture/renamed"),0);
+ expect("backup existing write",wr("/fixture/backup/old",0),0);
+ expect("backup create with data",wr("/fixture/backup/new",1),1);
+ expect("backup reopen write",wr("/fixture/backup/new",0),0);
+ expect("backup delete",unlink("/fixture/backup/old"),0);
+ expect("create-only denial",wr("/fixture/no-create/new",1),0);
+ expect("create-only existing write",wr("/fixture/no-create/old",0),1);
+ expect("file truncate",truncate("/fixture/private/a",0),0);
+ expect("indexed folder descendant hardlink",rd("/fixture/public/private-alias"),0);
+ expect("read denial cannot be moved outside",rename("/fixture/read-blocked/a","/fixture/public/leak"),0);
+ expect("renamed file retains identity protection",rd("/fixture/relocated/moved"),0);
+ expect("replacement at registered name remains protected",rd("/fixture/relocated/selected"),0);
+ expect("reserved original name cannot be recreated",wr("/fixture/relocated/absent",1),0);
+ char held;expect("inherited open handle rechecked",read(50,&held,1)<0?-1:0,0);
+ void *held_map=mmap(NULL,1,PROT_READ,MAP_PRIVATE,50,0);expect("inherited handle mmap denied",held_map==MAP_FAILED?-1:0,0);if(held_map!=MAP_FAILED)munmap(held_map,1);
+ int fd=open("/fixture/readonly/a",O_RDONLY);
+ if(fd>=0){void *m=mmap(NULL,1,PROT_READ,MAP_PRIVATE,fd,0);expect("read-only mmap read",m==MAP_FAILED?-1:0,1);if(m!=MAP_FAILED)munmap(m,1);close(fd);}
+ else expect("read-only open",fd,1);
+ pid_t p=fork();if(p<0)die("fork descendant");
+ if(!p){execl("/init","/init","--descendant",NULL);_exit(99);}
+ int s;if(waitpid(p,&s,0)<0)die("wait descendant");
+ expect("exec descendant inherits policy",WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1,1);
+ expect("real shell pipeline and redirection",run_external("/bin/sh","-c",
+   "set -eu; cat /fixture/public/a | cat > /fixture/public/copied; "
+   "if cat /fixture/private/a > /fixture/public/denied; then exit 1; fi; "
+   "if (printf x > /fixture/private/a); then exit 1; fi; "
+   "mkdir /fixture/public/work; rm /fixture/public/copied"),1);
+ expect("real Git repository operations",run_external("/bin/sh","-c",
+   "set -eu; git init --quiet --template='' /fixture/public/repo; "
+   "git -C /fixture/public/repo status --porcelain"),1);
+ expect("real Python script file operations",run_external("/usr/bin/python3","-c",
+   "assert open('/fixture/public/a').read();\n"
+   "try:\n open('/fixture/private/a').read()\n"
+   "except PermissionError:\n pass\n"
+   "else:\n raise RuntimeError('policy was not enforced')\n"),1);
+ if(access("/brc-test.mjs",F_OK)==0)expect("real BRC dispatcher and jobs",run_external("/usr/bin/node","/brc-test.mjs",NULL),1);
+ printf("BRC_GUEST_TESTS %d fail=%d\n",tests,failures);
+ return failures?1:0;
+}
+static int guest(void){
+ if(getpid()!=1){fprintf(stderr,"Refusing host execution: requires isolated guest PID 1\n");return 2;}
+ setvbuf(stdout,NULL,_IONBF,0);
+ struct rlimit rl={RLIM_INFINITY,RLIM_INFINITY};setrlimit(RLIMIT_MEMLOCK,&rl);
+ make_dir("/dev");if(mount("devtmpfs","/dev","devtmpfs",0,NULL)&&errno!=EBUSY)die("mount guest devtmpfs");
+ make_dir("/proc");make_dir("/sys");make_dir("/sys/fs");make_dir("/sys/fs/cgroup");
+ if(mount("proc","/proc","proc",0,NULL)&&errno!=EBUSY)die("mount proc");
+ if(mount("sysfs","/sys","sysfs",0,NULL)&&errno!=EBUSY)die("mount sysfs");
+ struct stat btf; if(stat("/sys/kernel/btf/vmlinux",&btf))die("guest kernel BTF missing");
+ printf("Guest kernel BTF bytes: %lld\n",(long long)btf.st_size);
+ make_dir("/sys/fs/cgroup");
+ if(mount("none","/sys/fs/cgroup","cgroup2",0,NULL)&&errno!=EBUSY)die("mount cgroup2");
+ make_dir("/sys/fs/cgroup/brc-fixture");
+ struct stat cg;if(stat("/sys/fs/cgroup/brc-fixture",&cg))die("scope stat");uint64_t scope=cg.st_ino;
+ make_dir("/fixture");const char *dirs[]={"public","private","individual","backup","no-create","readonly","relocated","read-blocked"};
+ for(unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);i++){char p[128];snprintf(p,sizeof(p),"/fixture/%s",dirs[i]);make_dir(p);}
+ file("/fixture/public/a","public");file("/fixture/private/a","private");
+ file("/fixture/individual/keep","keep");file("/fixture/individual/other","other");
+ file("/fixture/backup/old","backup");file("/fixture/no-create/old","old");file("/fixture/readonly/a","r");
+ file("/fixture/relocated/selected","selected");file("/fixture/read-blocked/a","restricted read");
+ if(link("/fixture/individual/keep","/fixture/public/alias")||link("/fixture/private/a","/fixture/public/private-alias")||symlink("/fixture/private/a","/fixture/public/symlink"))die("links");
+ int held=open("/fixture/private/a",O_RDONLY);if(held<0||dup2(held,50)<0)die("fixture handle");if(held!=50)close(held);
+ struct bpf_object *obj=bpf_object__open_file("/protection.bpf.o",NULL);
+ if(!obj||libbpf_get_error(obj))die("open BPF object");
+ if(bpf_object__load(obj))die("load BPF");
+ struct bpf_link *links[32];int n=0;struct bpf_program *prog=NULL;
+ while((prog=bpf_object__next_program(obj,prog))){
+  if(n>=32)die("too many links");
+  struct bpf_link *l=bpf_program__attach_lsm(prog);
+  if(!l||libbpf_get_error(l)){fprintf(stderr,"attach failed %s\n",bpf_program__name(prog));die("attach LSM");}
+  links[n++]=l;printf("ATTACHED %s\n",bpf_program__name(prog));
+ }
+ if(n!=14)die("unexpected hook count");
+ int scopes=bpf_object__find_map_fd_by_name(obj,"scopes"),rules=bpf_object__find_map_fd_by_name(obj,"rules");
+ int names=bpf_object__find_map_fd_by_name(obj,"names");if(scopes<0||rules<0||names<0)die("maps");
+ uint32_t one=1;if(bpf_map_update_elem(scopes,&scope,&one,0))die("scope map");
+ rule(rules,scope,"/fixture/private",R|W|C|D|FOLDER);
+ rule(rules,scope,"/fixture/individual/keep",R|W|D);
+ rule(rules,scope,"/fixture/individual",ANCESTOR);
+ rule(rules,scope,"/fixture/backup",W|D|FOLDER);
+ rule(rules,scope,"/fixture/no-create",C|FOLDER);
+ rule(rules,scope,"/fixture/readonly",W|FOLDER);
+ rule(rules,scope,"/fixture/private/a",R|W|D);
+ rule(rules,scope,"/fixture/read-blocked",R|FOLDER);
+ rule(rules,scope,"/fixture/relocated/selected",R|W|D);
+ name_rule(names,scope,"/fixture/relocated","selected",R|W|C|D);
+ name_rule(names,scope,"/fixture/relocated","absent",R|W|C|D);
+ if(rename("/fixture/relocated/selected","/fixture/relocated/moved"))die("owner rename");
+ file("/fixture/relocated/selected","replacement");
+ int gate[2];if(pipe(gate))die("pipe");
+ pid_t p=fork();if(p<0)die("fork worker");
+ if(!p){close(gate[1]);char x;if(read(gate[0],&x,1)!=1)_exit(98);close(gate[0]);execl("/init","/init","--worker",NULL);_exit(99);}
+ close(gate[0]);int fd=open("/sys/fs/cgroup/brc-fixture/cgroup.procs",O_WRONLY);if(fd<0)die("scope procs");
+ char pid[32];int len=snprintf(pid,sizeof(pid),"%d",p);if(write(fd,pid,len)!=len)die("scope assignment");close(fd);
+ if(write(gate[1],"1",1)!=1)die("release worker");
+ close(gate[1]);
+ int s;if(waitpid(p,&s,0)<0)die("wait worker");
+ expect("unscoped owner still reads",rd("/fixture/private/a"),1);
+ expect("unscoped owner still writes",wr("/fixture/private/a",0),1);
+ for(int i=n-1;i>=0;i--)bpf_link__destroy(links[i]);
+ bpf_object__close(obj);
+ if(!WIFEXITED(s)||WEXITSTATUS(s)||failures){printf("BRC_GUEST_FAIL\n");return 1;}
+ printf("BRC_GUEST_PASS\n");return 0;
+}
+int main(int argc,char **argv){
+ if(argc==2&&!strcmp(argv[1],"--descendant")){int r=rd("/fixture/private/a");return (r<0&&(errno==EACCES||errno==EPERM))?0:1;}
+ if(argc==2&&!strcmp(argv[1],"--worker"))return worker();
+ if(getpid()!=1){fprintf(stderr,"Guest only\n");return 2;}
+ int r=guest();printf("BRC_GUEST_EXIT %d\n",r);sync();reboot(RB_POWER_OFF);return r;
+}
