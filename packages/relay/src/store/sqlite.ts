@@ -3,6 +3,7 @@
  * Tables: users, oauth_clients, auth_codes, tokens, devices, device_codes, audit.
  */
 import { DatabaseSync } from 'node:sqlite';
+import { OperationObserver } from '../mcp/operation-risk.js';
 import { createAccountLifecycleSchema,accountState } from '../features/account-lifecycle.js';
 import { createUnregisterSchema,pendingRemoval } from '../features/device-unregister.js';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
@@ -97,6 +98,7 @@ export const MAX_PENDING_PLUGIN_REQUESTS = 20;
 
 export class SqliteStore {
   readonly db: DatabaseSync;
+  readonly operationRisk: OperationObserver;
   private readonly activityListeners = new Set<(event: ActivityEvent) => void>();
 
   constructor(file: string) {
@@ -110,6 +112,7 @@ export class SqliteStore {
     this.db.exec("CREATE TABLE IF NOT EXISTS operator_disabled_devices(device_id TEXT PRIMARY KEY REFERENCES devices(device_id) ON DELETE CASCADE)");
     this.ensureApiKeys();
     this.ensureOAuthGrants();
+    this.operationRisk = new OperationObserver(this.db);
   }
 
   /* ---------- users ---------- */
@@ -358,6 +361,7 @@ export class SqliteStore {
 
     // Operational audit records: 7 days. The ts column stores Unix milliseconds.
     this.db.prepare('DELETE FROM audit WHERE ts < ?').run(now - AUDIT_LOG_RETENTION_DAYS * DAY_MS);
+    this.operationRisk.prune(now);
 
     // Some existing deployments also have a security_events table. It is optional
     // in the core schema, so only prune it when the expected timestamp column exists.

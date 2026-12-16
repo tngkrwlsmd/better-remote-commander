@@ -61,15 +61,18 @@ export async function invokeTool(
   }
 
   const started = Date.now();
+  const observation = store.operationRisk.start(ctx.userId, deviceId, tool, args);
   try {
     const model = opts.modelHint?.trim();
     const client = { name: ctx.clientId, ...(model && /^(?:gpt-|o[1-9]|claude-|gemini-|deepseek-|qwen)[a-z0-9._-]{0,63}$/i.test(model) ? { model } : {}) };
     const result = await hub.call(deviceId, tool, args, { client, timeoutMs: opts.timeoutMs, signal: opts.signal });
+    store.operationRisk.finish(observation, !result.isError);
     const ms = Date.now() - started;
     if(store.getUser(ctx.userId))store.audit({ ts: started, user_id: ctx.userId, device_id: deviceId, client: ctx.clientId, tool, args_hash: argsHash(args), ok: result.isError ? 0 : 1, ms, error: null });
     store.touchDevice(deviceId);
     return { ok: true, deviceId, deviceName: dev.info.name, result, ms };
   } catch (err) {
+    store.operationRisk.finish(observation, false);
     const message = err instanceof Error ? err.message : String(err);
     if(store.getUser(ctx.userId))store.audit({ ts: started, user_id: ctx.userId, device_id: deviceId, client: ctx.clientId, tool, args_hash: argsHash(args), ok: 0, ms: Date.now() - started, error: message });
     const status = message.startsWith('UNKNOWN_TOOL') ? 404 : message.startsWith('CALL_TIMEOUT') ? 504 : /^(?:RELAY_BUSY|DEVICE_BUSY|RELAY_BACKPRESSURE)/.test(message) ? 503 : message.startsWith('CALL_TOO_LARGE') ? 413 : 502;

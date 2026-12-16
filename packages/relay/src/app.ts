@@ -25,6 +25,7 @@ import { DiscordAlerts, discordUrl, groups } from './auth/discord.js';
 import { notificationPage, notificationPanel } from './pages/discord.js';
 import { SecurityState, RequestBudget, base32, eventFilter } from './auth/security.js';
 import { securityPage, securityEventSnapshot, enrollPage, recoveryPage, accessPage } from './pages/security.js';
+import { operationRiskPage } from './pages/operation-risk.js';
 import { WebSocketServer } from 'ws';
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
@@ -809,6 +810,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   const renderSecurity = (req: Request, res: Response, notice = '', status = 200) =>
     res.status(status).type('html').send(securityPage(security.enabled(admin.id), security.recoveryRemaining(admin.id), security.failures(), security.recent(eventFilter(req.query)), sessions.csrfToken(req), notice, eventFilter(req.query), notificationPanel(discord.view()), store.activityState(admin.id).latestId));
   app.get('/auth/security', requireLogin, requireSecurityAdmin, (req,res) => renderSecurity(req,res));
+  app.get('/auth/security/operations', requireLogin, requireSecurityAdmin, (_req,res)=>res.set('Cache-Control','no-store').type('html').send(operationRiskPage(store.operationRisk)));
   const personalSecurity=(req:Request)=>/^\/auth\/security\/personal(?:\/|$)/i.test(req.path);
   const renderOwnSecurity=(req:Request,res:Response,notice='',status=200,sessionNotice='')=>{
     const userId=currentUser(req)!;

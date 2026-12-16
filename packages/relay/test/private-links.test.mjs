@@ -93,6 +93,18 @@ test('oversized MCP structure is refused before device dispatch',async()=>{
   assert.equal(ok.body.result.content[0].text,'ok:run_command');
 });
 
+test('operation observation does not block fixture commands even if recording fails',async()=>{
+  const url=(await mint('full'))[1];
+  const before=calls.length;
+  const r=await rpc(url,'tools/call',{name:'run_command',arguments:{command:'sudo systemctl restart fixture.service'}});
+  assert.equal(r.body.result.content[0].text,'ok:run_command');assert.equal(calls.length,before+1);
+  assert.ok(relay.store.operationRisk.recent().some(x=>x.level===4&&x.outcome===1));
+  const page=await fetch(base+'/auth/security/operations',{headers:{cookie}});assert.equal(page.status,200);assert.match(await page.text(),/모의 차단 후보/);
+  const anon=await fetch(base+'/auth/security/operations',{redirect:'manual'});assert.notEqual(anon.status,200);
+  relay.store.db.exec('DROP TABLE operation_risk');
+  const ok=await rpc(url,'tools/call',{name:'run_command',arguments:{command:'echo fixture'}});
+  assert.equal(ok.body.result.content[0].text,'ok:run_command');assert.equal(calls.length,before+2);
+});
 test('repeated bad keys are rate limited',async()=>{
   let last;for(let i=0;i<35;i++)last=(await fetch(base+'/c/brc_link_'+'B'.repeat(43)+'/mcp',{method:'POST'})).status;
   assert.equal(last,429);
