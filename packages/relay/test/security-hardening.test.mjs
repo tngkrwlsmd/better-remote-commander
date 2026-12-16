@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes, createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import WebSocket from 'ws';
-import { SecurityState, base32, totp, RequestBudget } from '../dist/auth/security.js';
+import { SecurityState, base32, totp, RequestBudget, eventFilter } from '../dist/auth/security.js';
 import { buildRelay } from '../dist/app.js';
 
 test('RFC 6238 vectors and base32',()=>{
@@ -138,4 +138,29 @@ test('real relay: MFA enrollment, old session invalidation, recovery, CSRF, CSP,
   // Existing MCP access token remains valid after authenticator changes.
   assert.equal(JSON.parse((await rpc('list_devices')).content[0].text).devices.length,2);
  }finally{ws?.terminate();relay.http.closeAllConnections();await relay.close();}
+});
+
+test('security event search matches displayed labels, internal codes and IP before pagination',()=>{
+ const db=new DatabaseSync(':memory:');
+ try{
+  const s=new SecurityState(db,'search-fixture');
+  for(let i=0;i<55;i++)s.record('mfa_login_failed','192.0.2.1',false);
+  s.record('mfa_login_success','192.0.2.2',true);
+  s.record('login_failed','192.0.2.3',false);
+  s.record('rate_limit:fixture','192.0.2.4',false);
+  s.record('constructor','192.0.2.5',false);
+  const search=(q,extra={})=>s.recent(eventFilter({q,...extra}));
+  assert.equal(search('이중',{status:'failed'}).length,51);
+  assert.equal(search('이중',{status:'failed',page:2}).length,5);
+  assert.equal(search('이중 인증 로그인',{status:'success'}).length,1);
+  assert.equal(search('MFA_LOGIN_SUCCESS').length,1);
+  assert.equal(search('192.0.2.2').length,1);
+  assert.equal(search('요청 횟수 제한').length,1);
+  assert.equal(search('constructor').length,1);
+  const row=search('이중',{status:'failed'})[0];
+  assert.equal(s.reviewEvent(row.id,'check'),true);
+  assert.equal(search('이중',{review:'check',period:'24h'}).length,1);
+  db.prepare('UPDATE security_events SET ts=? WHERE id=?').run(Date.now()-8*86400000,row.id);
+  assert.equal(search('이중',{review:'check',period:'7d'}).length,0);
+ }finally{db.close();}
 });

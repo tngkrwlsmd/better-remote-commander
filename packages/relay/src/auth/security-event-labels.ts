@@ -1,0 +1,6 @@
+const eventNames:Record<string,string>={
+ discord_settings_auth_failed:'알림 설정 인증 실패',discord_settings_saved:'알림 설정 저장',discord_targets_saved:'알림 대상 변경',discord_removed:'알림 수신 주소 삭제',discord_test_success:'알림 테스트 전송 성공',discord_test_failed:'알림 테스트 전송 실패',
+ mcp_auth_failed:'MCP 인증 실패',agent_auth_failed:'기기 인증 실패',login_failed:'로그인 실패',login_success:'로그인 성공',mfa_login_failed:'이중 인증 실패',mfa_login_success:'이중 인증 로그인 성공',mfa_enabled:'이중 인증 활성화',mfa_disabled:'이중 인증 비활성화',mfa_recovery_regenerated:'복구 코드 재발급',mfa_setup_password_failed:'설정 비밀번호 확인 실패',mfa_setup_code_failed:'인증 앱 등록 실패',mfa_change_failed:'이중 인증 변경 확인 실패',access_policy_changed:'접근 정책 변경',access_policy_password_failed:'접근 정책 비밀번호 확인 실패',login_cross_site_rejected:'다른 사이트 로그인 요청 차단',consent_csrf_rejected:'OAuth 승인 위조 방어',oauth_consent_approved:'OAuth 승인',device_pairing_started:'기기 등록 시작',device_pairing_approved:'기기 등록 승인',security_event_reviewed:'보안 이벤트 분류 변경'
+};
+Object.assign(eventNames,{session_logout:'로그아웃',session_revoked:'로그인 세션 종료',session_others_revoked:'다른 세션 종료',session_all_revoked:'모든 세션 종료',session_policy_changed:'세션 유지 시간 변경',session_policy_auth_failed:'세션 정책 인증 실패'});
+export const labelEvent=(name:string)=>Object.hasOwn(eventNames,name)?eventNames[name]:(name.startsWith('rate_limit:')?'요청 횟수 제한 · '+name.slice(11):name);

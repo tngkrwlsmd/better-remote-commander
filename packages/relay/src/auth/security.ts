@@ -1,6 +1,7 @@
 import { parseClientAccess } from 'brc-shared/client-access';
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { labelEvent } from './security-event-labels.js';
 const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 export function base32(bytes: Buffer): string {
   let acc = 0, bits = 0, out = '';
@@ -37,6 +38,7 @@ export class SecurityState {
   private readonly key: Buffer;
   constructor(private readonly db: DatabaseSync, sessionSecret: string) {
     this.key=createHash('sha256').update('brc:mfa:v1\0').update(sessionSecret).digest();
+    db.function('security_event_label',{deterministic:true},name=>labelEvent(String(name)));
     db.exec('CREATE TABLE IF NOT EXISTS security_mfa (user_id TEXT PRIMARY KEY, sealed TEXT NOT NULL, last_counter INTEGER NOT NULL, epoch TEXT NOT NULL, recovery_hashes TEXT NOT NULL); CREATE TABLE IF NOT EXISTS security_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, event TEXT NOT NULL, ip TEXT NOT NULL, ok INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS security_client_access (client_id TEXT PRIMARY KEY REFERENCES oauth_clients(client_id) ON DELETE CASCADE, mode TEXT NOT NULL CHECK(mode IN (\'read\',\'full\')), device_ids TEXT);');
     db.exec('CREATE TABLE IF NOT EXISTS security_session_epochs (user_id TEXT PRIMARY KEY, epoch TEXT NOT NULL)');
     const columns=db.prepare('PRAGMA table_info(security_events)').all();
@@ -108,7 +110,7 @@ export class SecurityState {
   }
   recent(filter:EventFilter=eventFilter({})):SecurityEvent[]{
     const clauses:string[]=[],params:(string|number)[]=[];
-    if(filter.q){clauses.push('(instr(lower(event),lower(?))>0 OR instr(lower(ip),lower(?))>0)');params.push(filter.q,filter.q);}
+    if(filter.q){clauses.push('(instr(lower(event),lower(?))>0 OR instr(lower(ip),lower(?))>0 OR instr(lower(security_event_label(event)),lower(?))>0)');params.push(filter.q,filter.q,filter.q);}
     if(filter.status!=='all'){clauses.push('ok=?');params.push(filter.status==='success'?1:0);}
     if(filter.review!=='all'){clauses.push('ok=0 AND review=?');params.push(filter.review);}
     if(filter.period!=='all'){clauses.push('ts>=?');params.push(Date.now()-(filter.period==='24h'?1:7)*86400000);}
