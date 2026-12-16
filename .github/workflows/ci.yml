@@ -43,6 +43,34 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: 소스 컴파일
         run: pnpm build
+      - name: Linux 서버 CPU 프로필 생성 및 실제 모델 검증
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/brc-profile-XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          model="$work/models/newmean-large-v1.1.0-q4"
+          mkdir -p "$model"
+          base='https://huggingface.co/newmean-ai/pii-large/resolve/1434be9ffb6f789468acdfedde9faedaae6f297e/'
+          curl --fail --silent --show-error --location --proto '=https' --retry 2 --max-time 180 --max-filesize 22000000 "${base}onnx/model_q4.onnx" -o "$model/model_q4.onnx"
+          curl --fail --silent --show-error --location --proto '=https' --retry 2 --max-time 180 --max-filesize 1000000 "${base}tokenizer.web.json" -o "$model/tokenizer.web.json"
+          (cd "$model"; printf '%s\n' '1f5b371014423eb0c347d1eea68b5112483784b59f65ad91a9951648266e9ea1  model_q4.onnx' '11838f41d00124e43170c8f4e6d025ac5ea301ffee40bc0508b1a412c4fbf11d  tokenizer.web.json' | sha256sum -c -)
+          mkdir "$RUNNER_TEMP/brc-server-profile-output"
+          node --test scripts/trim-agent-server.test.mjs
+          bash scripts/build-linux-server-agent.sh "$RUNNER_TEMP/brc-server-profile-output" "$work/models"
+      - name: 검증된 Linux 서버 CPU 패키지 보관
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: brc-agent-Linux-x64-server
+          path: |
+            ${{ runner.temp }}/brc-server-profile-output/*/brc-agent-Linux-x64-server.tar.gz
+            ${{ runner.temp }}/brc-server-profile-output/*/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - name: 개인정보 보호 및 기기 소유권 검사
         run: node --test packages/agent/test/model-review.test.mjs packages/agent/test/privacy-model.test.mjs packages/agent/test/privacy-lock.test.mjs packages/agent/test/local-privilege.test.mjs packages/agent/test/protected-jobs.test.mjs packages/relay/test/hub-hardening.test.mjs
       - name: 보안 회귀 검사 및 ARC 게이트웨이·배포 보호 검사
