@@ -1,3 +1,4 @@
+import { clientServices,clientServiceAccess,setClientServiceAccess,type ClientService } from './auth/client-service-access.js';
 import { mcpOriginAllowed,rpcError } from 'brc-shared/relay-transport';
 import { mcpInputWithinBudget } from './mcp/input-budget.js';
 /**
@@ -544,8 +545,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const userId = String(auth.extra?.userId ?? '');
     if (!userId) return res.status(401).json({ error: 'invalid_token' });
     if(!store.getUser(userId))return res.sendStatus(401);
-    const storedPolicy=security.clientAccess(auth.clientId);
-    const policy={...storedPolicy,deviceIds:storedPolicy.deviceIds?.filter(id=>!id.startsWith("arc:"))??null};
+    const policy=clientServiceAccess(store.db,auth.clientId,'brc');
     await handleMcp(req, res, userId, auth.clientId, policy.mode, policy.deviceIds);
   });
 
@@ -922,10 +922,16 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if(result===true)return res.redirect(personal?'/auth/security/personal':'/auth/security');
     return res.type('html').send(recoveryPage(result,true,personal));
   });
-  const policyDevices=()=>[...store.listDevices(admin.id).map(d=>({id:d.device_id,name:"BRC · "+d.name})), ...((store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arc_reverse_devices'").get()?store.db.prepare("SELECT device_id,name FROM arc_reverse_devices WHERE user_id=?").all(admin.id):[]) as {device_id:string;name:string}[]).map(d=>({id:"arc:"+d.device_id,name:"ARC · "+d.name}))];
+  const policyDevices=(service:ClientService)=>service==='brc'
+    ?store.listDevices(admin.id).map(d=>({id:d.device_id,name:d.name}))
+    :((store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arc_reverse_devices'").get()?store.db.prepare("SELECT device_id,name FROM arc_reverse_devices WHERE user_id=?").all(admin.id):[]) as {device_id:string;name:string}[]).map(d=>({id:"arc:"+d.device_id,name:d.name}));
   const renderAccess = (req:Request,res:Response,notice='',status=200) => res.status(status).type('html').send(accessPage(
-    store.listClients().map(c => ({id:c.client_id,name:(JSON.parse(c.metadata) as {client_name?:string}).client_name ?? c.client_id,policy:security.clientAccess(c.client_id)})),
-    policyDevices(),sessions.csrfToken(req),notice));
+    store.listClients().map(c => {
+      const name=(JSON.parse(c.metadata) as {client_name?:string}).client_name ?? c.client_id;
+      const services=clientServices(store.db,c.client_id,publicUrl.origin);
+      return services.length?services.map(service=>({id:c.client_id,name,service,policy:clientServiceAccess(store.db,c.client_id,service),devices:policyDevices(service)}))
+        :[{id:c.client_id,name,service:null,policy:null,devices:[]}];
+    }).flat(),sessions.csrfToken(req),notice));
   app.get('/auth/security/access',requireLogin,requireSecurityAdmin,(req,res)=>renderAccess(req,res));
   app.post('/auth/security/access',requireLogin,requireSecurityAdmin,requireCsrf,(req,res)=>{
     if(crossSite(req)){event('security_origin_rejected',req.ip??'',false);return renderAccess(req,res,'요청 출처를 확인할 수 없습니다. 페이지를 새로고침하세요.',403);}
@@ -933,13 +939,13 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if(setupFailures.locked(key))return renderAccess(req,res,'시도 횟수를 초과했습니다. 잠시 후 다시 시도하세요.',429);
     const user=store.getUser(admin.id);
     if(!user||!verifyPassword(String(req.body?.password??''),user.password_hash)){setupFailures.fail(key);event('access_policy_password_failed',req.ip??'',false);return renderAccess(req,res,'관리자 비밀번호가 올바르지 않습니다.',403);}
-    const id=String(req.body?.client_id??''),mode=req.body?.mode;
-    if(!store.getClient(id)||!['read','full'].includes(mode))return renderAccess(req,res,'클라이언트 또는 접근 수준을 확인하세요.',400);
+    const id=String(req.body?.client_id??''),mode=req.body?.mode,service=req.body?.service;
+    if(!store.getClient(id)||!['read','full'].includes(mode)||!['brc','arc'].includes(service)||!clientServices(store.db,id,publicUrl.origin).includes(service))return renderAccess(req,res,'클라이언트 또는 접근 수준을 확인하세요.',400);
     if(!['all','selected'].includes(req.body?.device_scope))return renderAccess(req,res,'기기 범위를 확인하세요.',400);
     const raw=req.body?.device_ids; const ids=req.body.device_scope==='all'?null:(Array.isArray(raw)?raw.map(String):raw?[String(raw)]:[]);
-    const owned=new Set(policyDevices().map(d=>d.id));
-    if(ids!==null&&ids.some(id=>!owned.has(id)))return renderAccess(req,res,'기기 선택을 확인하세요.',400);
-    security.setClientAccess(id,mode,ids);setupFailures.ok(key);event('access_policy_changed',req.ip??'',true);
+    const owned=new Set(policyDevices(service).map(d=>d.id));
+    if(ids!==null&&(ids.length>100||ids.some(id=>!owned.has(id))))return renderAccess(req,res,'기기 선택을 확인하세요.',400);
+    setClientServiceAccess(store.db,id,service,mode,ids);setupFailures.ok(key);event('access_policy_changed',req.ip??'',true);
     return renderAccess(req,res,'접근 정책을 저장했습니다.');
   });
   const setupFailures = new LoginLimiter(5, 5 * 60_000);

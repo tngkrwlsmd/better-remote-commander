@@ -1,3 +1,4 @@
+import { clientServiceAccess } from '../auth/client-service-access.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { accountState } from './account-lifecycle.js';
 import { serveArcAuth, type ArcAuthQuery } from 'brc-shared/arc-auth-rpc';
@@ -14,7 +15,8 @@ export function startArcAuth(db:DatabaseSync,path:string,audience:string,navigat
         if(q.op==='oauthUsed'&&row.revoked===0&&typeof row.expires_at==='number'&&row.expires_at>Date.now()&&String(row.scopes).split(/\s+/).includes('mcp:tools')&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='oauth_grants'").get()){
           db.prepare('UPDATE oauth_grants SET last_used=MAX(COALESCE(last_used,0),?) WHERE user_id=? AND client_id=? AND resource=?').run(Date.now(),String(row.user_id),String(row.client_id),audience);
         }
-        return {row,policy:db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(String(row.client_id))??null};
+        const policy=clientServiceAccess(db,String(row.client_id),'arc');
+        return {row,policy:{mode:policy.mode,device_ids:policy.deviceIds===null?null:JSON.stringify(policy.deviceIds)}};
       }
       case 'apiKey': {
         if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='api_keys'").get())return null;

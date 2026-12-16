@@ -29,7 +29,7 @@ test('MuMu routing: exact binding, verified result, permission and availability 
    const action=args.argv.at(-1);
    return {content:[],structuredContent:{exitCode:0,commandExecuted:true,stdout:badResult?'unverified':'ARC_MUMU_NAV_OK '+action}};
  }};
- const store={db,getUser:id=>db.prepare('SELECT id FROM users WHERE id=?').get(id),getDevice:id=>id==='pc'?{user_id:owner,paused}:null,audit:r=>audits.push(r),touchDevice:()=>{}};
+ const store={db,operationRisk:{start:()=>undefined,finish:()=>{}},getUser:id=>db.prepare('SELECT id FROM users WHERE id=?').get(id),getDevice:id=>id==='pc'?{user_id:owner,paused}:null,audit:r=>audits.push(r),touchDevice:()=>{}};
  const nav=createMuMuNavigator(hub,store,aud,config);
  assert.equal(validArcAuthQuery({op:'mumuNavigate',args:[sha(token),'mumu','shell']}),false);
  assert.equal(validArcAuthQuery({op:'mumuNavigate',args:[sha(token),'mumu','recents']}),true);

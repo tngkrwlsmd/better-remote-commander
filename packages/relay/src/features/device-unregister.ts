@@ -68,6 +68,14 @@ function finish(db:DatabaseSync,r:Removal,forced:boolean):void{
    if(ids.includes(key))db.prepare('UPDATE security_client_access SET device_ids=? WHERE client_id=?').run(JSON.stringify(ids.filter(x=>x!==key)),row.client_id);
   }
  }
+ if(exists(db,'security_service_access')){
+  for(const row of db.prepare('SELECT client_id,device_ids FROM security_service_access WHERE service=? AND device_ids IS NOT NULL').all(kind) as {client_id:string;device_ids:string}[]){
+   const ids:unknown=JSON.parse(row.device_ids);
+   if(!Array.isArray(ids)||ids.some(x=>typeof x!=='string'))throw Error('invalid_access_policy');
+   const key=kind==='arc'?'arc:'+id:id;
+   if(ids.includes(key))db.prepare('UPDATE security_service_access SET device_ids=? WHERE client_id=? AND service=?').run(JSON.stringify(ids.filter(x=>x!==key)),row.client_id,kind);
+  }
+ }
  db.prepare('DELETE FROM '+table(kind)+' WHERE device_id=? AND user_id=? AND token_hash=?').run(id,owner,r.token_hash);
  // Keep a minimal replay receipt, not the deleted registration or its credential.
  db.prepare('UPDATE device_unregister SET kind=NULL,device_id=NULL,user_id=NULL,token_hash=NULL,prior_paused=NULL,completed_at=?,forced=? WHERE id=?').run(Date.now(),forced?1:0,r.id);

@@ -1,10 +1,11 @@
+import { clientServiceAccess } from '../auth/client-service-access.js';
 import { readFileSync } from 'node:fs';
 import { win32 } from 'node:path';
 import type { DeviceHub } from '../device-hub.js';
 import type { SqliteStore } from '../store/sqlite.js';
 import { invokeTool } from '../mcp/invoke.js';
 import { validateOAuthAccess, type AccessRecord } from 'brc-shared/oauth-access';
-import { parseClientAccess, allowedDevice } from 'brc-shared/client-access';
+import { allowedDevice } from 'brc-shared/client-access';
 
 type Binding = {arcDeviceId:string;hostDeviceId:string;scriptPath:string};
 const id = (x:unknown):x is string => typeof x==='string' && /^[A-Za-z0-9_-]{1,80}$/.test(x);
@@ -41,7 +42,7 @@ export function createMuMuNavigator(hub:DeviceHub,store:SqliteStore,audience:str
       if(!checked.scopes.includes('mcp:tools')||
          (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='oauth_disabled_clients'").get() &&
           db.prepare('SELECT 1 FROM oauth_disabled_clients WHERE client_id=?').get(checked.clientId)))return error('MuMu navigation is not authorized.');
-      const policy=parseClientAccess(db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(checked.clientId) as {mode:unknown;device_ids:unknown}|undefined);
+      const policy=clientServiceAccess(db,checked.clientId,'arc');
       if(policy.mode!=='full'||!allowedDevice(policy,'arc',arcId))return error('MuMu navigation is not authorized.');
       userId=checked.userId;clientId=checked.clientId;
     }else{

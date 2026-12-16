@@ -1,4 +1,4 @@
-import { parseClientAccess } from 'brc-shared/client-access';
+import { createClientServiceAccessSchema } from './client-service-access.js';
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { labelEvent } from './security-event-labels.js';
@@ -22,7 +22,6 @@ export function matchingCounter(secret: Buffer, code: string, now = Date.now()):
   return null;
 }
 const digest=(value:string)=>createHash('sha256').update(value).digest('hex');
-export interface ClientAccess { mode: 'read' | 'full'; deviceIds: string[] | null }
 export type EventReview = 'unreviewed' | 'check' | 'suspicious';
 export interface SecurityEvent { id:number; ts:number; event:string; ip:string; ok:number; review:EventReview }
 export interface EventFilter { q:string; status:'all'|'failed'|'success'; review:'all'|EventReview; period:'24h'|'7d'|'all'; page:number }
@@ -40,6 +39,7 @@ export class SecurityState {
     this.key=createHash('sha256').update('brc:mfa:v1\0').update(sessionSecret).digest();
     db.function('security_event_label',{deterministic:true},name=>labelEvent(String(name)));
     db.exec('CREATE TABLE IF NOT EXISTS security_mfa (user_id TEXT PRIMARY KEY, sealed TEXT NOT NULL, last_counter INTEGER NOT NULL, epoch TEXT NOT NULL, recovery_hashes TEXT NOT NULL); CREATE TABLE IF NOT EXISTS security_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, event TEXT NOT NULL, ip TEXT NOT NULL, ok INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS security_client_access (client_id TEXT PRIMARY KEY REFERENCES oauth_clients(client_id) ON DELETE CASCADE, mode TEXT NOT NULL CHECK(mode IN (\'read\',\'full\')), device_ids TEXT);');
+    createClientServiceAccessSchema(db);
     db.exec('CREATE TABLE IF NOT EXISTS security_session_epochs (user_id TEXT PRIMARY KEY, epoch TEXT NOT NULL)');
     const columns=db.prepare('PRAGMA table_info(security_events)').all();
     if(!columns.some(c=>c.name==='user_id'))db.exec('ALTER TABLE security_events ADD COLUMN user_id TEXT');
@@ -98,14 +98,6 @@ export class SecurityState {
     return Number(this.db.prepare('UPDATE security_mfa SET recovery_hashes=? WHERE user_id=? AND recovery_hashes=?').run(JSON.stringify(remaining),userId,row.recovery_hashes).changes)===1;
   }
   recoveryRemaining(userId:string):number { const row=this.row(userId);return row?JSON.parse(row.recovery_hashes).length:0; }
-  clientAccess(clientId:string): ClientAccess {
-    const row=this.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(clientId) as {mode:string;device_ids:string|null}|undefined;
-    return parseClientAccess(row);
-  }
-  setClientAccess(clientId:string,mode:ClientAccess['mode'],deviceIds:string[]|null):void {
-    if(!['read','full'].includes(mode) || (deviceIds!==null&&(!Array.isArray(deviceIds)||deviceIds.length>100||deviceIds.some(id=>typeof id!=='string'||!id))))throw Error('Invalid access policy');
-    this.db.prepare('INSERT INTO security_client_access(client_id,mode,device_ids) VALUES(?,?,?) ON CONFLICT(client_id) DO UPDATE SET mode=excluded.mode, device_ids=excluded.device_ids').run(clientId,mode,deviceIds===null?null:JSON.stringify([...new Set(deviceIds)]));
-  }
   record(event:string,ip:string,ok:boolean,userId:string|null=null):void {
     this.db.prepare('INSERT INTO security_events(ts,event,ip,ok,user_id) VALUES(?,?,?,?,?)').run(Date.now(),event,ip.slice(0,64),ok?1:0,userId);
     this.db.exec('DELETE FROM security_events WHERE id <= (SELECT MAX(id)-2000 FROM security_events)');
