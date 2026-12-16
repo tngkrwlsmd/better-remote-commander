@@ -23,13 +23,11 @@ export function registerInviteSignup(o:Options):void{
   const records=store.db.prepare('SELECT id,created_at,expires_at,used_at,revoked_at FROM signup_invite_history ORDER BY created_at DESC').all() as unknown as Invite[];
   const state=(v:Invite)=>v.used_at?'사용 완료':v.revoked_at?'취소됨':v.expires_at<=now?'만료':'사용 가능';
   const stat=(name:string,value:string|number)=>'<div class="panel stat"><span class="muted">'+name+'</span><strong>'+value+'</strong></div>';
-  const auth='<label for="invite-password">운영자 비밀번호</label><input id="invite-password" type="password" name="password" autocomplete="current-password" required>'+
-   (o.mfaEnabled()?'<label for="invite-factor">인증번호 또는 복구 코드</label><input id="invite-factor" name="factor" autocomplete="one-time-code" required>':'');
   const rows=records.map(v=>'<tr><td>'+esc(v.id.slice(0,12))+'</td><td><span class="pill '+(state(v)==='사용 가능'?'ok':'muted')+'">'+state(v)+'</span></td><td>'+esc(when(v.created_at))+'</td><td>'+esc(when(v.expires_at))+'</td><td>'+(state(v)==='사용 가능'?'<details><summary>초대 취소</summary><form method="post" action="/admin/invite/cancel"><input type="hidden" name="id" value="'+esc(v.id)+'"><label>운영자 비밀번호<input type="password" name="password" autocomplete="current-password" required></label>'+(o.mfaEnabled()?'<label>인증번호<input name="factor" autocomplete="one-time-code" required></label>':'')+'<div class="row"><button class="secondary danger" type="submit">취소 확인</button></div></form></details>':'—')+'</td></tr>').join('');
   const issued=code?'<div class="panel section" role="status"><h2>초대 코드 발급 완료</h2><p>한 번만 사용할 수 있으며 24시간 후 만료됩니다. 코드는 다시 표시되지 않습니다.</p><label for="invite-code">초대 코드</label><input id="invite-code" class="mono" readonly value="'+esc(code)+'" autocomplete="off" spellcheck="false"><div class="row"><button type="button" class="primary" data-copy="invite-code">코드 복사</button></div><label for="signup-url">회원가입 주소</label><input id="signup-url" readonly value="'+esc(o.publicOrigin+'/signup')+'"><div class="row"><button type="button" class="secondary" data-copy="signup-url">주소 복사</button></div></div>':'';
   return res.status(status).type('html').send(layout('가입 초대','<h1>가입 초대</h1><div class="grid admin-stats section">'+stat('전체 계정',count(store,'users')+' / '+MAX_USERS)+stat('사용 가능',records.filter(v=>state(v)==='사용 가능').length)+stat('사용 완료',records.filter(v=>state(v)==='사용 완료').length)+stat('만료·취소',records.filter(v=>['만료','취소됨'].includes(state(v))).length)+'</div>'+
    (notice?'<p role="status" class="'+(status>=400?'err':'ok')+'">'+esc(notice)+'</p>':'')+issued+
-   '<div class="panel section"><h2>초대 코드 발급</h2><p>유효 기간 24시간 · 일회용 · 미사용 초대 최대 10개</p><form class="invite-form" method="post" action="/admin/invite">'+auth+'<div class="row"><button class="primary" type="submit">초대 코드 발급</button></div></form></div>'+
+   '<div class="panel section"><h2>초대 코드 발급</h2><p>유효 기간 24시간 · 일회용 · 미사용 초대 최대 10개</p><form method="post" class="invite-form" action="/admin/invite"><div class="row"><button class="primary" type="submit">초대 코드 발급</button></div></form></div>'+
    '<div class="section"><h2>발급 내역</h2><div class="panel table-wrap admin-table"><table><thead><tr><th>발급 ID</th><th>상태</th><th>발급 일시</th><th>만료 일시</th><th>관리</th></tr></thead><tbody>'+(rows||'<tr><td colspan="5">발급된 초대가 없습니다.</td></tr>')+'</tbody></table></div></div>','wide'));
  };
  app.get('/admin/invite',available,o.operatorOnly,(_req,res)=>adminPage(res));
@@ -47,7 +45,6 @@ export function registerInviteSignup(o:Options):void{
   o.audit('signup_invite_revoked',req.ip??'',true);return adminPage(res,undefined,200,'초대를 취소했습니다.');
  });
  app.post('/admin/invite',available,o.operatorOnly,o.requireCsrf,o.operatorRateLimit,(req,res)=>{
-  if(!o.reauth(String(req.body?.password??''),String(req.body?.factor??'')))return res.sendStatus(403);
   const now=Date.now();store.db.exec('BEGIN IMMEDIATE');
   let code:string;
   try{
