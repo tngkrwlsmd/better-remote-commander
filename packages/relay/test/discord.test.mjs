@@ -4,6 +4,7 @@ import {randomBytes} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {DiscordAlerts,discordUrl} from '../dist/auth/discord.js';
 import {buildRelay} from '../dist/app.js';
+import {SecurityState,totp} from '../dist/auth/security.js';
 const url='https://discord.com/api/webhooks/123456789012345678/'+ 'fixture_'.repeat(8);
 test('Discord encrypted settings, opt-in delivery, thresholds, payload and backoff',async()=>{
  const db=new DatabaseSync(':memory:'),calls=[];let code=204;
@@ -27,22 +28,28 @@ test('Discord encrypted settings, opt-in delivery, thresholds, payload and backo
  a.remove();assert.equal(a.view().configured,false);a.close();db.close();
 });
 test('notification target changes preserve the saved address and auto-alert state; provider is hidden from UI',async()=>{
- const pw=randomBytes(24).toString('hex'),calls=[];
+ const pw=randomBytes(24).toString('hex'),calls=[],secret=randomBytes(32).toString('hex');
  const realFetch=globalThis.fetch;globalThis.fetch=async(u,init)=>{
   if(String(u).startsWith('https://discord.com/api/webhooks/')){calls.push({url:String(u),init});return new Response(null,{status:204});}
   return realFetch(u,init);
  };
- const relay=buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3299',trustProxy:false,dbFile:':memory:',sessionSecret:randomBytes(32).toString('hex'),adminUser:'fixture',adminPassword:pw,relayVersion:'test'},()=>{});
+ const relay=buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3299',trustProxy:false,dbFile:':memory:',sessionSecret:secret,adminUser:'fixture',adminPassword:pw,relayVersion:'test'},()=>{});
  await new Promise(r=>relay.http.listen(0,'127.0.0.1',r));
  const base='http://127.0.0.1:'+relay.http.address().port,path='/auth/security/notifications';
  const get=(p,cookie)=>realFetch(base+p,{redirect:'manual',headers:cookie?{cookie}:{}});
  const post=(p,body,cookie,headers={})=>realFetch(base+p,{method:'POST',redirect:'manual',headers:{...(cookie?{cookie}:{}),...headers},body:new URLSearchParams(body)});
  try{
   assert.equal((await get(path)).status,302);
-  const login=await post('/auth/login',{username:'fixture',password:pw,returnTo:'/auth/security'});assert.equal(login.status,302);
+  const user=relay.store.getUserByName('fixture');
+  const security=new SecurityState(relay.store.db,secret);
+  const seed=randomBytes(20);
+  const recovery=security.enable(user.id,seed,totp(seed,Math.floor(Date.now()/30000)));
+  assert.equal(recovery.length,8);
+  assert.equal((await post('/auth/login',{username:'fixture',password:pw,returnTo:'/auth/security'})).status,401);
+  const login=await post('/auth/login',{username:'fixture',password:pw,factor:recovery[0],returnTo:'/auth/security'});assert.equal(login.status,302);
   const cookie=login.headers.get('set-cookie').split(';')[0];
   const main=await (await get('/auth/security',cookie)).text();assert.match(main,/외부 보안 알림/);assert.match(main,/<div class="panel" role="status" aria-live="polite"><h2>외부 보안 알림<\/h2>/);assert.ok(!main.includes("border:0;box-shadow:none"));assert.match(main,/class="muted">수신 주소 미등록/);assert.match(main,/class="btn secondary" href="\/auth\/security\/notifications">알림 설정 열기/);assert.ok(!main.includes('사용 중</span>'));assert.ok(!/Discord/i.test(main));assert.equal((await get('/auth/security/discord',cookie)).status,302);
-  const html=await (await get(path,cookie)).text(),csrf=html.match(/name="csrf" value="([^"]+)"/)[1];assert.ok(!/Discord/i.test(html));
+  const html=await (await get(path,cookie)).text(),csrf=html.match(/name="csrf" value="([^"]+)"/)[1];assert.ok(!/Discord/i.test(html));assert.match(html,/name="password"/);assert.doesNotMatch(html,/name="factor"/);
   const save={action:'save',webhook:url,password:pw,events:'pair',enabled:'yes'};
   assert.equal((await post(path,save,cookie)).status,403);
   assert.equal((await post(path,{...save,csrf},cookie,{origin:'https://evil.invalid'})).status,403);
@@ -63,6 +70,8 @@ test('notification target changes preserve the saved address and auto-alert stat
   const result=await post(path,{action:'test',csrf},cookie);assert.equal(result.status,200);const tested=await result.text();assert.match(tested,/테스트 알림을 전송했습니다/);assert.match(tested,/최근 알림 전송 성공/);assert.ok(!/Discord/i.test(tested));assert.equal(calls.length,1);assert.ok(!/Discord/i.test(JSON.stringify(JSON.parse(calls[0].init.body))));
   assert.equal((await post(path,{action:'delete',csrf,password:pw},cookie)).status,302);
   assert.equal(relay.store.db.prepare('select count(*) n from security_discord').get().n,0);
+  assert.equal(security.enabled(user.id),true);
+  assert.equal(security.recoveryRemaining(user.id),7);
  }finally{globalThis.fetch=realFetch;relay.http.closeAllConnections();await relay.close();}
 });
 

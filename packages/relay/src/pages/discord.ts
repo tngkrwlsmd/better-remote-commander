@@ -9,9 +9,9 @@ export function notificationPanel(v:View):string{
  const detail=!v.configured?'알림 수신 주소를 등록하면 선택한 보안 이벤트를 외부로 전달합니다.':!v.enabled?'주소는 저장되어 있습니다. 자동 알림을 켜야 보안 이벤트가 전달됩니다.':!v.lastAt?'자동 알림이 켜져 있습니다. 실제 수신은 테스트 전송으로 확인하세요.':delivery(v);
  return '<div class="panel" role="status" aria-live="polite"><h2>외부 보안 알림</h2><p class="'+(v.enabled?'ok':'muted')+'">'+esc(title)+'</p><p>'+esc(detail)+'</p><div class="row"><a class="btn secondary" href="/auth/security/notifications">알림 설정 열기</a></div></div>';
 }
-export function notificationPage(v:View,csrf:string,mfa:boolean,notice=''):string{
+export function notificationPage(v:View,csrf:string,notice=''):string{
  const hidden='<input type="hidden" name="csrf" value="'+esc(csrf)+'">';
- const auth=(id:string)=>'<label for="'+id+'-pw">현재 관리자 비밀번호</label><input id="'+id+'-pw" name="password" type="password" autocomplete="current-password" required>'+(mfa?'<label for="'+id+'-factor">새 인증번호 또는 복구 코드</label><input id="'+id+'-factor" name="factor" autocomplete="one-time-code" maxlength="32" required>':'');
+ const auth=(id:string)=>'<label for="'+id+'-pw">현재 관리자 비밀번호</label><input id="'+id+'-pw" name="password" type="password" autocomplete="current-password" required>';
  const checks=groups.map(([id,label,n])=>'<label style="display:flex;align-items:center;gap:9px;padding:9px 11px;border:1px solid var(--border,#334);border-radius:8px"><input type="checkbox" name="events" value="'+id+'"'+(v.selected.includes(id)?' checked':'')+'> <span>'+esc(label)+(n>1?' (5분 내 '+n+'건 이상)':'')+'</span></label>').join('');
  const badge=!v.configured?'미등록':v.enabled?'연동 완료 · 자동 알림 사용 중':'주소 저장됨 · 자동 알림 꺼짐';
  const color=!v.configured?'#aab6bf':v.enabled?'#62d9c6':'#e7b86a';

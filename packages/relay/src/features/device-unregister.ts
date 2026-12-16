@@ -22,8 +22,7 @@ export function pendingRemoval(db:DatabaseSync,kind:DeviceKind,id:string):Remova
 function transaction<T>(db:DatabaseSync,fn:()=>T):T{
  db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}
 }
-export function requestRemoval(db:DatabaseSync,kind:DeviceKind,id:string,owner:string):Removal|null{
- return transaction(db,()=>{
+function beginRemoval(db:DatabaseSync,kind:DeviceKind,id:string,owner:string):Removal|null{
   const d=db.prepare('SELECT device_id,user_id,token_hash FROM '+table(kind)+' WHERE device_id=? AND user_id=?').get(id,owner) as Device|undefined;
   if(!d)return null;
   const previous=pendingRemoval(db,kind,id);
@@ -32,7 +31,9 @@ export function requestRemoval(db:DatabaseSync,kind:DeviceKind,id:string,owner:s
   db.prepare('INSERT INTO device_unregister(id,kind,device_id,user_id,token_hash,requested_at) VALUES(?,?,?,?,?,?)').run(op,kind,id,owner,d.token_hash,Date.now());
   db.prepare('UPDATE '+table(kind)+' SET '+(kind==='brc'?'paused=1':'enabled=0')+' WHERE device_id=? AND user_id=?').run(id,owner);
   return pendingRemoval(db,kind,id)!;
- });
+}
+export function requestRemoval(db:DatabaseSync,kind:DeviceKind,id:string,owner:string):Removal|null{
+ return transaction(db,()=>beginRemoval(db,kind,id,owner));
 }
 function finish(db:DatabaseSync,r:Removal,forced:boolean):void{
  const kind=r.kind!,id=r.device_id!,owner=r.user_id!;
@@ -62,6 +63,14 @@ export function forceRemoval(db:DatabaseSync,kind:DeviceKind,id:string,owner:str
  return transaction(db,()=>{
   const r=pendingRemoval(db,kind,id);
   if(!r||r.user_id!==owner)return false;
+  finish(db,r,true);return true;
+ });
+}
+// Administrator-confirmed server-side removal; does not erase client files or settings.
+export function deleteRegistration(db:DatabaseSync,kind:DeviceKind,id:string,owner:string):boolean{
+ return transaction(db,()=>{
+  const r=beginRemoval(db,kind,id,owner);
+  if(!r)return false;
   finish(db,r,true);return true;
  });
 }

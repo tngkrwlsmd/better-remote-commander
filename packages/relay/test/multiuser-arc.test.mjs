@@ -193,6 +193,29 @@ test('private operator ingress, BRC and ARC account ownership, one-use registrat
     assert.equal((await call(tb,'arc_list_devices')).status,401);
     assert.equal((await form(priv+'/auth/clients/status',{csrf:fa,client_id:'fixture',status:'enable'},ca,privateUrl)).status,303);
     assert.equal((await call(tb,'arc_list_devices')).status,401,'enabling does not restore revoked tokens');
+    // Confirmed administrator removal uses only the isolated fixture device.
+    const fixture=redeemArcCode(relay.store.db,issueArcCode(relay.store.db,a.id,'DELETE_FIXTURE','phone'));
+    const route='/admin/arc/delete', confirmation=route+'?device_id='+fixture.device_id;
+    const confirm=await get(priv+confirmation,ca);
+    assert.equal(confirm.status,200);
+    const html=await confirm.text();
+    assert.match(html,/DELETE_FIXTURE/);
+    assert.match(html,/정말 삭제하시겠습니까/);
+    assert.doesNotMatch(html,/name="password"|name="factor"/);
+    assert.equal((await get(priv+confirmation,cb)).status,403);
+    assert.equal((await get(pub+confirmation,ca)).status,403);
+    const fields={csrf:fa,device_id:fixture.device_id,confirm:'yes'};
+    assert.equal((await form(priv+route,{...fields,csrf:fb},cb,privateUrl)).status,403);
+    assert.equal((await form(priv+route,{...fields,csrf:''},ca,privateUrl)).status,403);
+    assert.equal((await form(priv+route,{...fields,confirm:''},ca,privateUrl)).status,400);
+    assert.equal((await form(priv+route,fields,ca,'https://evil.invalid')).status,403);
+    const lookup=relay.store.db.prepare('SELECT device_id FROM arc_reverse_devices WHERE device_id=?');
+    assert.ok(lookup.get(fixture.device_id));
+    assert.equal((await form(priv+route,fields,ca,privateUrl)).status,303);
+    assert.equal(lookup.get(fixture.device_id),undefined);
+    assert.ok(lookup.get(idA));assert.ok(lookup.get(idB));
+    assert.equal(await wsReject(fixture.token),401);
+    assert.equal((await get(priv+confirmation,ca)).status,404);
     // Existing unregister checks still need valid OAuth tokens, emulate fresh
     // explicit authorization after the above global disable.
     relay.store.db.prepare('UPDATE tokens SET revoked=0 WHERE token_hash IN (?,?)').run(hash(ta),hash(tb));

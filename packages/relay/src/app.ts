@@ -682,8 +682,6 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   if (process.env.BRC_ARC_ADMIN === '1') registerArcAdminRoutes({
     app,db:store.db,requireLogin,requireAdmin:requireSecurityAdmin,requireCsrf,
     rateLimit:limit('arc_admin',20,100),crossSite,csrf:req=>sessions.csrfToken(req),
-    mfaEnabled:()=>security.enabled(admin.id),
-    reauth:(password,factor)=>{const user=store.getUser(admin.id);return !!user&&verifyPassword(password,user.password_hash)&&(!security.enabled(admin.id)||security.verify(admin.id,factor));},
     audit:event
   });
   const renderSecurity = (req: Request, res: Response, notice = '', status = 200) =>
@@ -728,7 +726,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     else return sessionRender(req,res,'잘못된 요청입니다.',400);
     return sessionRender(req,res,'선택한 세션을 종료했습니다.');
   });
-  const notificationRender=(req:Request,res:Response,notice='',status=200)=>res.status(status).type('html').send(notificationPage(discord.view(),sessions.csrfToken(req),security.enabled(admin.id),notice));
+  const notificationRender=(req:Request,res:Response,notice='',status=200)=>res.status(status).type('html').send(notificationPage(discord.view(),sessions.csrfToken(req),notice));
   const discordFailures=new LoginLimiter(5,5*60_000);
   app.get('/auth/security/notifications',requireLogin,requireSecurityAdmin,(req,res)=>notificationRender(req,res,req.query.updated==='targets'?'알림 대상이 변경되었습니다. 기존 수신 주소와 자동 알림 상태는 유지됩니다.':''));
   app.get('/auth/security/discord',requireLogin,requireSecurityAdmin,(_req,res)=>res.redirect('/auth/security/notifications'));
@@ -757,8 +755,8 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
       try{if(raw)discordUrl(raw);if(!raw&&!discord.view().configured)throw Error();if(selected.some((v:unknown)=>!groups.some(g=>g[0]===v)))throw Error();}catch{return notificationRender(req,res,'올바른 알림 수신 주소를 입력하고 알림 대상을 확인하세요.',400);}
     }
     const u=store.getUser(admin.id);
-    if(!u||!verifyPassword(String(req.body?.password??''),u.password_hash)||(security.enabled(admin.id)&&!security.verify(admin.id,String(req.body?.factor??'').trim()))){
-      discordFailures.fail(key);event('discord_settings_auth_failed',req.ip??'',false);return notificationRender(req,res,'비밀번호 또는 새 인증번호를 확인하세요.',403);
+    if(!u||!verifyPassword(String(req.body?.password??''),u.password_hash)){
+      discordFailures.fail(key);event('discord_settings_auth_failed',req.ip??'',false);return notificationRender(req,res,'현재 관리자 비밀번호를 확인하세요.',403);
     }
     try{if(action==='delete')discord.remove();else discord.save(raw,req.body?.enabled==='yes',selected);}catch{return notificationRender(req,res,'설정을 변경하지 못했습니다. 진행 중인 전송이 끝난 뒤 다시 시도하세요.',409);}
     discordFailures.ok(key);event(action==='delete'?'discord_removed':'discord_settings_saved',req.ip??'',true);
