@@ -63,11 +63,28 @@ jobs:
           set -euo pipefail
           pnpm --filter brc-agent --prod deploy --legacy .agent-package
           node .agent-package/dist/cli.js --help | grep -F -- --review-model
-          node --test scripts/portable-agent-links.test.mjs
+          node --test scripts/portable-agent-links.test.mjs scripts/restore-windows-agent-links.test.mjs
           node scripts/bundle-agent.mjs
           tar -czf "brc-agent-${{ runner.os }}-x64.tar.gz" -C .agent-package .
           sha256sum brc-agent-*.tar.gz > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
+      - name: Windows portable archive extraction and runtime check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = Join-Path $env:RUNNER_TEMP 'brc-agent-portable-test'
+          New-Item -ItemType Directory -Path $target | Out-Null
+          try {
+            tar.exe -xzf brc-agent-Windows-x64.tar.gz -C $target
+            if ($LASTEXITCODE -ne 0) { throw 'Portable archive extraction failed' }
+            & (Join-Path $target 'runtime/node.exe') (Join-Path $target 'restore-windows-agent-links.mjs')
+            if ($LASTEXITCODE -ne 0) { throw 'Portable directory link restore failed' }
+            & (Join-Path $target 'runtime/node.exe') (Join-Path $target 'dist/cli.js') --version
+            if ($LASTEXITCODE -ne 0) { throw 'Portable archive runtime failed' }
+            & (Join-Path $target 'brc-agent.cmd') --version
+            if ($LASTEXITCODE -ne 0) { throw 'Portable launcher failed' }
+          } finally { Remove-Item -LiteralPath $target -Recurse -Force }
       - name: Linux 배포 압축파일 안전 추출 검증
         if: runner.os == 'Linux'
         run: |

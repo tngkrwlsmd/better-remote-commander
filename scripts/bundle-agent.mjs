@@ -11,6 +11,7 @@ if(process.versions.node.split('.')[0]!=='24')throw Error('Package with the supp
 await access(join(root,'dist','cli.js'));
 await preparePortableLinks(root, resolve('packages/agent'));
 const windows=process.platform==='win32';
+if(windows)await copyFile(resolve('scripts/restore-windows-agent-links.mjs'), join(root,'restore-windows-agent-links.mjs'));
 const runtime=join(root,'runtime');
 await mkdir(runtime,{mode:0o755});
 const binary=join(runtime,windows?'node.exe':'node');
@@ -32,10 +33,10 @@ for(const file of licensePaths){
 if(!license)throw Error('Node.js distribution license not found');
 await writeFile(join(runtime,'LICENSE'),license,{flag:'wx',mode:0o644});
 const launch=windows
-  ? '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0dist\\cli.js" %*\r\nexit /b %errorlevel%\r\n'
+  ? '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0restore-windows-agent-links.mjs" --if-needed\r\nif errorlevel 1 exit /b 1\r\n"%~dp0runtime\\node.exe" "%~dp0dist\\cli.js" %*\r\nexit /b %errorlevel%\r\n'
   : '#!/bin/sh\nexec "$(dirname "$0")/runtime/node" "$(dirname "$0")/dist/cli.js" "$@"\n';
 const review=windows
-  ? '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0dist\\cli.js" --review-model\r\npause\r\n'
+  ? '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0restore-windows-agent-links.mjs" --if-needed\r\nif errorlevel 1 exit /b 1\r\n"%~dp0runtime\\node.exe" "%~dp0dist\\cli.js" --review-model\r\npause\r\n'
   : '#!/bin/sh\nexec "$(dirname "$0")/runtime/node" "$(dirname "$0")/dist/cli.js" --review-model\n';
 await writeFile(join(root,windows?'brc-agent.cmd':'brc-agent'),launch,{mode:0o755,flag:'wx'});
 await writeFile(join(root,windows?'review-model.cmd':'review-model'),review,{mode:0o755,flag:'wx'});
