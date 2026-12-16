@@ -4,6 +4,7 @@
  */
 export const BRC_PROTOCOL_VERSION = 1;
 
+import type { PrivacyStatus, PrivacyAction } from './privacy.js';
 import type { PluginAdminAction, PluginDefinition, PluginStatusSummary } from './plugins.js';
 
 export interface ToolDefinition {
@@ -71,7 +72,9 @@ export interface PluginAdminResultMessage {
   plugin?: PluginStatusSummary;
 }
 
-export type AgentMessage = HelloMessage | ResultMessage | PongMessage | PluginsMessage | PluginAdminResultMessage;
+export interface PrivacyStatusMessage { type: 'privacy_status'; status: PrivacyStatus }
+export interface PrivacyAdminMessage { type: 'privacy_admin'; action: PrivacyAction }
+export type AgentMessage = HelloMessage | ResultMessage | PongMessage | PluginsMessage | PluginAdminResultMessage | PrivacyStatusMessage;
 
 /* ---------- relay -> agent ---------- */
 export interface WelcomeMessage {
@@ -119,7 +122,7 @@ export interface PluginAdminMessage {
 
 /** relay -> agent: stop work for call `id` (client cancelled or relay deadline). Older agents ignore it. */
 export interface CancelMessage { type: 'cancel'; id: string; reason?: string }
-export type RelayMessage = WelcomeMessage | CallMessage | PingMessage | ErrorMessage | CancelMessage | PluginAdminMessage;
+export type RelayMessage = WelcomeMessage | CallMessage | PingMessage | ErrorMessage | CancelMessage | PluginAdminMessage | PrivacyAdminMessage;
 
 export const DEFAULTS = {
   pingIntervalMs: 20_000,

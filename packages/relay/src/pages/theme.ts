@@ -96,6 +96,7 @@ const NAV: { heading: string; items: { href: string; label: string; icon: IconNa
     { href: '/brc', label: 'Overview', icon: 'overview', titles: ['BRC · 내 컴퓨터','내 컴퓨터','Admin', 'Relay', '관리자', '릴레이'] },
     { href: '/arc/manage', label: 'ARC devices', icon: 'devices', titles: ['ARC · 내 Android 기기','내 Android 기기'] },
     { href: '/brc#devices', label: 'Devices', icon: 'devices', titles: [] },
+    { href: '/brc#privacy', label: 'Privacy', icon: 'oauth', titles: [] },
     { href: '/brc#activity', label: 'Recent activity', icon: 'activity', titles: [] },
     { href: '/device/verify', label: 'Pair a device', icon: 'pair', titles: [] },
   ] },
@@ -118,7 +119,7 @@ const ADMIN_NAV: typeof NAV = [
   {heading:'연동 및 보안',items:[{href:'/admin/audit',label:'MCP 호출 기록',icon:'activity',titles:['MCP 호출 기록']},{href:'/auth/clients',label:'OAuth 클라이언트 관리',icon:'keys',titles:['OAuth clients']},{href:'/admin/apikeys',label:'전체 API 키 관리',icon:'keys',titles:['전체 API 키 관리']},{href:'/auth/security',label:'보안 관리',icon:'oauth',titles:['보안','서버 보안 관리','보안 알림 설정','클라이언트 접근 권한']}]},
 ];
 export function sidebar(title: string, lang:'en'|'ko'='en',ctx?:import('./workspace.js').Workspace): string {
-  const ko:Record<string,string>={'WORKSPACE':'작업 공간','INTEGRATIONS':'연동','ACCESS':'접근 관리','Overview':'BRC · 내 컴퓨터','ARC devices':'ARC · 내 Android 기기','Devices':'컴퓨터 목록','Recent activity':'MCP 호출 기록','Pair a device':'컴퓨터 등록','Plugin marketplace':'플러그인 마켓','Skill library':'스킬 라이브러리','Private links':'비공개 링크','OAuth clients':'OAuth 클라이언트','API keys':'API 키','Admin navigation':'관리 메뉴','Security':'보안'};
+  const ko:Record<string,string>={'WORKSPACE':'작업 공간','INTEGRATIONS':'연동','ACCESS':'접근 관리','Overview':'BRC · 내 컴퓨터','ARC devices':'ARC · 내 Android 기기','Devices':'컴퓨터 목록','Privacy':'개인정보보호','Recent activity':'MCP 호출 기록','Pair a device':'컴퓨터 등록','Plugin marketplace':'플러그인 마켓','Skill library':'스킬 라이브러리','Private links':'비공개 링크','OAuth clients':'OAuth 클라이언트','API keys':'API 키','Admin navigation':'관리 메뉴','Security':'보안'};
   const tr=(value:string)=>lang==='ko'?(ko[value]??value):value;
   const skillsOn = process.env.BRC_SKILLS === '1';
   const menu = (ctx?.console?ADMIN_NAV:NAV).map((g) => `<div class="nav-head">${tr(g.heading)}</div>` + g.items.filter((i) => (!i.skills || skillsOn) && (i.href!=='/admin/invite'||process.env.BRC_INVITES_ENABLED==='1') && (i.href!=='/admin/arc'||process.env.BRC_ARC_ADMIN==='1')).map((i) => {

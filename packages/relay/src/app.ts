@@ -31,6 +31,8 @@ import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middlew
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { DeviceHub } from './device-hub.js';
+import { PRIVACY_ACTIONS, parsePrivacyStatus, type PrivacyAction } from 'brc-shared';
+import { privacyCards, privacySection, type PrivacyDeviceView } from './pages/privacy.js';
 import { DeviceOwnershipError, SqliteStore, verifyPassword, type ConnectionLinkRow, type AuditFilter } from './store/sqlite.js';
 import { parseAuthorizeRequest, approveCallback } from './auth/client-recovery.js';
 import { RelayOAuthProvider, SCOPES } from './auth/provider.js';
@@ -633,6 +635,31 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     return res.json({rows:adminPages.renderAuditRows(auditViews(userId,auditSelection(req))),stats:store.auditStats(userId)});
   });
 
+  /* ---------- BRC device privacy ---------- */
+  hub.onPrivacy=(id,status)=>{
+    if(!store.getDevice(id)||pendingRemoval(store.db,'brc',id))return;
+    store.db.prepare('INSERT INTO device_privacy(device_id,status) VALUES(?,?) ON CONFLICT(device_id) DO UPDATE SET status=excluded.status').run(id,JSON.stringify(status));
+  };
+  const privacyViews=(userId:string):PrivacyDeviceView[]=>store.listDevices(userId).map(dev=>{
+    const live=hub.get(dev.device_id), online=live?.ownerId===userId;
+    let status=online?live?.privacy:undefined;
+    const stale=!status;
+    if(stale){const row=store.db.prepare('SELECT status FROM device_privacy WHERE device_id=?').get(dev.device_id) as {status:string}|undefined;
+      try{if(row)status=parsePrivacyStatus(JSON.parse(row.status));}catch{/* invalid cache */}}
+    return {id:dev.device_id,name:dev.name,platform:dev.platform,online,paused:!!dev.paused||store.operatorDisabled(dev.device_id)||!!pendingRemoval(store.db,'brc',dev.device_id),status,stale};
+  });
+  app.get('/brc/privacy/status',requireLogin,(req,res)=>res.set('Cache-Control','no-store').json({html:privacyCards(privacyViews(currentUser(req)!),sessions.csrfToken(req))}));
+  app.post('/brc/privacy/action',requireLogin,requireCsrf,(req,res)=>{
+    if(crossSite(req))return res.sendStatus(403);
+    const id=typeof req.body?.device_id==='string'?req.body.device_id:'',action=req.body?.action as PrivacyAction;
+    const dev=store.getDevice(id),user=currentUser(req)!;
+    if(!dev||dev.user_id!==user)return res.sendStatus(404);
+    if(!PRIVACY_ACTIONS.includes(action))return res.sendStatus(400);
+    if(dev.paused||store.operatorDisabled(id)||pendingRemoval(store.db,'brc',id)||hub.get(id)?.ownerId!==user||!hub.privacyAction(id,action))
+      return res.status(409).type('html').send(pages.messagePage('개인정보보호','기기가 오프라인이거나 현재 이 작업을 실행할 수 없습니다. 관리 화면에서 상태를 확인하세요.',false));
+    return res.redirect(303,'/brc#privacy');
+  });
+
   /* ---------- admin dashboard ---------- */
   app.get('/brc', requireLogin, (req, res) => {
     const userId = currentUser(req)!;
@@ -640,7 +667,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const devices = store.listDevices(userId).map((d) => ({ ...d, online: online.has(d.device_id), unregisterPending:!!pendingRemoval(store.db,'brc',d.device_id) }));
     const selection=auditSelection(req);
     const audit = auditViews(userId,selection);
-    res.type('html').send(adminPages.adminPage(cfg.publicUrl, devices, audit, store.auditStats(userId), pluginUi.adminSections(req, userId), pluginUi.flash(req), usageSection(store, userId), store.activityState(userId).latestId,selection));
+    res.type('html').send(adminPages.adminPage(cfg.publicUrl, devices, audit, store.auditStats(userId), privacySection(privacyViews(userId),sessions.csrfToken(req))+pluginUi.adminSections(req, userId), pluginUi.flash(req), usageSection(store, userId), store.activityState(userId).latestId,selection));
   });
   app.post('/brc/device', requireLogin, requireCsrf, (req, res) => {
     const userId = currentUser(req)!;

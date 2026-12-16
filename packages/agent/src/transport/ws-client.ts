@@ -14,6 +14,7 @@ import { AgentError, failure } from '../runtime/errors.js';
 import { OperationScheduler, cancelOperation } from '../runtime/operations.js';
 import { isMutatingTool, runExclusiveMutation } from '../runtime/mutations.js';
 
+import { PrivacyManager } from './privacy.js';
 import { PluginAdmin } from './plugin-admin.js';
 import { boundedAgentFrame } from './result-budget.js';
 
@@ -59,6 +60,7 @@ export class WsClient {
   readonly wsUrl: string;
   /** Plugin status reports + relay-driven plugin administration (protocol additions, v1-compatible). */
   private readonly plugins: PluginAdmin;
+  private readonly privacy: PrivacyManager;
 
   constructor(private readonly opts: WsClientOptions) {
     this.log = opts.log ?? (() => {});
@@ -66,6 +68,7 @@ export class WsClient {
     this.scheduler = new OperationScheduler(Math.min(MAX_CONCURRENCY_CAP, Math.max(1, wanted)), Math.max(0, opts.queueLimit ?? 32));
     this.wsUrl = WsClient.toWsUrl(opts.relayUrl);
     this.plugins = new PluginAdmin((m) => this.send(m), this.log);
+    this.privacy = new PrivacyManager(status=>this.send({type:'privacy_status',status}));
   }
 
   static toWsUrl(relayUrl: string): string {
@@ -84,12 +87,13 @@ export class WsClient {
   pauseForSettings(): boolean { if (this.settingsPaused || this.callsInFlight > 0) return false; this.settingsPaused = true; return true; }
   resumeAfterSettings(): void { this.settingsPaused = false; }
 
-  start(): void { this.stopped = false; this.plugins.start(); this.connect(); }
+  start(): void { this.stopped = false; this.plugins.start(); this.privacy.start(); this.connect(); }
 
   stop(): void {
     this.stopped = true;
     this.welcomed = false;
     this.plugins.stop();
+    this.privacy.stop();
     this.scheduler.cancelAll('Agent stopping.');
     this.clearPongTimer();
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
@@ -150,7 +154,7 @@ export class WsClient {
     if (this.opts.onUnauthorized) {
       this.stopped = true;
       const handled = await this.opts.onUnauthorized(code).catch((e) => { this.log('error', `registration check failed: ${e instanceof Error ? e.message : String(e)}`); return false; });
-      if (handled) { this.plugins.stop(); return; }
+      if (handled) { this.plugins.stop(); this.privacy.stop(); return; }
       this.stopped = false;
     }
     const wait = Math.min(DEFAULTS.reconnectMaxMs, 10_000 * this.unauthorizedCount);
@@ -171,6 +175,7 @@ export class WsClient {
         this.welcomed = true;
         this.log('info', `Ready: relay ${msg.relayVersion} (protocol ${msg.protocol}); ${this.opts.tools.length} tools`);
         this.plugins.sendStatus();
+        this.send({type:'privacy_status',status:this.privacy.status()});
         return;
       case 'ping':
         this.armPongTimer();
@@ -183,6 +188,10 @@ export class WsClient {
         return this.handleCall(msg);
       case 'plugin_admin':
         return this.plugins.handle(msg);
+      case 'privacy_admin':
+        if(this.welcomed&&!this.settingsPaused) await this.privacy.action(msg.action);
+        this.send({type:'privacy_status',status:this.privacy.status()});
+        return;
       case 'error':
         this.log('error', `Relay error ${msg.code}: ${msg.message}`);
         if (msg.fatal) this.stop();
@@ -194,7 +203,9 @@ export class WsClient {
     const received = performance.now();
     let started: number | undefined;
     const relayTimeoutMs = Math.min(Number(msg.timeoutMs) > 0 ? Number(msg.timeoutMs) : DEFAULTS.callTimeoutMs, 600_000);
-    const reply = (result: ToolResult) => {
+    const privacyStamp=this.privacy.stamp(), privacyEnabled=this.privacy.isEnabled();
+    const reply = async (result: ToolResult) => {
+      if(this.privacy.needsProtection(privacyStamp,privacyEnabled)) result=await this.privacy.protect(result);
       if (process.env.BRC_DEBUG === '1') {
         const detail = result.structuredContent;
         const durationMs = result._meta?.durationMs;
@@ -219,10 +230,10 @@ export class WsClient {
       this.send({ type: 'result', id: msg.id, result });
     };
     if (this.settingsPaused) {
-      reply(failure(new AgentError('SETTINGS_OPEN', 'Local connection settings are open on the device; this call was not executed. Retry shortly.', true), msg.id));
+      await reply(failure(new AgentError('SETTINGS_OPEN', 'Local connection settings are open on the device; this call was not executed. Retry shortly.', true), msg.id));
       return;
     }
-    if (this.inflight.has(msg.id)) { reply(failure(new AgentError('DUPLICATE_CALL', 'Duplicate call id; not executed again.'), msg.id)); return; }
+    if (this.inflight.has(msg.id)) { await reply(failure(new AgentError('DUPLICATE_CALL', 'Duplicate call id; not executed again.'), msg.id)); return; }
     this.callsInFlight++;
     const controller = new AbortController();
     this.inflight.set(msg.id, controller);
@@ -243,9 +254,9 @@ export class WsClient {
         ? await run(controller.signal)
         : await this.scheduler.run(msg.id, msg.tool, timeout, execute);
       if (result && typeof result === 'object') result = { ...(result as object), _meta: { ...((result as { _meta?: object })._meta), agentQueueMs: Math.max(0, Math.round((started ?? received) - received)) } };
-      reply(result as ToolResult);
+      await reply(result as ToolResult);
     } catch (err) {
-      reply(failure(err, msg.id));
+      await reply(failure(err, msg.id));
     } finally { this.inflight.delete(msg.id); this.callsInFlight--; }
   }
 

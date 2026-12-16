@@ -6,7 +6,8 @@ import { releasePending } from 'brc-shared/relay-transport';
 import type WebSocket from 'ws';
 import { randomUUID } from 'node:crypto';
 import {
-  DEFAULTS, BRC_PROTOCOL_VERSION, parseMessage, sanitizePluginSummary,
+  DEFAULTS, BRC_PROTOCOL_VERSION, parseMessage, sanitizePluginSummary, parsePrivacyStatus, canPrivacyAction,
+  type PrivacyStatus, type PrivacyAction,
   type AgentMessage, type RelayMessage, type CallMessage, type DeviceInfo, type ToolDefinition, type ToolResult,
   type PluginAdminMessage, type PluginStatusSummary,
 } from 'brc-shared';
@@ -21,6 +22,7 @@ export interface ConnectedDevice {
   /** Latest `plugins` report; undefined = agent never reported (too old for plugin admin). */
   plugins?: PluginStatusSummary[];
   pluginsAt?: number;
+  privacy?: PrivacyStatus;
 }
 
 export interface PluginAdminOutcome { ok: boolean; error?: string; plugin?: PluginStatusSummary }
@@ -60,7 +62,7 @@ export class DeviceHub {
 
   beginDrain(): void { this.draining = true; }
   resume(): void { if (!this.closed) this.draining = false; }
-  pendingCount(): number { return this.pending.size + this.adminPending.size; }
+  pendingCount(): number { return this.pending.size + this.adminPending.size + [...this.devices.values()].filter(d=>d.privacy?.busy).length; }
 
   /** Query only active-job counts from connected agents. Unknown is never treated as idle. */
   async deploymentCheck(): Promise<{ready:boolean; pending:number; activeJobs:number; unknownDevices:number}> {
@@ -87,6 +89,7 @@ export class DeviceHub {
     return {ready:!remaining&&!activeJobs&&!unknownDevices,pending:remaining,activeJobs,unknownDevices};
   }
 
+  onPrivacy?: (deviceId: string, status: PrivacyStatus) => void;
   onHello?: (device: DeviceInfo, tools: ToolDefinition[]) => void;
   /** Called with every (sanitised) plugin report, e.g. to persist the last-known list. */
   onPlugins?: (deviceId: string, plugins: PluginStatusSummary[]) => void;
@@ -172,6 +175,11 @@ export class DeviceHub {
             structuredContent: { error: { code: 'RESULT_TOO_LARGE', message, retryable: false }, recovery: { automaticRetry: false }, truncated: true } });
         }
         else p.resolve(msg.result ?? { content: [] });
+        return;
+      }
+      if (msg.type === 'privacy_status') {
+        const status=parsePrivacyStatus(msg.status);
+        if(status){dev.privacy=status;try{this.onPrivacy?.(deviceId,status);}catch{/* status persistence failure must not break the connection */}}
         return;
       }
       if (msg.type === 'plugins') {
@@ -267,6 +275,12 @@ export class DeviceHub {
       this.adminPending.set(id, { deviceId, resolve, reject, timer });
       this.sendTo(dev.socket, { type: 'plugin_admin', id, ...req });
     });
+  }
+
+  privacyAction(deviceId:string,action:PrivacyAction):boolean {
+    const dev=this.devices.get(deviceId);
+    if(this.draining||!dev?.privacy||dev.socket.readyState!==1||!canPrivacyAction(dev.privacy,action))return false;
+    try{dev.socket.send(JSON.stringify({type:'privacy_admin',action}));dev.privacy={...dev.privacy,busy:action,progress:0};return true;}catch{return false;}
   }
 
   /** Latest plugin report of an online device (undefined when offline or never reported). */

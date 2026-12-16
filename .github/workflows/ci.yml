@@ -43,6 +43,10 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: 소스 컴파일
         run: pnpm build
+      - name: 실제 개인정보보호 모델 검사
+        env:
+          BRC_PRIVACY_REAL_MODEL: "1"
+        run: node --test packages/agent/test/privacy.test.mjs
       - name: 기기 소유권 검사
         run: node --test packages/relay/test/hub-hardening.test.mjs
       - name: 보안 회귀 검사 및 ARC 게이트웨이·배포 보호 검사

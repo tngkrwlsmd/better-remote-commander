@@ -84,6 +84,7 @@ const PLUGIN_SCHEMA = `
 CREATE TABLE IF NOT EXISTS plugin_requests (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, device_id TEXT, client TEXT, registry_name TEXT, custom_type TEXT, custom_spec TEXT, plugin_id TEXT, reason TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER, result TEXT);
 CREATE INDEX IF NOT EXISTS plugin_requests_user ON plugin_requests(user_id, status);
 CREATE TABLE IF NOT EXISTS device_plugins (device_id TEXT PRIMARY KEY, plugins TEXT NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS device_privacy (device_id TEXT PRIMARY KEY REFERENCES devices(device_id) ON DELETE CASCADE, status TEXT NOT NULL);
 `;
 
 export type PluginRequestStatus = 'pending' | 'approved' | 'installed' | 'failed' | 'rejected';
