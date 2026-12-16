@@ -99,7 +99,7 @@ test('operation observation does not block fixture commands even if recording fa
   const r=await rpc(url,'tools/call',{name:'run_command',arguments:{command:'sudo systemctl restart fixture.service'}});
   assert.equal(r.body.result.content[0].text,'ok:run_command');assert.equal(calls.length,before+1);
   assert.ok(relay.store.operationRisk.recent().some(x=>x.level===4&&x.outcome===1));
-  const page=await fetch(base+'/auth/security/operations',{headers:{cookie}});assert.equal(page.status,200);assert.match(await page.text(),/모의 차단 후보/);
+  const page=await fetch(base+'/auth/security/operations',{headers:{cookie}});assert.equal(page.status,200);const html=await page.text();assert.match(html,/모의 차단 후보/);assert.match(html,/security-back/);assert.match(html,/보안 관리로 돌아가기/);for(const level of ['L0','L1','L2','L3','L4','L5'])assert.ok(html.includes(level));assert.match(html,/독립 호스트 감시/);
   const anon=await fetch(base+'/auth/security/operations',{redirect:'manual'});assert.notEqual(anon.status,200);
   relay.store.db.exec('DROP TABLE operation_risk');
   const ok=await rpc(url,'tools/call',{name:'run_command',arguments:{command:'echo fixture'}});

@@ -1,0 +1,30 @@
+[Unit]
+Description=BRC agent kernel event counters (observation only)
+After=brc-managed-agent.service
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/brc-operation-events
+Restart=on-failure
+RestartSec=15s
+StateDirectory=brc-operation-events
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=CAP_PERFMON
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/run/docker.sock -/run/containerd/containerd.sock
+Nice=10
+CPUQuota=10%
+MemoryMax=48M
+[Install]
+WantedBy=multi-user.target

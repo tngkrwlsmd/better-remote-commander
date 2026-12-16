@@ -21,4 +21,22 @@ class ObserverTest(unittest.TestCase):
             self.assertTrue(result['complete']);self.assertEqual(result['high_24h'],1);self.assertEqual(result['process_sample'],{'service':1})
             with sqlite3.connect(db) as con:con.execute('DROP TABLE operation_risk')
             with self.assertRaises(sqlite3.Error):m.sample(db,group,proc,now)
+    def test_kernel_metadata_and_publish(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=P(t);state=root/'kernel.json';now=int(time.time())
+            import json
+            counts={x:1 for x in ('exec','open','read','write','unlink','rename')}
+            data={'time':now,'started':now-10,'complete':True,'counts':counts}
+            state.write_text(json.dumps(data));self.assertEqual(m.kernel_snapshot(state,now),data)
+            self.assertIsNone(m.kernel_snapshot(state,now+46))
+            data['counts']['read']=-1;state.write_text(json.dumps(data));self.assertIsNone(m.kernel_snapshot(state,now))
+            if os.getuid()==0:
+                dest=root/'status.json';m.publish(dest,{'complete':True});self.assertEqual(json.loads(dest.read_text()),{'complete':True})
+                self.assertEqual(dest.stat().st_mode&0o777,0o644)
+    def test_event_counter_parser(self):
+        spec=importlib.util.spec_from_file_location('events',P(__file__).with_name('operation-events.py'))
+        e=importlib.util.module_from_spec(spec);spec.loader.exec_module(e)
+        event='sched:sched_process_exec';self.assertEqual(e.parse('10.0,5,,'+event+','+e.GROUP+',100,100.00,,'),(10.0,event,5))
+        with self.assertRaises(ValueError):e.parse('10.0,<not counted>,,'+event+','+e.GROUP+',100,0.00,,')
+        with self.assertRaises(ValueError):e.parse('10.0,5,,'+event+','+e.GROUP+',100,50.00,,')
 if __name__=='__main__':unittest.main()

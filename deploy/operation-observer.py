@@ -49,11 +49,45 @@ def atomic(path,data):
     finally:
         if os.path.exists(tmp):os.unlink(tmp)
 
+def publish(path,data):
+    # Only bounded aggregate metadata is shared with the web UI. The trusted
+    # host state remains separate. The relay can write its own data volume.
+    d=os.open(path.parent,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
+    try:
+        st=os.fstat(d)
+        if st.st_uid!=0 or st.st_mode&0o022:raise PermissionError('unsafe snapshot directory')
+        name='.status-'+os.urandom(12).hex()
+        try:
+            fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644,dir_fd=d)
+            with os.fdopen(fd,'w') as f:
+                os.fchmod(f.fileno(),0o644)
+                json.dump(data,f,sort_keys=True);f.write('\n')
+            os.replace(name,path.name,src_dir_fd=d,dst_dir_fd=d)
+        finally:
+            try:os.unlink(name,dir_fd=d)
+            except FileNotFoundError:pass
+    finally:os.close(d)
+
+def kernel_snapshot(path,now):
+    try:
+        with path.open('rb') as f:raw=f.read(16385)
+        if len(raw)>16384:return None
+        data=json.loads(raw)
+        if not isinstance(data,dict) or data.get('complete') is not True:return None
+        ts=data.get('time');started=data.get('started');counts=data.get('counts')
+        keys={'exec','open','read','write','unlink','rename'}
+        if type(ts) is not int or type(started) is not int or not started<=ts<=now or now-ts>45:return None
+        if not isinstance(counts,dict) or set(counts)!=keys or any(type(v) is not int or v<0 for v in counts.values()):return None
+        return {'time':ts,'started':started,'complete':True,'counts':counts}
+    except (OSError,ValueError,TypeError):return None
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--db',required=True,type=Path)
     p.add_argument('--state',required=True,type=Path)
     p.add_argument('--group',type=Path,default=Path('/sys/fs/cgroup/system.slice/brc-managed-agent.service'))
+    p.add_argument('--publish',type=Path)
+    p.add_argument('--kernel',type=Path,default=Path('/var/lib/brc-operation-events/last.json'))
     a=p.parse_args();now=int(time.time())
     old={}
     try:old=json.loads(a.state.read_text())
@@ -63,6 +97,10 @@ def main():
         result=sample(a.db,a.group,Path('/proc'),now)
     except (OSError,sqlite3.Error,ValueError) as exc:
         result={'time':now,'complete':False,'error':type(exc).__name__}
+    result['kernel']=kernel_snapshot(a.kernel,now)
+    if a.publish:
+        try:publish(a.publish,result)
+        except OSError:result['publish_error']=True;result['complete']=False
     atomic(a.state,result)
     if not result['complete']:
         print('operation observation incomplete',result.get('error','process sample incomplete'))
