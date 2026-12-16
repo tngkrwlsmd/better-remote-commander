@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """Run verified relay/agent retention and refresh the private backup catalogue."""
 import argparse
 import contextlib
@@ -62,8 +62,11 @@ def main():
                   net_bytes=after["available"]-before,time=int(time.time()))
     g.atomic_json(Path("/var/lib/brc-storage-guard/maintenance-last.json"),report)
     ok=all(v.get("ok",True) for v in report.values() if isinstance(v,dict))
+    if not ok:
+        g.atomic_json(Path("/var/lib/brc-storage-guard/maintenance-last-failure.json"),report)
     print(json.dumps({"healthy":ok and after["percent"]<80 and after["available"]>=10_000_000_000,
-                      "disk_available_bytes":after["available"],"disk_used_percent":after["percent"]}))
+                      "disk_available_bytes":after["available"],"disk_used_percent":after["percent"],
+                      "failed_steps":sorted(k for k,v in report.items() if isinstance(v,dict) and not v.get("ok",True))}))
     return 0 if ok else 1
 
 if __name__=="__main__":
