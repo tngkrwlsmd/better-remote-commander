@@ -200,22 +200,25 @@ int main(int argc,char **argv){
  if(argc!=12||getuid()!=0||geteuid()!=0)return 2;
  uint64_t control,worker,gid;
  if(number(argv[6],&control)||number(argv[7],&worker)||number(argv[8],&gid)||
-    control>=UINT32_MAX||worker>=UINT32_MAX||gid>=UINT32_MAX||control==worker||
-    !trusted(argv[1],1,0)||!trusted(argv[2],0,0)||!trusted(argv[3],1,1)||
-    !trusted(argv[4],1,1)||!trusted(argv[5],1,0)||!trusted(argv[9],0,0)||
-    argv[10][0]!='/'||!trusted(argv[11],0,0))return 2;
+    control>=UINT32_MAX||worker>=UINT32_MAX||gid>=UINT32_MAX||control==worker||argv[10][0]!='/')return 2;
+ const unsigned indices[]={1,2,3,4,5,9,11},dirs[]={1,0,1,1,1,0,0},privacy[]={0,0,1,1,0,0,0};
+ for(unsigned i=0;i<sizeof(indices)/sizeof(*indices);i++){
+  if(!trusted(argv[indices[i]],dirs[i],privacy[i])){
+   fprintf(stderr,"broker rejected untrusted configured path slot %u\n",indices[i]);return 2;
+  }
+ }
  struct broker b={argv[2],argv[3],argv[4],argv[5],argv[7],argv[8],argv[9],argv[10],argv[11],(uid_t)control};
  struct sockaddr_un addr={.sun_family=AF_UNIX};
  int n=snprintf(addr.sun_path,sizeof(addr.sun_path),"%s/control.sock",argv[1]);
  if(n<0||(size_t)n>=sizeof(addr.sun_path))return 2;
  struct stat existing;
  umask(077);
- int lock=broker_lock(argv[1]);if(lock<0)return 2;
+ int lock=broker_lock(argv[1]);if(lock<0){perror("broker lifetime lock");return 2;}
  // Reject unrecognized paths or live older listeners before any recovery.
- if(remove_stale_socket(&addr,b.control)){close(lock);return 2;}
+ if(remove_stale_socket(&addr,b.control)){perror("broker socket recovery");close(lock);return 2;}
  // Recover a durable transaction and empty the dedicated scope before
  // publishing the listening socket. No new peer can race boot recovery.
- if(controller(&b,"recover",NULL,NULL,-1)){close(lock);return 2;}
+ if(controller(&b,"recover",NULL,NULL,-1)){fprintf(stderr,"broker startup recovery rejected\n");close(lock);return 2;}
  int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
  if(listener<0){close(lock);return 2;}
  if(bind(listener,(struct sockaddr*)&addr,sizeof(addr))){close(listener);close(lock);return 2;}
