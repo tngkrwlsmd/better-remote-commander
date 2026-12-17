@@ -211,7 +211,12 @@ static int status(struct brc_controller *c,uint64_t expected){
  struct brc_intent s;uint64_t actual;
  if(controller_read(c,&s)||controller_active(c,&actual))return -1;
  if(s.next||!s.active||actual!=s.active||actual!=expected)return controller_error(ESTALE);
- return controller_verify_manifest(c,actual,s.active_i,s.active_n);
+ if(controller_verify_manifest(c,actual,s.active_i,s.active_n)){
+  int e=errno;
+  if(scope_drain(c->scope_dir))return -1;
+  return controller_error(e);
+ }
+ return 0;
 }
 static int lifetime_lock(int dir){
  int fd=openat(dir,"run.lock",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);

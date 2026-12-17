@@ -154,7 +154,8 @@ static void provision_tests(void){
  struct timespec delay={.tv_nsec=20000000};
  unsigned loops=0;
  while(access("/fixture/public/link-ready",F_OK)){
-  if(++loops>500)die("hold worker readiness");nanosleep(&delay,NULL);
+  if(++loops>500)die("hold worker readiness");
+  nanosleep(&delay,NULL);
  }
  char name[256];snprintf(name,sizeof(name),"%s/link0",pins);
  int fd=bpf_obj_get(name);if(fd<0)die("open test link");
@@ -168,7 +169,8 @@ static void provision_tests(void){
  expect("missing pin fails health check",run_cli(status)==2?0:-1,1);
  expect("drain available with missing pin",run_cli(drain),1);
  int s;if(waitpid(p,&s,0)<0)die("wait drained worker");
- if(fd<0||bpf_obj_pin(fd,name))die("restore test pin");close(fd);
+ if(fd<0||bpf_obj_pin(fd,name))die("restore test pin");
+ close(fd);
  if(unlink("/fixture/public/link-ready"))die("remove readiness marker");
  expect("restored pin permits verified launch",run_cli(run),1);
  expect("remove policy before engine retirement",run_cli(remove),1);
