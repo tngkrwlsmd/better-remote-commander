@@ -96,8 +96,11 @@ export async function compileDraft(snapshot){
  * namespace writers stopped during compile + activation. This is not live
  * event tracking. Missing prior identities require explicit resolution. */
 export async function compileRefresh(snapshot,previousSnapshot,previous){
- if(!snapshot||!previousSnapshot||snapshot.revision!==previousSnapshot.revision||
-    JSON.stringify(snapshot.rules)!==JSON.stringify(previousSnapshot.rules))fail('refresh requires the same draft');
+ const canonical=s=>{
+  if(!s||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.rules)||s.rules.length>128)fail('invalid refresh draft');
+  return JSON.stringify(s.rules.map(r=>JSON.stringify([r.id,r.path,r.kind,r.identity,...['read','write','create','delete'].map(k=>r.rights[k])])).sort());
+ };
+ if(!snapshot||!previousSnapshot||snapshot.revision!==previousSnapshot.revision||canonical(snapshot)!==canonical(previousSnapshot))fail('refresh requires the same draft');
  if(!previous||typeof previous.text!=='string'||previous.text.length>8*1024*1024)fail('invalid previous plan');
  const fresh=await compileDraft(snapshot);
  const entries=text=>{
@@ -106,7 +109,7 @@ export async function compileRefresh(snapshot,previousSnapshot,previous){
   for(const row of text.trim().split('\n')){
    if(!row)continue;
    const a=row.split(' ');
-   if(a.length!==4&&a.length!==5)fail('invalid plan record');
+   if(!/^(?:I [0-9]+ [1-9][0-9]* [1-9][0-9]*|N [0-9]+ [1-9][0-9]* [1-9][0-9]* (?:[0-9a-f]{2}){1,255})$/.test(row))fail('invalid plan record');
    const mask=Number(a[3]);
    if(!Number.isInteger(mask)||mask<1||mask>63)fail('invalid plan mask');
    const key=a.slice(0,3).join(' ')+(a[0]==='N'?' '+a[4]:'');
