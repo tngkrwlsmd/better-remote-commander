@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +30,7 @@
 #define MAX_PLAN (32u*1024u*1024u)
 static volatile sig_atomic_t stopping;
 static void onstop(int signo){(void)signo;stopping=1;}
-struct broker {const char *controller,*pins,*state,*scope,*uid,*gid,*exe,*cwd,*entry;uid_t control;};
+struct broker {const char *controller,*pins,*state,*scope,*uid,*gid,*exe,*cwd,*entry,*audit;uid_t control;};
 static int number(const char *s,uint64_t *n){
  if(!s||!*s||*s<'1'||*s>'9')return -1;
  uint64_t v=0;
@@ -168,7 +169,12 @@ static void execute(const struct broker *b,const char *op,const char *id,const c
  if(!strcmp(op,"run")){
   args[6]=(char*)b->uid;args[7]=(char*)b->gid;args[8]=(char*)b->exe;args[9]=(char*)b->cwd;args[10]=(char*)b->entry;
  }
- char *env[]={"PATH=/usr/bin:/bin","LC_ALL=C",NULL};
+ char audit_env[PATH_MAX+32];char *env[]={"PATH=/usr/bin:/bin","LC_ALL=C",NULL,NULL};
+ if(b->audit){
+  int len=snprintf(audit_env,sizeof(audit_env),"BRC_NATIVE_AUDIT_DIR=%s",b->audit);
+  if(len<0||(size_t)len>=sizeof(audit_env))_exit(125);
+  env[2]=audit_env;
+ }
  execve(b->controller,args,env);_exit(126);
 }
 static int controller(const struct broker *b,const char *op,const char *id,const char *plan,int fd){
@@ -200,7 +206,7 @@ static int send_all(int sock,const void *data,size_t size){
  return 0;
 }
 static int audit_snapshot(const struct broker *b,int sock){
- int dir=open(b->state,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),lock=-1,fd=-1,rc=-1;
+ int dir=open(b->audit?b->audit:b->state,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),lock=-1,fd=-1,rc=-1;
  unsigned char *buf=NULL;size_t size=0;
  if(dir<0)goto done;
  lock=openat(dir,"access.lock",O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
@@ -272,11 +278,30 @@ static void reap(pid_t children[MAX_CHILDREN]){
   if(p==children[i]||(p<0&&errno==ECHILD))children[i]=0;
  }
 }
+/* A systemd Type=notify service becomes ready only after the kernel
+ * recovery, socket ownership and listen have succeeded. The manager's
+ * endpoint is trusted local startup configuration, never a client input. */
+static int notify_ready(void){
+ const char *name=getenv("NOTIFY_SOCKET");
+ if(!name||!*name)return 0;
+ struct sockaddr_un addr={.sun_family=AF_UNIX};
+ size_t n=strlen(name);
+ if((name[0]!='/'&&name[0]!='@')||n>=sizeof(addr.sun_path)){errno=EINVAL;return -1;}
+ memcpy(addr.sun_path,name,n+1);
+ if(name[0]=='@')addr.sun_path[0]=0;
+ int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+ if(fd<0)return -1;
+ const char message[]="READY=1\nSTATUS=Native protection broker recovered";
+ socklen_t length=(socklen_t)(offsetof(struct sockaddr_un,sun_path)+n+(name[0]=='/'?1:0));
+ ssize_t size=sendto(fd,message,sizeof(message)-1,MSG_NOSIGNAL,(struct sockaddr*)&addr,length);
+ int e=errno;close(fd);errno=e;
+ return size==(ssize_t)(sizeof(message)-1)?0:-1;
+}
 int main(int argc,char **argv){
  // socket-directory controller pins state scope control-uid worker-uid
- // worker-gid worker-executable worker-cwd worker-entry [trusted-bpf-image]
+ // worker-gid worker-executable worker-cwd worker-entry [trusted-bpf-image [audit-directory]]
  // An explicit image enables fresh provisioning, never replacement of pins.
- if((argc!=12&&argc!=13)||getuid()!=0||geteuid()!=0)return 2;
+ if((argc<12||argc>14)||getuid()!=0||geteuid()!=0)return 2;
  uint64_t control,worker,gid;
  if(number(argv[6],&control)||number(argv[7],&worker)||number(argv[8],&gid)||
     control>=UINT32_MAX||worker>=UINT32_MAX||gid>=UINT32_MAX||control==worker||argv[10][0]!='/')return 2;
@@ -286,8 +311,9 @@ int main(int argc,char **argv){
    fprintf(stderr,"broker rejected untrusted configured path slot %u\n",indices[i]);return 2;
   }
  }
- if(argc==13&&!trusted(argv[12],0,0)){fprintf(stderr,"broker rejected untrusted BPF image\n");return 2;}
- struct broker b={argv[2],argv[3],argv[4],argv[5],argv[7],argv[8],argv[9],argv[10],argv[11],(uid_t)control};
+ if(argc>=13&&!trusted(argv[12],0,0)){fprintf(stderr,"broker rejected untrusted BPF image\n");return 2;}
+ if(argc==14&&(!trusted(argv[13],1,1)||!strcmp(argv[4],argv[13]))){fprintf(stderr,"broker rejected audit directory\n");return 2;}
+ struct broker b={argv[2],argv[3],argv[4],argv[5],argv[7],argv[8],argv[9],argv[10],argv[11],argc==14?argv[13]:NULL,(uid_t)control};
  struct sockaddr_un addr={.sun_family=AF_UNIX};
  int n=snprintf(addr.sun_path,sizeof(addr.sun_path),"%s/control.sock",argv[1]);
  if(n<0||(size_t)n>=sizeof(addr.sun_path))return 2;
@@ -299,7 +325,7 @@ int main(int argc,char **argv){
  if(state_lock<0){perror("broker state lifetime lock");close(lock);return 2;}
  // Reject unrecognized paths or live older listeners before any recovery.
  if(remove_stale_socket(&addr,b.control)){perror("broker socket recovery");return 2;}
- if(argc==13){
+ if(argc>=13){
   int empty=pins_empty(b.pins);
   if(empty<0||(empty==1&&controller(&b,"provision",argv[12],NULL,-1))){
    fprintf(stderr,"broker fresh provisioning rejected\n");return 2;
@@ -317,6 +343,7 @@ int main(int argc,char **argv){
  struct stat own;if(lstat(addr.sun_path,&own)){close(listener);return 2;}
  struct sigaction sa={0};sa.sa_handler=onstop;sigemptyset(&sa.sa_mask);
  if(sigaction(SIGTERM,&sa,NULL)||sigaction(SIGINT,&sa,NULL)){close(listener);unlink(addr.sun_path);return 2;}
+ if(notify_ready()){perror("broker readiness notification");close(listener);unlink(addr.sun_path);return 2;}
  pid_t children[MAX_CHILDREN]={0};int result=0;
  while(!stopping){
   reap(children);

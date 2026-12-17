@@ -120,8 +120,11 @@ export class BrokerPolicySession{
  }
  async #activate(snapshot){
   const plan=await compileDraft(snapshot),id=generation();
+  await plan.verify();
   await this.client.command('apply',id,plan.text);
   this.#generation=id;
+  // No worker is admitted if observed directory/target/mount identity changed during staging.
+  await plan.verify();
   await this.client.command('status',id);
   this.#channel=await this.client.worker(id);
  }

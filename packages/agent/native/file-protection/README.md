@@ -1,7 +1,6 @@
 # Native file protection — isolated proof of concept
 
-This directory is development-only. No production loader or installation is provided.
-The web editor stores draft rules; it does not activate these native prototypes.
+This directory contains development native protection components. Linux has an explicit protected control mode and a managed service layout; the Windows driver is still a disposable fixture. Nothing is enabled by default.
 Neither backend is a finished security boundary.
 
 ## Linux
@@ -338,3 +337,78 @@ job checks actual DrvFS and Linux-native access from scoped Linux processes. A s
 readiness: the web-to-native controller, privileged worker isolation, complete
 Windows driver, WSL shared-file enforcement, concurrent policy activation,
 recovery and performance tests remain required.
+
+## Managed Linux service development
+
+The offline local administrator tool `linux/managed-service.py` provides a
+separate release manifest, root broker and unprivileged control service.
+The administrator must first provision dedicated control/worker accounts,
+root-owned release files and the durable parent directories. The generated
+systemd units use actual readiness notifications, not process creation:
+the broker reports readiness after pinned-map recovery and socket listen;
+the control service reports readiness after a native policy generation is
+activated. Runtime state is kept under one dedicated tmpfs /run directory
+and a dedicated root-managed cgroup, so same-boot service restarts reuse the
+verified engine while a fresh boot provisions new kernel maps. Saved v3
+rules and pairing remain in the private control home; they are never
+downgraded or copied to the worker. No service is installed by the render
+command. No credentials are written into unit files.
+
+The root-selected JSON config has version 1 and fields `release` (a sealed
+root-owned package tree containing bin/brc-broker, bin/brc-controller,
+bin/protection.bpf.o), `agent` (the package directory within that tree),
+`node` (canonical trusted Node executable), numeric `control_uid`,
+`control_gid`, `worker_uid`, `worker_gid`, and absolute dedicated paths
+`control_home`, `worker_home`, `socket_dir`, `state`, `scope`, `pins`,
+`audit_root`. The latter runtime paths must be dedicated /run, bpffs and
+unified cgroup locations. The service refuses mixed identities, writable
+release files, escaped symlinks/hardlinks, mismatched boot/image identities
+and unrecognized state. It does not modify the ordinary BRC service or
+the user's existing file ownership/ACLs. The control and worker accounts
+need explicitly authorized access to the intended shared files.
+
+Local operations: `seal --release <release>`, `--config <file> verify`,
+`--config <file> render --output <staging-directory>`, and an explicit
+same-kernel-image `--config <file> switch --candidate <new-config>`.
+The switch drains and verifies the old scope, requires systemd service
+readiness, and restores the previous verified protected configuration if
+the candidate fails. A different BPF image is refused during the same boot;
+a fresh boot and separately approved service rollout are required. The
+unit files and account/permission layout still require real systemd boot
+and update validation; the diskless guest exercises the actual managed
+broker readiness, restart, fresh engine and durable audit rather than
+claiming a physical reboot or production installation.
+
+The persistent audit directory is separate from ephemeral controller intent.
+Each boot retains current/previous logs plus 16 bounded 1 MiB archives per
+stream, with at most eight recognized boot directories (up to 288 MiB of
+log files, excluding small metadata and filesystem overhead). Unknown
+files or directories are preserved and rejected, not deleted. The existing
+central snapshot protocol still exports only the two newest access logs
+for the current boot after drain. Rotation and ring loss remain explicit
+limits; this is not a lossless remote archive.
+
+A Linux compiled generation now rechecks observed directory, root identity
+and mount snapshots after staging and before worker admission. Final owner
+unlink of an indexed protected identity, or retirement of an indexed
+directory, invalidates that generation instead of allowing possible inode
+reuse to be mistaken for a verified identity. Owner operations are not
+blocked. This remains a conservative detected-change guard, not atomic
+filesystem snapshot isolation or arbitrary live mapping revocation.
+
+The Windows fixture also intercepts selected metadata and user filesystem
+control requests on actual opened objects, including zero-data and
+compression queries on inherited protected/ordinary handles. Microsoft
+does not specify section-synchronization callbacks as a general access
+denial mechanism; the explicit restricted job/handle boundary remains
+necessary. The release acceptance script verifies a separately approved,
+Microsoft-signed catalog package and rejects the known fixture contract;
+it never signs or installs the driver. An actual production driver,
+Microsoft Hardware Developer Program submission, registered minifilter
+altitude and release qualification remain necessary.
+
+The WSL workflow additionally exercises access under a distinct local
+Windows account, including ordinary NTFS access and refusal of the
+original user's WSL distribution. This is an account isolation boundary,
+not selective Windows-origin UNC enforcement. The Linux scoped worker
+remains the verified path for selective DrvFS and native Linux file access.

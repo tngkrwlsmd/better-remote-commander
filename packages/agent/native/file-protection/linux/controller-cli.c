@@ -308,7 +308,7 @@ static int supervise_worker(struct brc_controller *c,int state,int scope,int sco
 int main(int argc,char **argv){
  if(getuid()!=0||geteuid()!=0||argc<5){fprintf(stderr,"root-local controller only\n");return 2;}
  const char *op=argv[1],*pins=argv[2];
- int state=-1,scope=-1,pin_dir=-1,scopes=-1,rules=-1,names=-1,events=-1,losses=-1,scratch=-1,runlock=-1,held=0,result=2;
+ int state=-1,audit_dir=-1,scope=-1,pin_dir=-1,scopes=-1,rules=-1,names=-1,events=-1,losses=-1,scratch=-1,runlock=-1,held=0,result=2;
  struct access_collector access_audit={.lock=-1};
  uint64_t id=0;
  int audited=0;
@@ -318,12 +318,15 @@ int main(int argc,char **argv){
  state=root_dir(argv[3],0,1);
  scope=root_dir(argv[4],CGROUP2_SUPER_MAGIC,0);
  if(state<0||scope<0)goto done;
+ const char *audit_path=getenv("BRC_NATIVE_AUDIT_DIR");
+ audit_dir=audit_path?root_dir(audit_path,0,1):dup(state);
+ if(audit_dir<0&&strcmp(op,"drain")&&strcmp(op,"recover"))goto done;
  // Safety operations remain available if the audit storage has failed.
  if(audit_op(op)&&strcmp(op,"status")){
   if(argc>=6&&(!strcmp(op,"apply")||!strcmp(op,"remove")||!strcmp(op,"run"))){
    uint64_t candidate=0;if(!parse_id(argv[5],&candidate))id=candidate;
   }
-  if(audit_append(state,op,"start",id,0,0)){
+  if(audit_append(audit_dir,op,"start",id,0,0)){
    if(strcmp(op,"drain")&&strcmp(op,"recover"))goto done;
    fprintf(stderr,"audit unavailable; safety operation continues\n");
   }else audited=1;
@@ -392,10 +395,10 @@ int main(int argc,char **argv){
   pid_t child;int st;
   struct sigaction sa={0};sa.sa_handler=stop_signal;sigemptyset(&sa.sa_mask);
   if(sigaction(SIGTERM,&sa,NULL)||sigaction(SIGINT,&sa,NULL))goto done;
-  if(access_init(&access_audit,state,events,losses)||worker_launch(&c,id,&spec,&child))goto done;
+  if(access_init(&access_audit,audit_dir,events,losses)||worker_launch(&c,id,&spec,&child))goto done;
   controller_close(&c);held=0;
   int monitored;
-  if(audit_append(state,op,"admitted",id,0,0))monitored=-1;
+  if(audit_append(audit_dir,op,"admitted",id,0,0))monitored=-1;
   else monitored=supervise_worker(&c,state,scope,scopes,rules,names,pins,ids,held_links,id,child,&st,&access_audit);
   int health_errno=errno;
   // run.lock prevents another launch while draining, even if the
@@ -406,7 +409,7 @@ int main(int argc,char **argv){
   if(monitored){
    if(drained)kill(child,SIGKILL);
    while(waitpid(child,&st,0)<0&&errno==EINTR){}
-   (void)audit_append(state,op,"health-failure",id,2,health_errno);
+   (void)audit_append(audit_dir,op,"health-failure",id,2,health_errno);
    fprintf(stderr,"worker health supervision failed: %s\n",strerror(health_errno));
    errno=drained?drain_errno:health_errno;goto done;
   }
@@ -418,7 +421,7 @@ int main(int argc,char **argv){
 done:;
  int operation_errno=result==2?errno:0;
  if(state>=0&&audit_op(op)&&(audited||result==2||!strcmp(op,"drain")||!strcmp(op,"recover"))){
-  if(audit_append(state,op,"end",id,result,operation_errno)){
+  if(audit_append(audit_dir,op,"end",id,result,operation_errno)){
    fprintf(stderr,"control audit record failed: %s\n",strerror(errno));
    if(result==0&&strcmp(op,"drain")&&strcmp(op,"recover")){result=2;operation_errno=EIO;}
   }
@@ -431,7 +434,7 @@ done:;
  // all descendants have drained, even if a pin is accidentally removed.
  for(unsigned i=0;i<BRC_LINK_COUNT;i++)if(held_links[i]>=0)close(held_links[i]);
  access_close(&access_audit);
- int fds[]={runlock,scratch,losses,events,names,rules,scopes,scope,state,pin_dir};
+ int fds[]={runlock,scratch,losses,events,names,rules,scopes,scope,audit_dir,state,pin_dir};
  for(unsigned i=0;i<sizeof(fds)/sizeof(*fds);i++)if(fds[i]>=0)close(fds[i]);
  return result;
 }

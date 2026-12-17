@@ -1,6 +1,7 @@
 /* Real file I/O test against the loaded CI-only minifilter. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winioctl.h>
 #include <stdio.h>
 #include <wchar.h>
 #include "file-identity.h"
@@ -332,6 +333,16 @@ int wmain(int argc,WCHAR **argv){
   check("inherited protected asynchronous write denied",handle_io(h[2],TRUE,TRUE)==ERROR_ACCESS_DENIED);
   check("inherited ordinary asynchronous read allowed",handle_io(h[3],FALSE,TRUE)==0);
   check("inherited ordinary asynchronous write allowed",handle_io(h[3],TRUE,TRUE)==0);
+  FILE_ZERO_DATA_INFORMATION zero={0};zero.BeyondFinalZero.QuadPart=1;
+  DWORD bytes=0;USHORT compression=0;
+  check("inherited protected FSCTL zero-data denied",
+    !DeviceIoControl(h[0],FSCTL_SET_ZERO_DATA,&zero,sizeof(zero),NULL,0,&bytes,NULL)&&GetLastError()==ERROR_ACCESS_DENIED);
+  check("inherited protected FSCTL query denied",
+    !DeviceIoControl(h[0],FSCTL_GET_COMPRESSION,NULL,0,&compression,sizeof(compression),&bytes,NULL)&&GetLastError()==ERROR_ACCESS_DENIED);
+  check("inherited ordinary FSCTL query allowed",
+    DeviceIoControl(h[1],FSCTL_GET_COMPRESSION,NULL,0,&compression,sizeof(compression),&bytes,NULL));
+  check("inherited ordinary FSCTL zero-data allowed",
+    DeviceIoControl(h[1],FSCTL_SET_ZERO_DATA,&zero,sizeof(zero),NULL,0,&bytes,NULL));
   for(unsigned i=0;i<4;i++)CloseHandle(h[i]);
  }
  printf("BRC_WINDOWS_KERNEL_FIXTURE_%s %d/%d\n",fail?"FAIL":"PASS",count-fail,count);

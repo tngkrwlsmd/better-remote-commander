@@ -48,6 +48,7 @@ try{
  'BRC_WSL2_BIDIRECTIONAL_DATA_PATH_PASS'
  Invoke-Wsl 'native-kernel-enforcement' ($prefix+@('/bin/sh',"$src/test-native.sh",$src,"$win/public.txt","$win/private.txt","$linux/public.txt","$linux/private.txt")) 480 | Write-Host
  Invoke-HostFiles 'VerifyOwner' $unc | Write-Host
+ Invoke-BrcChecked -Stage 'windows-distinct-account-boundary' -Executable $pwsh -Arguments @('-NoProfile','-NonInteractive','-File',(Join-Path $PSScriptRoot 'test-windows-account.ps1'),'-Unc',$unc) -TimeoutSeconds 120 | Write-Host
 }finally{
  # An import can be interrupted after registering the distro but before
  # returning. Attempt cleanup for that exact unique name even on failure.

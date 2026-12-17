@@ -4,6 +4,7 @@
  * race safety, paging attribution, or a production policy resolver. */
 #include "kernel-scope.h"
 #include "nt-event.h"
+
 static PFLT_FILTER Filter;
 static WCHAR RootBuffer[1024];
 static UNICODE_STRING Root;
@@ -303,7 +304,9 @@ static FLT_PREOP_CALLBACK_STATUS pre_set_information(PFLT_CALLBACK_DATA data,PCF
   switch(cls){
    case FileBasicInformation:case FileEndOfFileInformation:case FileAllocationInformation:
    case FileValidDataLengthInformation:case FileShortNameInformation:bits=BRC_WRITE;break;
-   default:return FLT_PREOP_SUCCESS_NO_CALLBACK; /* uncovered classes are NOT certified */
+   case FilePositionInformation:case FileModeInformation:case FileIoPriorityHintInformation:
+   case FileCompletionInformation:case FileReplaceCompletionInformation:return FLT_PREOP_SUCCESS_NO_CALLBACK;
+   default:bits=BRC_ALL;break; /* unknown user mutation on protected objects fails closed */
   }
  }
  PFLT_FILE_NAME_INFORMATION src=NULL;
@@ -351,6 +354,42 @@ static FLT_PREOP_CALLBACK_STATUS pre_set_information(PFLT_CALLBACK_DATA data,PCF
  }
  return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
+/* Actual metadata and filesystem-control I/O on already-opened handles.
+ * A handle opened before admission must not bypass a later scoped policy.
+ * Never block an unscoped owner or kernel maintenance operation. Unknown
+ * user FSCTLs on selected objects are conservatively classified as all
+ * rights; this is not a claim of arbitrary paging attribution.
+ */
+static FLT_PREOP_CALLBACK_STATUS pre_metadata(PFLT_CALLBACK_DATA data,PCFLT_RELATED_OBJECTS objects,PVOID *context){
+ UNREFERENCED_PARAMETER(context);
+ BRC_REQUEST_SCOPE scope=BrcGetRequestScope(data);
+ if(scope==BrcRequestOrdinary)return FLT_PREOP_SUCCESS_NO_CALLBACK;
+ if(scope!=BrcRequestWorker)return deny(data);
+ PFLT_IO_PARAMETER_BLOCK io=data->Iopb;
+ ULONG bits=BRC_WRITE;
+ if(io->MajorFunction==IRP_MJ_FILE_SYSTEM_CONTROL){
+  if(io->MinorFunction!=IRP_MN_USER_FS_REQUEST)return FLT_PREOP_SUCCESS_NO_CALLBACK;
+  switch(io->Parameters.FileSystemControl.Common.FsControlCode){
+   case FSCTL_GET_COMPRESSION:case FSCTL_GET_REPARSE_POINT:
+   case FSCTL_QUERY_ALLOCATED_RANGES:bits=BRC_READ;break;
+   case FSCTL_SET_ZERO_DATA:case FSCTL_SET_SPARSE:case FSCTL_SET_COMPRESSION:
+   case FSCTL_SET_REPARSE_POINT:case FSCTL_DELETE_REPARSE_POINT:bits=BRC_WRITE;break;
+   default:bits=BRC_ALL;break;
+  }
+ }
+ PFLT_FILE_NAME_INFORMATION info=NULL;
+ NTSTATUS s=FltGetFileNameInformation(data,FLT_FILE_NAME_NORMALIZED|FLT_FILE_NAME_QUERY_DEFAULT,&info);
+ if(!NT_SUCCESS(s))return deny(data);
+ int directory=0;ULONG mask=path_mask(&info->Name,&directory);
+ BOOLEAN volume=fixture_volume(&info->Name);
+ FltReleaseFileNameInformation(info);
+ if(volume){
+  FILE_ID_INFORMATION id={0};
+  if(!NT_SUCCESS(BrcQueryOpenedFileId(objects,&id)))return deny(data);
+  mask|=identity_mask(&id);
+ }
+ return (mask&bits)?deny(data):FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
 static NTSTATUS instance_setup(PCFLT_RELATED_OBJECTS objects,FLT_INSTANCE_SETUP_FLAGS flags,DEVICE_TYPE device,FLT_FILESYSTEM_TYPE fs){
  UNREFERENCED_PARAMETER(objects);UNREFERENCED_PARAMETER(flags);UNREFERENCED_PARAMETER(device);
  return fs==FLT_FSTYPE_NTFS?STATUS_SUCCESS:STATUS_FLT_DO_NOT_ATTACH;
@@ -366,6 +405,9 @@ static const FLT_OPERATION_REGISTRATION Operations[]={
  {IRP_MJ_READ,FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO,pre_read_write,NULL},
  {IRP_MJ_WRITE,FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO,pre_read_write,NULL},
  {IRP_MJ_SET_INFORMATION,0,pre_set_information,NULL},
+ {IRP_MJ_SET_SECURITY,0,pre_metadata,NULL},
+ {IRP_MJ_SET_EA,0,pre_metadata,NULL},
+ {IRP_MJ_FILE_SYSTEM_CONTROL,0,pre_metadata,NULL},
  {IRP_MJ_OPERATION_END}
 };
 static const FLT_CONTEXT_REGISTRATION Contexts[]={

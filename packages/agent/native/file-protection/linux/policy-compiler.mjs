@@ -26,7 +26,7 @@ export async function compileDraft(snapshot){
  if(process.platform!=='linux')fail('requires Linux');
  if(!snapshot||!Array.isArray(snapshot.rules)||snapshot.rules.length>128)fail('invalid snapshot');
  const topology=await readMountTopology();
- const inodes=new Map(),names=new Map(),directories=new Map();
+ const inodes=new Map(),names=new Map(),directories=new Map(),targets=new Map();
  const remember=(p,s)=>{const stamp=directoryStamp(s),previous=directories.get(p);if(previous!==undefined&&previous!==stamp)fail('directory changed during compilation');directories.set(p,stamp);};
  let visited=0;
  const insert=(map,key,mask)=>{
@@ -49,6 +49,7 @@ export async function compileDraft(snapshot){
   if(await fs.realpath(p)!==p)fail('path identity changed');
   const s=await checked(p);
   if(identity(s)!==rule.identity||s.isDirectory()!==(kind==='folder'))fail('target identity changed');
+  targets.set(p,rule.identity);
   const flags=mask|(kind==='folder'?FOLDER:0);
   inode(s,flags);
   const parent=await checked(path.dirname(p));
@@ -100,25 +101,31 @@ export async function compileDraft(snapshot){
   }
   if(identity(await checked(p))!==rule.identity)fail('identity changed during compilation');
  }
- // Recheck all observed directories after the scan. This detects observed
- // namespace mutations, not atomic snapshot isolation or post-apply changes.
- const entries=[...directories];
- for(let i=0;i<entries.length;i+=SCAN_BATCH){
-  const batch=entries.slice(i,i+SCAN_BATCH);
-  const results=await Promise.allSettled(batch.map(async ([p,stamp])=>{
-   const s=await checked(p);
-   if(!s.isDirectory()||directoryStamp(s)!==stamp)fail('directory changed during compilation');
-  }));
-  const error=results.find(r=>r.status==='rejected');if(error)throw error.reason;
- }
- // Detect same-device bind mounts and topology changes observed during compilation.
- // This is a snapshot guard, not continuous namespace monitoring.
- if((await readMountTopology()).raw!==topology.raw)fail('mount topology changed during compilation');
+ // Retain a bounded validation barrier for the controller. It can recheck
+ // the same observed identities after staging but before a worker is admitted.
+ const verify=async()=>{
+  // Recheck all observed directories after the scan. This detects observed
+  // namespace mutations, not atomic snapshot isolation or post-apply changes.
+  const entries=[...directories];
+  for(let i=0;i<entries.length;i+=SCAN_BATCH){
+   const batch=entries.slice(i,i+SCAN_BATCH);
+   const results=await Promise.allSettled(batch.map(async ([p,stamp])=>{
+    const s=await checked(p);
+    if(!s.isDirectory()||directoryStamp(s)!==stamp)fail('directory changed during compilation');
+   }));
+   const error=results.find(r=>r.status==='rejected');if(error)throw error.reason;
+  }
+  // Detect same-device bind mounts and topology changes observed during compilation.
+  // This is a snapshot guard, not continuous namespace monitoring.
+  if((await readMountTopology()).raw!==topology.raw)fail('mount topology changed during compilation');
+  for(const [p,id] of targets)if(identity(await checked(p))!==id||await fs.realpath(p)!==p)fail('target changed after compilation');
+ };
+ await verify();
  const lines=[];
  for(const [key,mask] of [...inodes].sort())lines.push('I '+key+' '+mask);
  for(const [key,mask] of [...names].sort()){
   const [dev,ino,name]=key.split(' ');
   lines.push('N '+dev+' '+ino+' '+mask+' '+name);
  }
- return {text:lines.join('\n')+'\n',inodes:inodes.size,names:names.size};
+ return {text:lines.join('\n')+'\n',inodes:inodes.size,names:names.size,verify};
 }

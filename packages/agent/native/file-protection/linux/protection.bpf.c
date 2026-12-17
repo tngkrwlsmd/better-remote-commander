@@ -26,7 +26,7 @@ typedef unsigned long long u64;
 #include "access-event.h"
 
 struct super_block {u32 s_dev;} CORE;
-struct inode {unsigned long i_ino;struct super_block *i_sb;u16 i_mode;} CORE;
+struct inode {unsigned long i_ino;struct super_block *i_sb;u16 i_mode;u32 i_nlink;} CORE;
 struct qstr {const unsigned char *name;u32 len;} CORE;
 struct dentry {struct inode *d_inode;struct dentry *d_parent;struct qstr d_name;} CORE;
 struct path {struct dentry *dentry;} CORE;
@@ -194,6 +194,31 @@ static AI void track_move(struct dentry *source,struct dentry *target){
  struct move_context ctx={.source=source,.target=target};
  (void)for_each(&scopes,track_one,&ctx,0);
 }
+/* Final owner unlink of a known protected identity can permit inode
+ * reuse. Do not allow stale inode rights to masquerade as verified identity.
+ * The VFS callback precedes the mutation; even a later failed mutation may
+ * conservatively suspend the generation. The ordinary owner's operation
+ * is never refused. Existing mapped pages are not revoked in-place. */
+struct retire_context {struct dentry *d;};
+static __attribute__((noinline)) long track_retire(void *map,u64 *scope,u64 *generation,struct retire_context *ctx){
+ (void)map;(void)scope;struct dentry *d=ctx->d;
+ u64 gen=*generation;if(!gen||gen==~0ull||!d)return 0;
+ struct object_key health={.scope=gen,.reserved=2};
+ u32 *valid=lookup(&rules,&health);
+ if(!valid||*valid)return 0;
+ struct inode *inode=0;u32 nlink=0,mask=0;u16 mode=0;
+ if(GET(inode,d,d_inode)||!inode||GET(mode,inode,i_mode)||GET(nlink,inode,i_nlink)||
+    object_flags(gen,inode,&mask))goto uncertain;
+ if(!mask)return 0;
+ if((mode&0170000)==0040000||(nlink<=1&&(mask&(R|W|D|FOLDER|ANCESTOR))))goto uncertain;
+ return 0;
+uncertain:{
+ u32 failed=1;(void)update(&rules,&health,&failed,2);return 0;
+ }
+}
+static AI void owner_retire(struct dentry *d){
+ if(!scope_id()){struct retire_context ctx={.d=d};(void)for_each(&scopes,track_retire,&ctx,0);}
+}
 static AI int file_check(struct file *f,u32 bits,int creation_write,u32 op){
  u64 scope=scope_id();struct dentry *d=0;u32 mode=0;
  if(!scope||!bits)return 0;
@@ -240,10 +265,14 @@ SEC("lsm/inode_symlink") int brc_inode_symlink(u64 *ctx){
  int ret=(int)ctx[3];return ret?ret:checked(scope_id(),(void *)ctx[1],C,0,1,BRC_AUDIT_SYMLINK);
 }
 SEC("lsm/inode_unlink") int brc_inode_unlink(u64 *ctx){
- int ret=(int)ctx[2];return ret?ret:checked(scope_id(),(void *)ctx[1],D,1,0,BRC_AUDIT_UNLINK);
+ int ret=(int)ctx[2];if(ret)return ret;
+ ret=checked(scope_id(),(void *)ctx[1],D,1,0,BRC_AUDIT_UNLINK);
+ if(!ret)owner_retire((void *)ctx[1]);return ret;
 }
 SEC("lsm/inode_rmdir") int brc_inode_rmdir(u64 *ctx){
- int ret=(int)ctx[2];return ret?ret:checked(scope_id(),(void *)ctx[1],D,1,0,BRC_AUDIT_RMDIR);
+ int ret=(int)ctx[2];if(ret)return ret;
+ ret=checked(scope_id(),(void *)ctx[1],D,1,0,BRC_AUDIT_RMDIR);
+ if(!ret)owner_retire((void *)ctx[1]);return ret;
 }
 SEC("lsm/inode_rename") int brc_inode_rename(u64 *ctx){
  int ret=(int)ctx[4];if(ret)return ret;
@@ -255,6 +284,7 @@ SEC("lsm/inode_rename") int brc_inode_rename(u64 *ctx){
   // security_inode_rename invokes this hook in both directions for exchange.
   if(checked(scope,dst,existing?(W|D):C,1,!existing,BRC_AUDIT_RENAME_TARGET))return -EACCES;
  }
+ if(!scope&&!GET(existing,dst,d_inode)&&existing)owner_retire(dst);
  track_move(src,dst);return 0;
 }
 SEC("lsm/inode_link") int brc_inode_link(u64 *ctx){

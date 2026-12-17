@@ -6,12 +6,14 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #define BRC_AUDIT_LIMIT (1024*1024)
+#define BRC_AUDIT_ARCHIVES 16
 static inline int audit_error(int e){errno=e;return -1;}
 static inline int audit_name(const char *name){
  return !strcmp(name,"audit.log")||!strcmp(name,"audit.old")||!strcmp(name,"audit.lock")||
@@ -34,6 +36,30 @@ static inline int audit_open(int dir,const char *name){
  struct stat s;
  if(fstat(fd,&s)||!audit_stat_valid(&s)){close(fd);return audit_error(EPERM);}
  return fd;
+}
+/* For the dedicated persistent audit directory only, retain 16 more
+ * bounded segments per stream. The newest old segment remains in the
+ * existing snapshot protocol. Unknown files are never touched.
+ * Every retained file is validated before any rename. Rotation is bounded,
+ * not a promise of lossless logging after crashes or capacity exhaustion. */
+static inline int audit_rotate(int dir,const char *current,const char *old,const char *prefix){
+ if(audit_validate(dir,current,0)||audit_validate(dir,old,1))return -1;
+ if(getenv("BRC_NATIVE_AUDIT_DIR")){
+  char names[BRC_AUDIT_ARCHIVES][32];
+  for(unsigned i=0;i<BRC_AUDIT_ARCHIVES;i++){
+   int n=snprintf(names[i],sizeof(names[i]),"%s.%02u",prefix,i+1);
+   if(n<0||(size_t)n>=sizeof(names[i])||audit_validate(dir,names[i],1))return -1;
+  }
+  struct stat s;
+  if(!fstatat(dir,old,&s,AT_SYMLINK_NOFOLLOW)){
+   for(unsigned i=BRC_AUDIT_ARCHIVES-1;i>0;i--){
+    if(renameat(dir,names[i-1],dir,names[i])&&errno!=ENOENT)return -1;
+   }
+   if(renameat(dir,old,dir,names[0])||fsync(dir))return -1;
+  }else if(errno!=ENOENT)return -1;
+ }
+ if(renameat(dir,current,dir,old)||fsync(dir))return -1;
+ return 0;
 }
 static inline int audit_op(const char *op){
  return !strcmp(op,"provision")||!strcmp(op,"retire")||!strcmp(op,"apply")||
@@ -62,7 +88,7 @@ static inline int audit_append(int dir,const char *op,const char *phase,uint64_t
  struct stat s;if(fstat(fd,&s))goto done;
  if(s.st_size+n>BRC_AUDIT_LIMIT){
   if(close(fd)){fd=-1;goto done;}fd=-1;
-  if(renameat(dir,"audit.log",dir,"audit.old")||fsync(dir))goto done;
+  if(audit_rotate(dir,"audit.log","audit.old","audit"))goto done;
   fd=audit_open(dir,"audit.log");if(fd<0)goto done;
  }
  ssize_t written;

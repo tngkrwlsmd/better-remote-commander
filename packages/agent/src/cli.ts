@@ -183,8 +183,8 @@ if (!creds) {
 
 let native:Awaited<ReturnType<typeof import('./runtime/native-protection.js').startNativeProtection>>|undefined;
 if(nativeOption){
-  try{const {startNativeProtection}=await import('./runtime/native-protection.js');native=await startNativeProtection(nativeSocket!);}
-  catch{console.error('Native protection startup failed. No remote tool connection was opened.');await activity.close();process.exit(2);}
+  try{const {startNativeProtection,notifyNativeServiceReady}=await import('./runtime/native-protection.js');native=await startNativeProtection(nativeSocket!);await notifyNativeServiceReady();}
+  catch{console.error('Native protection startup failed. No remote tool connection was opened.');try{await native?.close();}catch{/* fail closed */}await activity.close();process.exit(2);}
 }else{const {registerInstaller}=await import('./plugins/installer.js');registerInstaller();}
 const pluginsOff = !!native || flag('no-plugins') || (process.env.BRC_PLUGINS ?? '').toLowerCase() === 'none';
 setCurrentClient({ name: 'brc-agent', version: AGENT_VERSION });

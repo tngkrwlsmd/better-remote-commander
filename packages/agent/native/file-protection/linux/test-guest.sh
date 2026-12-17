@@ -64,6 +64,10 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  cp "$here/policy-compiler.mjs" "$root/policy-compiler.mjs"
  cp "$here/mount-boundaries.mjs" "$root/mount-boundaries.mjs"
  cp "$here/mount-boundary-guest.mjs" "$root/brc-mount-boundary-test.mjs"
+ mkdir -p "$root/brc/bin"
+ cp "$root/brc-controller" "$root/brc-broker" "$root/protection.bpf.o" "$root/brc/bin/"
+ cp "$here/managed-service.py" "$root/brc-managed-service.py"
+ cp "$here/managed-service-guest.py" "$root/brc-managed-service-guest.py"
  mem=4096
 fi
 (cd "$root" && find . -print0 | cpio --null -o -H newc --owner=0:0 --quiet | gzip -1 > "$scratch/initramfs.gz")
@@ -111,6 +115,10 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_BROKER_FRESH_PROVISION_PASS' "$scratch/guest.log"
  grep -q 'BRC_PRIVILEGED_BROKER_PEER_AND_CLEANUP_PASS' "$scratch/guest.log"
  grep -q 'BRC_BROKER_CRASH_RESTART_PASS' "$scratch/guest.log"
+ grep -q 'BRC_MANAGED_SERVICE_READY_RESTART_AUDIT_PASS' "$scratch/guest.log"
+ grep -q 'BRC_MANAGED_AUDIT_ARCHIVE_PASS' "$scratch/guest.log"
+ grep -q 'BRC_MANAGED_FRESH_ENGINE_PERSISTENCE_PASS' "$scratch/guest.log"
+ grep -q 'BRC_OWNER_IDENTITY_RETIREMENT_PASS' "$scratch/guest.log"
  grep -q 'BRC_BULK_100K_GENERATION_AND_CONCURRENCY_PASS' "$scratch/guest.log"
  grep -q 'BRC_WORKER_PRIVATE_MOUNT_NAMESPACE_PASS' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_WORKER_LAUNCH_COMPLETE' "$scratch/guest.log"

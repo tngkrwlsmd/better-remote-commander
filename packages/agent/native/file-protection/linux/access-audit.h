@@ -25,7 +25,7 @@ static int access_flush(struct access_collector *c){
  if(fstat(fd,&s)||s.st_size%(off_t)sizeof(c->batch[0]))goto done;
  if((uint64_t)s.st_size+bytes>BRC_AUDIT_LIMIT){
   if(close(fd)){fd=-1;goto done;}fd=-1;
-  if(renameat(c->dir,"access.log",c->dir,"access.old")||fsync(c->dir))goto done;
+  if(audit_rotate(c->dir,"access.log","access.old","access"))goto done;
   fd=audit_open(c->dir,"access.log");if(fd<0)goto done;
  }
  const unsigned char *p=(const unsigned char *)c->batch;

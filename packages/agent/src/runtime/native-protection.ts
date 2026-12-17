@@ -127,3 +127,16 @@ export async function startNativeProtection(socket:string,root=homeDir()){
   throw e;
  }
 }
+
+/** Only the locally installed systemd control unit supplies this endpoint.
+ * The worker's environment cannot inherit it. Report activation after the
+ * native generation is verified, not merely after the process starts. */
+export async function notifyNativeServiceReady(){
+ if(!process.env.NOTIFY_SOCKET)return;
+ const executable=await fs.realpath('/usr/bin/systemd-notify');
+ await trustedAncestors(path.dirname(executable),0);
+ const st=await fs.lstat(executable);
+ if(!st.isFile()||st.uid!==0||(st.mode&0o022))throw unavailable();
+ const result=spawnSync(executable,['--ready','--status=Native file protection activated'],{stdio:'ignore',timeout:5000});
+ if(result.error||result.status!==0)throw unavailable();
+}

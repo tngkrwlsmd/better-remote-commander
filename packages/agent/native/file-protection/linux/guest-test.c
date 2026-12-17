@@ -1229,6 +1229,12 @@ static int guest(void){
  if(scope_populated(scope_dir)!=0)die("recovery scope populated");
  provision_tests();
  broker_tests();
+ if(access("/brc-managed-service-guest.py",F_OK)==0){
+  make_dir("/run");
+  if(mount("tmpfs","/run","tmpfs",0,"mode=0755")&&errno!=EBUSY)die("managed service runtime mount");
+  expect("managed service actual fresh engine and persistent audit",run_external("/usr/bin/python3","/brc-managed-service-guest.py",NULL),1);
+  if(umount("/run"))die("managed service runtime cleanup");
+ }
  if(access("/brc-live-control-test.mjs",F_OK)==0)expect("live web policy changes through independent controller and persistent worker",run_external("/usr/bin/node","/brc-live-control-test.mjs",NULL),1);
  rule(recovered,scope,"/fixture/revoke/a",W|D);
  expect("recovered controller can apply policy after drain",access_worker(scope_dir,0),1);
