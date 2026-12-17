@@ -138,7 +138,9 @@ rejects an unauthorized peer and malformed operations, and tests shutdown and
 cleanup. The reusable broker session now connects the actual relay and web policy editor
 from a non-root control process to the separate protected worker, with persisted
 policy recovery after session restart, serialized mutation, and closed admission
-on shutdown. The guest verifies this full path. This is still not the installed
+on shutdown. The guest verifies this full path. The broker-connected relay also runs a five-minute bounded endurance test with
+repeated web policy generation changes, paired allowed/denied reads, idle
+periods, integrity checks, and normal shutdown. This is still not the installed
 agent or boot service. The broker serializes its entire lifetime with a root-owned
 lock held across controller requests, rejects a second instance, checks trusted
 path ancestry, and recovers the dedicated scope before opening its socket. A
@@ -226,7 +228,11 @@ worker launcher creates a restricted LUA token, uses an explicit handle list
 and environment, and assigns a suspended child to a kill-on-close job before
 resuming it. The kernel fixture exercises ordinary mapped-file access, denial
 of a protected open, non-inheritance of a protected file and section handle,
-and draining a live descendant. Object Manager callbacks now remove documented mutating process/thread
+and draining a live descendant. Additional restricted-worker tests verify
+read-only section/view access, denial of writable sections/views from read-only
+handles, and ordinary dirty-page flush and subsequent file readback. They do
+not imply that the filter can attribute arbitrary system paging requests.
+Object Manager callbacks now remove documented mutating process/thread
 handle rights when a scoped worker targets the enrolled trusted launcher,
 including attempts to acquire duplicate-handle rights. The kernel fixture
 checks ordinary query/self-duplication and denial of launcher-handle

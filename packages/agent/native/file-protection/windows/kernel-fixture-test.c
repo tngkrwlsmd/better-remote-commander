@@ -86,6 +86,35 @@ static int restricted_worker(WCHAR **argv){
  check("ordinary file memory mapping allowed",view!=NULL);
  if(view)UnmapViewOfFile(view);
  if(map)CloseHandle(map);if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);
+ // Read-only opens must not be upgraded to writable sections or views.
+ join(p,argv[2],L"readonly\\old.txt");
+ h=CreateFileW(p,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,0,NULL);
+ map=h!=INVALID_HANDLE_VALUE?CreateFileMappingW(h,NULL,PAGE_READONLY,0,0,NULL):NULL;
+ view=map?MapViewOfFile(map,FILE_MAP_READ,0,0,0):NULL;
+ check("read-only policy permits mapped reads",view!=NULL);
+ if(view)UnmapViewOfFile(view);
+ view=map?MapViewOfFile(map,FILE_MAP_WRITE,0,0,0):NULL;
+ check("read-only section refuses writable view",map&&!view&&GetLastError()==ERROR_ACCESS_DENIED);
+ if(view)UnmapViewOfFile(view);
+ if(map)CloseHandle(map);
+ map=h!=INVALID_HANDLE_VALUE?CreateFileMappingW(h,NULL,PAGE_READWRITE,0,0,NULL):NULL;
+ check("read-only file handle refuses writable section",h!=INVALID_HANDLE_VALUE&&!map&&GetLastError()==ERROR_ACCESS_DENIED);
+ if(map)CloseHandle(map);
+ if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);
+ // Exercise ordinary dirty-page writeback on an independent synthetic file.
+ join(p,argv[2],L"public\\mapped-write.txt");
+ h=CreateFileW(p,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,CREATE_NEW,0,NULL);
+ DWORD n=0;char initial='a',actual=0;
+ BOOL seeded=h!=INVALID_HANDLE_VALUE&&WriteFile(h,&initial,1,&n,NULL)&&n==1;
+ map=seeded?CreateFileMappingW(h,NULL,PAGE_READWRITE,0,0,NULL):NULL;
+ view=map?MapViewOfFile(map,FILE_MAP_WRITE,0,0,0):NULL;
+ BOOL flushed=FALSE;
+ if(view){*(volatile char*)view='b';flushed=FlushViewOfFile(view,1);UnmapViewOfFile(view);}
+ if(map)CloseHandle(map);
+ BOOL persisted=flushed&&FlushFileBuffers(h)&&SetFilePointer(h,0,NULL,FILE_BEGIN)!=INVALID_SET_FILE_POINTER&&ReadFile(h,&actual,1,&n,NULL)&&n==1&&actual=='b';
+ check("ordinary mapped write and flush persists",persisted);
+ if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);
+ check("ordinary mapped file cleanup",DeleteFileW(p));
  BOOL in_job=FALSE;
  check("worker admitted to managed job",IsProcessInJob(GetCurrentProcess(),NULL,&in_job)&&in_job);
  WCHAR self[32768],cmd[32768];DWORD len=GetModuleFileNameW(NULL,self,32768);

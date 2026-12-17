@@ -125,6 +125,25 @@ try{
  const denied=await relay.hub.call(id,'run_command',{cwd:work,command:'printf bad > one',raw:true});
  assert.notEqual(denied.structuredContent?.exitCode,0);
  assert.equal(await fs.readFile(file,'utf8'),'one-fixture');
+ // Keep one real relay/control connection alive for a bounded five-minute
+ // endurance test. Repeatedly change the committed generation and exercise
+ // ordinary and denied accesses between transitions, including idle periods.
+ const started=performance.now(),duration=300000;
+ let cycles=0,reads=0;
+ while(performance.now()-started<duration){
+  const deny=cycles%2===0;
+  assert.equal((await request({action:'update',id:rule.id,read:deny?'deny':'allow',write:deny?'allow':'deny',delete:'allow'})).status,303);
+  const until=Math.min(started+duration,performance.now()+25000);
+  do{
+   await read('one',deny);await read('two',false);reads+=2;
+   assert.equal(session.ready,true);
+   await new Promise(r=>setTimeout(r,Math.min(3000,Math.max(0,until-performance.now()))));
+  }while(performance.now()<until);
+  ++cycles;
+ }
+ assert.ok(cycles>=8&&reads>=40);
+ assert.equal(await fs.readFile(file,'utf8'),'one-fixture');
+ console.log('BRC_BROKER_ENDURANCE_PASS '+JSON.stringify({elapsed_ms:Math.round(performance.now()-started),cycles,reads}));
  assert.equal((await request({action:'remove',id:rule.id})).status,303);
  await read('one',false);
  await session.close({remove:true});
