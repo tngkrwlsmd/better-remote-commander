@@ -177,7 +177,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     try { discord.notify(kind); } catch { log('warn','external security notification processing failed'); }
   };
   const rateEventAt = new Map<string, number>();
-  const limit = (kind: string, perIp: number, total: number, poll = false) => {
+  const limit = (kind: string, perIp: number, total: number, poll = false, back?:string) => {
     const budget = new RequestBudget(perIp, total);
     return (req: Request, res: Response, next: NextFunction) => {
       const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
@@ -187,6 +187,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
         rateEventAt.set(kind, now); event('rate_limit:' + kind, ip, false);
       }
       res.setHeader('Retry-After', '60');
+      if(back)return res.status(429).type('html').send(pages.layout('요청 횟수 제한','<h1>요청 횟수 제한</h1><p class="err" role="alert">요청이 너무 많습니다. 잠시 후 다시 시도하세요.</p><a class="btn secondary" href="'+pages.esc(back)+'">돌아가기</a>','narrow'));
       return res.status(429).json({ error: poll ? 'slow_down' : 'too_many_requests' });
     };
   };
@@ -798,7 +799,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.post('/admin/brc/confirm',operatorOnly,requireCsrf,(req,res)=>adminDeviceAction(req,res));
 
   registerArcOwnerRoutes({app,db:store.db,currentUser,requireLogin,requireCsrf,rateLimit:limit('arc_owner',30,120),crossSite,publicUrl:cfg.publicUrl});
-  registerInviteSignup({app,store,publicOrigin:publicUrl.origin,operatorOnly,requireCsrf,rateLimit:limit('signup',5,30),linkRateLimit:limit('signup_link',20,120),operatorRateLimit:limit('signup_operator',5,15),currentUser,audit:event});
+  registerInviteSignup({app,store,publicOrigin:publicUrl.origin,operatorOnly,requireCsrf,rateLimit:limit('signup',5,30),linkRateLimit:limit('signup_link',20,120),issueRateLimit:limit('signup_issue',30,120,false,'/admin/invite'),cancelRateLimit:limit('signup_cancel',30,120,false,'/admin/invite'),deleteRateLimit:limit('signup_history_delete',30,120,false,'/admin/invite'),currentUser,audit:event});
   /* ---------- Administrator security ---------- */
   const requireSecurityAdmin = (req: Request, res: Response, next: NextFunction) =>
     currentUser(req) === admin.id ? next() : res.status(403).type('html').send(pages.messagePage('접근 거부', '관리자 로그인이 필요합니다.', false));
@@ -1028,6 +1029,32 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.post('/auth/apikeys/revoke',requireLogin,requireCsrf,limit('apikey_revoke',20,100),revokeKey(false));
   app.get('/admin/apikeys',operatorOnly,(_req,res)=>res.set('Cache-Control','no-store').type('html').send(managedKeysPage(store.managedApiKeys(),cfg.publicUrl,true)));
   app.post('/admin/apikeys/revoke',operatorOnly,requireCsrf,limit('apikey_admin_revoke',20,100),revokeKey(true));
+
+  // Admin-only deletion of revoked API key records; revocation remains mandatory.
+  const revokedKeySelection=(input:{all?:unknown;user_id?:unknown;service?:unknown;prefix?:unknown})=>{
+    if(input.all==='yes'&&input.user_id===undefined&&input.service===undefined&&input.prefix===undefined)return {where:'revoked=1',args:[] as string[],all:true};
+    if(input.all!==undefined||typeof input.user_id!=='string'||!input.user_id||typeof input.prefix!=='string'||!input.prefix||input.prefix.length>80||(input.service!=='brc'&&input.service!=='arc'))return null;
+    return {where:'revoked=1 AND user_id=? AND service=? AND prefix=?',args:[input.user_id,input.service,input.prefix],all:false};
+  };
+  const keyDeleteResult=(res:Response,status:number,notice:string)=>res.status(status).type('html').send(pages.layout('API 키 기록 삭제','<h1>API 키 기록 삭제</h1><p role="status">'+pages.esc(notice)+'</p><a class="btn secondary" href="/admin/apikeys">돌아가기</a>','narrow'));
+  app.get('/admin/apikeys/delete',operatorOnly,(req,res)=>{
+    const selection=revokedKeySelection(req.query);
+    if(!selection)return keyDeleteResult(res,400,'삭제할 기록을 확인하세요.');
+    const n=Number(store.db.prepare('SELECT COUNT(*) n FROM api_keys WHERE '+selection.where).get(...selection.args)?.n??0);
+    if(!n)return keyDeleteResult(res,404,'삭제할 폐기 기록이 없습니다.');
+    const hidden=(name:string,value:string)=>'<input type="hidden" name="'+pages.esc(name)+'" value="'+pages.esc(value)+'">';
+    const fields=selection.all?hidden('all','yes'):hidden('user_id',selection.args[0])+hidden('service',selection.args[1])+hidden('prefix',selection.args[2]);
+    return res.type('html').send(pages.layout('API 키 기록 삭제','<h1>API 키 기록 삭제</h1><div class="panel"><p>폐기된 API 키 기록 '+n+'개를 삭제하시겠습니까? 활성 키 및 보안 감사 기록은 유지됩니다.</p><form method="post" action="/admin/apikeys/delete">'+fields+'<div class="row"><button class="secondary danger" type="submit" name="confirm" value="yes">기록 삭제</button><a class="btn secondary" href="/admin/apikeys">돌아가기</a></div></form></div>','narrow'));
+  });
+  app.post('/admin/apikeys/delete',operatorOnly,requireCsrf,limit('apikey_history_delete',30,120,false,'/admin/apikeys'),(req,res)=>{
+    if(crossSite(req))return res.sendStatus(403);
+    const selection=revokedKeySelection(req.body??{});
+    if(!selection||req.body?.confirm!=='yes')return keyDeleteResult(res,400,'삭제 확인이 필요합니다.');
+    const n=Number(store.db.prepare('DELETE FROM api_keys WHERE '+selection.where).run(...selection.args).changes);
+    if(!n)return keyDeleteResult(res,404,'삭제할 폐기 기록이 없습니다.');
+    event('api_key_history_deleted',req.ip??'',true,currentUser(req)!);
+    return res.redirect(303,'/admin/apikeys');
+  });
 
   /* ---------- agent WebSocket (device token) ---------- */
   const http = createServer(app);

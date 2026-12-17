@@ -69,6 +69,16 @@ test('reusable invite links require private admin, same-origin exchange, and con
   assert.match(confirmation,/name="csrf"/);assert.equal(r.store.db.prepare('SELECT COUNT(*) n FROM signup_invites').get().n,1);
   assert.equal((await post(b,'/admin/invite/cancel',{id,confirm:'yes'},cookie,priv)).status,403);
   assert.equal((await post(b,'/admin/invite/cancel',{csrf,id},cookie,priv)).status,400);
+  // Exhaust issuance budget; cancellation must still work and limit errors must be HTML.
+  for(let i=0;i<29;i++){
+   const issued=await post(b,'/admin/invite',{csrf},cookie,priv);
+   assert.equal(issued.status,i<9?200:409);
+   await issued.text();
+  }
+  const limited=await post(b,'/admin/invite',{csrf},cookie,priv);
+  assert.equal(limited.status,429);assert.equal(limited.headers.get('retry-after'),'60');
+  assert.match(limited.headers.get('content-type'),/text\/html/);
+  assert.match(await limited.text(),/요청 횟수 제한/);
   const cancel=await post(b,'/admin/invite/cancel',{csrf,id,confirm:'yes'},cookie,priv);assert.equal(cancel.status,200);assert.match(await cancel.text(),/취소됨/);
   assert.equal((await post(a,'/auth/invite',{token})).status,400);
   assert.equal((await post(a,'/signup',{username:'cancelled',password:'fixture-pilot-password'},pending)).status,400);
@@ -83,6 +93,33 @@ test('reusable invite links require private admin, same-origin exchange, and con
   assert.equal((await get(a,'/brc',pc)).status,200);
   assert.equal((await get(a,'/arc/manage',pc)).status,200);
   assert.equal((await post(b,'/admin/invite/cancel',{csrf:pilotCsrf,id,confirm:'yes'},pc,priv)).status,403);
+  const activeIds=r.store.db.prepare('SELECT h.id FROM signup_invite_history h JOIN signup_invites a ON a.code_hash=h.code_hash ORDER BY h.id').all().map(x=>x.id);
+  assert.equal(activeIds.length,9);
+  const del='/admin/invite/delete',fields={csrf,id,confirm:'yes'};
+  const adminHistory=await(await get(b,'/admin/invite',cookie)).text();
+  assert.match(adminHistory,/기록 삭제/);assert.match(adminHistory,/취소 기록 전체 삭제/);
+  assert.equal((await get(b,del+'?id='+id,cookie)).status,200);
+  assert.equal((await get(b,del+'?id='+activeIds[0],cookie)).status,404);
+  assert.equal((await post(b,del,{...fields,id:activeIds[0]},cookie,priv)).status,404);
+  assert.equal((await post(b,del,{...fields,all:'yes'},cookie,priv)).status,400);
+  assert.equal((await post(b,del,{id,confirm:'yes'},cookie,priv)).status,403);
+  assert.equal((await post(b,del,{csrf,id},cookie,priv)).status,400);
+  assert.equal((await post(a,del,fields,cookie,pub)).status,403);
+  assert.equal((await post(b,del,{...fields,csrf:pilotCsrf},pc,priv)).status,403);
+  assert.equal((await post(b,del,fields,cookie,'https://other.example')).status,403);
+  const single=await post(b,del,fields,cookie,priv);assert.equal(single.status,200);
+  assert.match(await single.text(),/취소된 초대 기록 1개를 삭제했습니다/);
+  assert.equal(r.store.db.prepare('SELECT id FROM signup_invite_history WHERE id=?').get(id),undefined);
+  assert.equal((await post(a,'/auth/invite',{token})).status,400);
+  for(const closed of activeIds.slice(0,2))assert.equal((await post(b,'/admin/invite/cancel',{csrf,id:closed,confirm:'yes'},cookie,priv)).status,200);
+  assert.equal((await get(b,del+'?all=yes',cookie)).status,200);
+  const bulk=await post(b,del,{csrf,all:'yes',confirm:'yes'},cookie,priv);assert.equal(bulk.status,200);
+  assert.match(await bulk.text(),/취소된 초대 기록 2개를 삭제했습니다/);
+  assert.equal(r.store.db.prepare('SELECT COUNT(*) n FROM signup_invite_history').get().n,7);
+  assert.equal(r.store.db.prepare('SELECT COUNT(*) n FROM signup_invites').get().n,7);
+  assert.ok(r.store.getUserByName('pilot'));assert.ok(r.store.getUserByName('other'));
+  assert.equal(r.store.db.prepare("SELECT COUNT(*) n FROM security_events WHERE event='signup_invite_history_deleted'").get().n,2);
+  assert.equal(r.store.db.prepare("SELECT COUNT(*) n FROM security_events WHERE event='signup_invite_revoked'").get().n,3);
   process.env.BRC_INVITES_ENABLED='0';assert.equal((await get(a,'/signup')).status,404);
  }finally{delete process.env.BRC_INVITES_ENABLED;r.http.closeAllConnections();r.privateHttp.closeAllConnections();await r.close();}
 });

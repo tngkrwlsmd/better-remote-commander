@@ -36,7 +36,7 @@ function inviteActive(store:SqliteStore,code:unknown):boolean{
 export function hasSignupInvite(store:SqliteStore,req:Request):boolean{
  return enabled()&&inviteActive(store,req.cookies?.[COOKIE]);
 }
-type Options={app:Express;store:SqliteStore;publicOrigin:string;operatorOnly:RequestHandler;requireCsrf:RequestHandler;rateLimit:RequestHandler;linkRateLimit:RequestHandler;operatorRateLimit:RequestHandler;currentUser:(r:Request)=>string|undefined;audit:(event:string,ip:string,ok:boolean)=>void};
+type Options={app:Express;store:SqliteStore;publicOrigin:string;operatorOnly:RequestHandler;requireCsrf:RequestHandler;rateLimit:RequestHandler;linkRateLimit:RequestHandler;issueRateLimit:RequestHandler;cancelRateLimit:RequestHandler;deleteRateLimit:RequestHandler;currentUser:(r:Request)=>string|undefined;audit:(event:string,ip:string,ok:boolean)=>void};
 
 export function registerInviteSignup(o:Options):void{
  const {app,store}=o;
@@ -47,12 +47,12 @@ export function registerInviteSignup(o:Options):void{
   const records=store.db.prepare('SELECT h.id,h.created_at,h.signup_count,h.revoked_at,EXISTS(SELECT 1 FROM signup_invites a WHERE a.code_hash=h.code_hash) active FROM signup_invite_history h ORDER BY h.created_at DESC,h.id DESC').all() as unknown as Invite[];
   const state=(v:Invite)=>v.active?'활성':v.revoked_at!==null?'취소됨':'종료됨';
   const stat=(name:string,value:string|number)=>'<div class="panel stat"><span class="muted">'+name+'</span><strong>'+value+'</strong></div>';
-  const rows=records.map(v=>'<tr><td>'+esc(v.id.slice(0,12))+'</td><td><span class="pill '+(v.active?'ok':'muted')+'">'+state(v)+'</span></td><td>'+esc(when(v.created_at))+'</td><td>'+v.signup_count+'명</td><td>'+(v.active?'<a class="btn secondary danger" href="/admin/invite/cancel?id='+esc(v.id)+'">초대 취소</a>':'—')+'</td></tr>').join('');
+  const rows=records.map(v=>'<tr><td>'+esc(v.id.slice(0,12))+'</td><td><span class="pill '+(v.active?'ok':'muted')+'">'+state(v)+'</span></td><td>'+esc(when(v.created_at))+'</td><td>'+v.signup_count+'명</td><td>'+(v.active?'<a class="btn secondary danger" href="/admin/invite/cancel?id='+esc(v.id)+'">초대 취소</a>':v.revoked_at!==null?'<a class="btn secondary danger" href="/admin/invite/delete?id='+esc(v.id)+'">기록 삭제</a>':'—')+'</td></tr>').join('');
   const issued=code?'<div class="panel section" role="status"><h2>초대 링크 발급 완료</h2><p>취소하기 전까지 여러 사람이 사용할 수 있습니다. 링크는 발급 시에만 표시됩니다.</p><label for="invite-url">초대 링크</label><input id="invite-url" readonly value="'+esc(o.publicOrigin+'/auth/login#invite='+code)+'" autocomplete="off" spellcheck="false"><div class="row"><button type="button" class="primary" data-copy="invite-url">링크 복사</button></div></div>':'';
-  return res.status(status).set('Cache-Control','no-store').type('html').send(layout('가입 초대','<h1>가입 초대</h1><div class="grid admin-stats section">'+stat('전체 계정',count(store,'users')+' / '+MAX_USERS)+stat('활성 초대',records.filter(v=>v.active).length+' / '+MAX_INVITES)+stat('누적 초대 가입',records.reduce((n,v)=>n+v.signup_count,0))+'</div>'+
+  return res.status(status).set('Cache-Control','no-store').type('html').send(layout('가입 초대','<h1>가입 초대</h1><div class="grid admin-stats section">'+stat('전체 계정',count(store,'users')+' / '+MAX_USERS)+stat('활성 초대',records.filter(v=>v.active).length+' / '+MAX_INVITES)+stat('기록 내 가입 인원',records.reduce((n,v)=>n+v.signup_count,0))+'</div>'+
    (notice?'<p role="status" class="'+(status>=400?'err':'ok')+'">'+esc(notice)+'</p>':'')+issued+
    '<div class="panel section"><h2>초대 링크 발급</h2><p>링크를 전달하면 상대방이 로그인 페이지에서 회원가입할 수 있습니다.</p><form method="post" class="invite-form" action="/admin/invite"><div class="row"><button class="primary" type="submit">초대 링크 발급</button></div></form></div>'+
-   '<div class="section"><h2>발급 내역</h2><div class="panel table-wrap admin-table"><table><thead><tr><th>발급 ID</th><th>상태</th><th>발급 일시</th><th>가입 인원</th><th>관리</th></tr></thead><tbody>'+(rows||'<tr><td colspan="5">발급된 초대가 없습니다.</td></tr>')+'</tbody></table></div></div>','wide'));
+   '<div class="section"><div class="section-head"><h2>발급 내역</h2>'+(records.some(v=>!v.active&&v.revoked_at!==null)?'<a class="btn secondary danger" href="/admin/invite/delete?all=yes">취소 기록 전체 삭제</a>':'')+'</div><div class="panel table-wrap admin-table"><table><thead><tr><th>발급 ID</th><th>상태</th><th>발급 일시</th><th>가입 인원</th><th>관리</th></tr></thead><tbody>'+(rows||'<tr><td colspan="5">발급된 초대가 없습니다.</td></tr>')+'</tbody></table></div></div>','wide'));
  };
  app.get('/admin/invite',available,o.operatorOnly,(_req,res)=>adminPage(res));
  const activeById=(id:unknown)=>typeof id==='string'&&/^[0-9a-f]{32}$/.test(id)?store.db.prepare('SELECT h.id,h.code_hash FROM signup_invite_history h JOIN signup_invites a ON a.code_hash=h.code_hash WHERE h.id=? AND h.revoked_at IS NULL').get(id) as {id:string;code_hash:string}|undefined:undefined;
@@ -61,7 +61,7 @@ export function registerInviteSignup(o:Options):void{
   if(!row)return adminPage(res,undefined,404,'활성 초대를 찾을 수 없습니다.');
   return res.set('Cache-Control','no-store').type('html').send(layout('초대 취소','<h1>초대 취소</h1><div class="panel"><h2>발급 ID: '+esc(row.id.slice(0,12))+'</h2><p>이 초대 링크를 정말 취소하시겠습니까? 이후 이 링크로 가입할 수 없습니다. 이미 가입한 계정은 유지됩니다.</p><form method="post" action="/admin/invite/cancel"><input type="hidden" name="id" value="'+esc(row.id)+'"><div class="row"><button class="secondary danger" type="submit" name="confirm" value="yes">초대 취소</button><a class="btn secondary" href="/admin/invite">돌아가기</a></div></form></div>','narrow'));
  });
- app.post('/admin/invite/cancel',available,o.operatorOnly,o.requireCsrf,o.operatorRateLimit,(req,res)=>{
+ app.post('/admin/invite/cancel',available,o.operatorOnly,o.requireCsrf,o.cancelRateLimit,(req,res)=>{
   if(req.body?.confirm!=='yes')return res.sendStatus(400);
   const id=req.body?.id,now=Date.now();
   store.db.exec('BEGIN IMMEDIATE');
@@ -73,7 +73,30 @@ export function registerInviteSignup(o:Options):void{
   }catch{store.db.exec('ROLLBACK');return res.sendStatus(503);}
   o.audit('signup_invite_revoked',req.ip??'',true);return adminPage(res,undefined,200,'초대를 취소했습니다.');
  });
- app.post('/admin/invite',available,o.operatorOnly,o.requireCsrf,o.operatorRateLimit,(_req,res)=>{
+ // Keep active invitations, user accounts and security audit records untouched.
+ const closed="revoked_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM signup_invites a WHERE a.code_hash=signup_invite_history.code_hash)";
+ const historySelection=(input:{id?:unknown;all?:unknown})=>{
+  if(input.all==='yes'&&input.id===undefined)return {where:closed,args:[] as string[],all:true};
+  if(input.all===undefined&&typeof input.id==='string'&&/^[0-9a-f]{32}$/.test(input.id))return {where:closed+' AND id=?',args:[input.id],all:false};
+  return null;
+ };
+ app.get('/admin/invite/delete',available,o.operatorOnly,(req,res)=>{
+  const selection=historySelection(req.query);
+  if(!selection)return adminPage(res,undefined,400,'삭제할 기록을 확인하세요.');
+  const n=Number(store.db.prepare('SELECT COUNT(*) n FROM signup_invite_history WHERE '+selection.where).get(...selection.args)?.n??0);
+  if(!n)return adminPage(res,undefined,404,'삭제할 취소 기록이 없습니다.');
+  const field=selection.all?'<input type="hidden" name="all" value="yes">':'<input type="hidden" name="id" value="'+esc(selection.args[0])+'">';
+  return res.type('html').send(layout('초대 기록 삭제','<h1>초대 기록 삭제</h1><div class="panel"><p>취소된 초대 기록 '+n+'개를 삭제하시겠습니까? 활성 초대, 가입 계정 및 보안 감사 기록은 유지됩니다.</p><form method="post" action="/admin/invite/delete">'+field+'<div class="row"><button class="secondary danger" type="submit" name="confirm" value="yes">기록 삭제</button><a class="btn secondary" href="/admin/invite">돌아가기</a></div></form></div>','narrow'));
+ });
+ app.post('/admin/invite/delete',available,o.operatorOnly,o.requireCsrf,o.deleteRateLimit,(req,res)=>{
+  const selection=historySelection(req.body??{});
+  if(!selection||req.body?.confirm!=='yes')return adminPage(res,undefined,400,'삭제 확인이 필요합니다.');
+  const n=Number(store.db.prepare('DELETE FROM signup_invite_history WHERE '+selection.where).run(...selection.args).changes);
+  if(!n)return adminPage(res,undefined,404,'삭제할 취소 기록이 없습니다.');
+  o.audit('signup_invite_history_deleted',req.ip??'',true);
+  return adminPage(res,undefined,200,'취소된 초대 기록 '+n+'개를 삭제했습니다.');
+ });
+ app.post('/admin/invite',available,o.operatorOnly,o.requireCsrf,o.issueRateLimit,(_req,res)=>{
   const now=Date.now();store.db.exec('BEGIN IMMEDIATE');
   let code:string;
   try{
