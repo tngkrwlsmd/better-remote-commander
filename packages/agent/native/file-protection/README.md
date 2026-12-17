@@ -58,8 +58,14 @@ mapped pages. The guest additionally stages two full persisted policy snapshots 
 kernel map generations, tests failed staging rollback, rejects publication
 while mapped workers remain alive, drains the cgroup, and commits the new
 generation with one map update. Stale admission and publication are rejected,
-and the old generation is removed. Production admission serialization,
-crash-safe supervision and integration still need implementation.
+and the old generation is removed. A reusable native controller component now serializes admission and policy
+transactions with an exclusive root-owned state lock. It syncs a durable intent
+before staging, drains mapped workers before publication, and reconciles the
+active generation against the intent after controller process death. CI tests
+partial staging, fully staged but unpublished policy, and published-but-not-
+committed recovery using real kernel maps. This assumes exclusive trusted map
+ownership and does not yet establish boot recovery, an always-on service or a
+privileged-operation broker.
 The recovery fixture also pins the LSM links and maps in guest-only bpffs,
 closes the controller handles, verifies protection is retained, reopens the
 maps and updates the drained scope. It cleans all pins at the end. A paired
