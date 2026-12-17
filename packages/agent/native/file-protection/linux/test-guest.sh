@@ -73,4 +73,5 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_ATOMIC_GENERATION_REPLACEMENT_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_AGENT_PASS 13' "$scratch/guest.log"
 fi
+grep -q 'BRC_KERNEL_AUDIT_PASS' "$scratch/guest.log"
 grep -q 'BRC_GUEST_EXIT 0' "$scratch/guest.log"

@@ -41,6 +41,21 @@ extern void bpf_object__close(struct bpf_object *);
 extern int bpf_link__pin(struct bpf_link *,const char *);
 extern int bpf_obj_pin(int,const char *);
 extern int bpf_obj_get(const char *);
+struct ring_buffer;
+extern struct ring_buffer *ring_buffer__new(int,int (*)(void *,void *,size_t),void *,const void *);
+extern int ring_buffer__consume(struct ring_buffer *);
+extern void ring_buffer__free(struct ring_buffer *);
+struct audit_event {uint64_t generation,ino;uint32_t dev,rights,verdict,level;};
+struct audit_probe {uint64_t generation,ino;unsigned seen,matched,bad;};
+static int audit_sample(void *ctx,void *data,size_t size){
+ struct audit_probe *p=ctx;struct audit_event e;
+ if(size!=sizeof(e)){p->bad++;return 0;}
+ memcpy(&e,data,sizeof(e));p->seen++;
+ if(e.generation!=p->generation||e.verdict<1||e.verdict>3||e.level!=(e.verdict==1?4:e.verdict==2?3:5)||e.rights>15)p->bad++;
+ if(e.ino==p->ino&&(e.rights&1)&&e.verdict==1&&e.level==4)p->matched++;
+ return 0;
+}
+
 
 #define R 1u
 #define W 2u
@@ -454,6 +469,23 @@ static int guest(void){
  close(gate[1]);
  int s;if(waitpid(p,&s,0)<0)die("wait worker");
  if(!WIFEXITED(s)||WEXITSTATUS(s))die("initial worker failed");
+ int ac=bpf_object__find_map_fd_by_name(obj,"audit_counts"),ae=bpf_object__find_map_fd_by_name(obj,"audit_events");
+ if(ac<0||ae<0)die("audit maps");
+ uint64_t counts[7]={0};
+ for(uint32_t i=0;i<7;i++)if(bpf_map_lookup_elem(ac,&i,&counts[i]))die("audit read");
+ if(!counts[1]||!counts[2]||!counts[4]||!counts[5])die("missing actual hook decisions");
+ struct stat selected;if(stat("/fixture/private/a",&selected))die("audit fixture stat");
+ struct audit_probe probe={.generation=scope,.ino=selected.st_ino};
+ struct ring_buffer *rb=ring_buffer__new(ae,audit_sample,&probe,NULL);
+ if(!rb||libbpf_get_error(rb))die("audit ring");
+ if(ring_buffer__consume(rb)<0||!probe.seen||!probe.matched||probe.bad)die("audit event contract");
+ ring_buffer__free(rb);
+ if(rd("/fixture/private/a"))die("owner baseline audit read");
+ for(uint32_t i=0;i<7;i++){uint64_t v;if(bpf_map_lookup_elem(ac,&i,&v)||v!=counts[i])die("unscoped owner must not enter scoped audit");}
+ printf("BRC_KERNEL_AUDIT_PASS levels=%llu,%llu,%llu,%llu,%llu events=%u lost=%llu\n",
+ (unsigned long long)counts[1],(unsigned long long)counts[2],(unsigned long long)counts[3],
+ (unsigned long long)counts[4],(unsigned long long)counts[5],probe.seen,(unsigned long long)counts[6]);
+
  int scope_dir=open("/sys/fs/cgroup/brc-fixture",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
  if(scope_dir<0)die("scope directory");
  lifecycle_tests(rules,scope,scope_dir);

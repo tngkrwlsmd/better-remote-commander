@@ -132,3 +132,15 @@ Windows driver, WSL shared-file enforcement, concurrent policy activation,
 recovery and performance tests remain required.
 
 The draft store retains one previous revision in the same bounded policy file. The owner may restore it only if the revision and target identities match. The Linux guest restores a changed draft through the authenticated web route before compiling actual kernel rules. This is draft recovery, not production kernel rollback.
+
+### Linux audit prototype
+
+The kernel hooks count their actual scoped policy decisions. L1 is an allowed
+read check, L2 an allowed write/create/delete check, L3 an unverified object
+or scope, L4 an explicit restriction, L5 a protected-ancestor mutation denial.
+These are hook-level decisions, not successful syscall counts. Only denied
+or unverified decisions emit bounded records with generation, device/inode
+when known, rights and decision. No command, filename or file content is
+collected. Ring overflow is counted and cannot change enforcement. The guest
+tests the counters, real denied object identity and absence of unscoped owner
+records. A persistent production consumer and UI are not implemented.
