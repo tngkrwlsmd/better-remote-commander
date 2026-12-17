@@ -186,6 +186,8 @@ static int worker(void){
  expect("rename exchange cannot expose destination", (int)syscall(SYS_renameat2,AT_FDCWD,"/fixture/public/exchange",AT_FDCWD,"/fixture/read-blocked/a",2),0);
  expect("exchange source remains ordinary",rd("/fixture/public/exchange"),1);
  expect("read denial cannot be moved outside",rename("/fixture/read-blocked/a","/fixture/public/leak"),0);
+ expect("ordinary overwrite needs write/delete but not read",rename("/fixture/public/exchange","/fixture/read-blocked/a"),1);
+ expect("replacement remains read-protected",rd("/fixture/read-blocked/a"),0);
  expect("renamed file retains identity protection",rd("/fixture/relocated/moved"),0);
  expect("replacement at registered name remains protected",rd("/fixture/relocated/selected"),0);
  expect("reserved original name cannot be recreated",wr("/fixture/relocated/absent",1),0);

@@ -37,9 +37,10 @@ The actual kernel and BRC tool tests use those rules. This verifies the complete
 fixture data path, not a production policy activation controller. It rejects unsupported objects, mount boundaries, changed
 identities and capacity overflows; it indexes all existing regular descendants for restricted read/write/delete rights,
 including objects that acquire another hardlink after compilation. New descendant
-identities created after compilation still require dynamic tracking. Exchange of
-an existing destination is conservatively treated as a potential two-way move;
-this currently also requires read permission on an overwritten destination.
+identities created after compilation still require dynamic tracking. Linux
+invokes the inode rename hook in both directions for exchange; the guest checks
+that an exchange cannot reveal a read-protected destination while an ordinary
+overwrite still requires only destination write/delete permissions.
 
 The isolated supervisor now transfers only synthetic fixture data to a separate
 non-root worker identity before launch. The worker sets no-new-privileges and

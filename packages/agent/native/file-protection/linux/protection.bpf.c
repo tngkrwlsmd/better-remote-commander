@@ -131,9 +131,10 @@ SEC("lsm/inode_rename") int brc_inode_rename(u64 *ctx){
  struct dentry *src=(void *)ctx[1],*dst=(void *)ctx[3];struct inode *existing=0;
  if(check(scope,src,R|W|D,1,0))return -EACCES;
  if(GET(existing,dst,d_inode))return -EACCES;
- // RENAME_EXCHANGE moves the destination object back to the source
- // namespace as well; it must not move a read-protected object out.
- return check(scope,dst,existing?(R|W|D):C,1,!existing);
+ // security_inode_rename invokes this hook in both directions for
+ // RENAME_EXCHANGE. An ordinary overwrite needs destination write/delete,
+ // not destination read. Keep these independent and test both cases.
+ return check(scope,dst,existing?(W|D):C,1,!existing);
 }
 SEC("lsm/inode_link") int brc_inode_link(u64 *ctx){
  int ret=(int)ctx[3];if(ret)return ret;u64 scope=scope_id();
