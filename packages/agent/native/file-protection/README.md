@@ -131,7 +131,11 @@ bearer credential. The central database retains one bounded snapshot per
 device, accessible only to the registered owner. The guest checks real kernel
 allow/deny records, unauthenticated and malformed upload rejection, owner
 retrieval and repeated replacement. No default collection or transmission is
-enabled. This is not a continuously streamed or lossless audit archive. This is a local lifecycle primitive,
+enabled. A successful explicit drain now waits for the previous supervisor's lifetime
+lock after releasing the transaction lock, so audit flush and worker teardown
+are complete before a subsequent launch or snapshot. The guest verifies both
+locks are released after draining and immediately exports actual records.
+This is not a continuously streamed or lossless audit archive. This is a local lifecycle primitive,
 not a boot installer; a crash leaving incomplete pins requires inspection.
 A separate root-local Unix socket broker now accepts only a fixed control UID
 and a different worker UID. It supports a fixed set of native lifecycle calls,

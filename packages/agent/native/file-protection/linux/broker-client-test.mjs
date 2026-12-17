@@ -59,8 +59,11 @@ try{
   else{assert.ok(!r.result.isError);assert.match(JSON.stringify(r),/two-fixture/);}
  }
  assert.equal(await request('status '+generation),'RESULT 0');
+ assert.match(await request('audit'),/^ERROR /);
  assert.equal(await request('drain'),'RESULT 0');
  await closed;
+ const immediate=await new BrokerClient(socket).auditSnapshot();
+ assert.ok(immediate.length>=48&&immediate.length%48===0);
  assert.equal(await request('remove '+generation),'RESULT 0');
  console.log('BRC_PRIVILEGED_BROKER_REAL_AGENT_PASS');
 }finally{worker.destroy();}

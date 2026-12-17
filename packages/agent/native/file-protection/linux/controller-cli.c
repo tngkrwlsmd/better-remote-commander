@@ -229,15 +229,20 @@ static int status(struct brc_controller *c,uint64_t expected){
  }
  return 0;
 }
-static int lifetime_lock(int dir){
- int fd=openat(dir,"run.lock",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+static int lifetime_lock(int dir,int wait){
+ int fd=openat(dir,"run.lock",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
  if(fd<0)return -1;
  struct stat s;
  if(fstat(fd,&s)||!S_ISREG(s.st_mode)||s.st_uid!=0||s.st_nlink!=1||(s.st_mode&077)){
   close(fd);return controller_error(EPERM);
  }
- if(flock(fd,LOCK_EX|LOCK_NB)){int e=errno;close(fd);return controller_error(e);}
- return fd;
+ const struct timespec delay={.tv_nsec=10000000};
+ for(unsigned i=0;i<(wait?3000u:1u);i++){
+  if(!flock(fd,LOCK_EX|LOCK_NB))return fd;
+  if(errno!=EWOULDBLOCK||!wait){int e=errno;close(fd);return controller_error(e);}
+  nanosleep(&delay,NULL);
+ }
+ close(fd);return controller_error(ETIMEDOUT);
 }
 static int reopen(struct brc_controller *c,int state,int scope,int scopes,int rules,int names){
  const struct timespec delay={.tv_nsec=10000000};
@@ -326,10 +331,19 @@ int main(int argc,char **argv){
  // Drain is a safety operation and must not require healthy kernel pins.
  if(!strcmp(op,"drain")&&argc==5){
   if(reopen(&c,state,scope,-1,-1,-1))goto done;
-  held=1;if(scope_drain(scope))goto done;result=0;goto done;
+  held=1;if(scope_drain(scope))goto done;
+  // An empty cgroup is not a completed supervisor transaction. Release
+  // the controller lock so the old run can finish collecting and syncing
+  // audit data. Wait for its lifetime lock outside the transaction lock;
+  // otherwise immediate restart or audit export races the old supervisor.
+  controller_close(&c);held=0;
+  runlock=lifetime_lock(state,1);if(runlock<0)goto done;
+  if(reopen(&c,state,scope,-1,-1,-1))goto done;
+  held=1;if(scope_drain(scope))goto done;
+  result=0;goto done;
  }
  if(pin_dir<0)goto done;
- if(!strcmp(op,"run")){runlock=lifetime_lock(state);if(runlock<0)goto done;}
+ if(!strcmp(op,"run")){runlock=lifetime_lock(state,0);if(runlock<0)goto done;}
  if(reopen(&c,state,scope,-1,-1,-1))goto done;
  held=1;
  if(!strcmp(op,"provision")&&argc==6){

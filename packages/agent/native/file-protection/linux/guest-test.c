@@ -392,6 +392,27 @@ static void provision_tests(void){
  close(scfd);
  if(unlink("/fixture/public/link-ready"))die("signal readiness cleanup");
  printf("BRC_CONTINUOUS_HEALTH_SUPERVISION_PASS\n");
+ // Drain must synchronize with the native supervisor, not just cgroup.kill.
+ p=fork();if(p<0)die("drain completion controller fork");
+ if(!p){execv("/brc-controller",hold);_exit(99);}
+ loops=0;
+ while(access("/fixture/public/link-ready",F_OK)){
+  if(++loops>500||waitpid(p,&s,WNOHANG)==p)die("drain completion readiness");
+  nanosleep(&delay,NULL);
+ }
+ expect("explicit drain completes supervisor transaction",run_cli(drain),1);
+ char completion_lock[256];
+ const char *completion_files[]={"run.lock","access.lock"};
+ for(unsigned i=0;i<2;i++){
+  snprintf(completion_lock,sizeof(completion_lock),"%s/%s",state,completion_files[i]);
+  int f=open(completion_lock,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  if(f<0)die("drain completion lock");
+  expect("drain returns with supervisor and collector locks released",flock(f,LOCK_SH|LOCK_NB),1);
+  close(f);
+ }
+ if(waitpid(p,&s,0)!=p)die("drain completion supervisor wait");
+ if(unlink("/fixture/public/link-ready"))die("drain completion marker cleanup");
+ puts("BRC_DRAIN_SUPERVISOR_COMPLETION_PASS");
  expect("remove policy before engine retirement",run_cli(remove),1);
  expect("standalone engine retirement",run_cli(retire),1);
  expect("retired engine cannot admit",run_cli(run)==2?0:-1,1);
