@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <linux/openat2.h>
 #include "worker-launch.h"
+#include "audit-journal.h"
 extern int bpf_obj_get(const char *);
 extern int bpf_obj_get_info_by_fd(int,void *,uint32_t *);
 extern int bpf_prog_get_fd_by_id(uint32_t);
@@ -97,6 +98,10 @@ static int empty_directory(int dir,int state){
  while((e=readdir(d))){
   if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
   if(state&&(!strcmp(e->d_name,"lock")||!strcmp(e->d_name,"run.lock")))continue;
+  if(state&&audit_name(e->d_name)){
+   if(audit_validate(dir,e->d_name,0)){rc=errno;break;}
+   errno=0;continue;
+  }
   rc=EBUSY;break;
  }
  if(!rc)rc=errno;
@@ -292,12 +297,24 @@ int main(int argc,char **argv){
  if(getuid()!=0||geteuid()!=0||argc<5){fprintf(stderr,"root-local controller only\n");return 2;}
  const char *op=argv[1],*pins=argv[2];
  int state=-1,scope=-1,pin_dir=-1,scopes=-1,rules=-1,names=-1,runlock=-1,held=0,result=2;
+ uint64_t id=0;
+ int audited=0;
  struct brc_controller c={0};struct brc_generation plan={0};
  int held_links[BRC_LINK_COUNT];for(unsigned i=0;i<BRC_LINK_COUNT;i++)held_links[i]=-1;
  pin_dir=root_dir(pins,BPF_FS_MAGIC,1);
  state=root_dir(argv[3],0,1);
  scope=root_dir(argv[4],CGROUP2_SUPER_MAGIC,0);
  if(state<0||scope<0)goto done;
+ // Safety operations remain available if the audit storage has failed.
+ if(audit_op(op)&&strcmp(op,"status")){
+  if(argc>=6&&(!strcmp(op,"apply")||!strcmp(op,"remove")||!strcmp(op,"run"))){
+   uint64_t candidate=0;if(!parse_id(argv[5],&candidate))id=candidate;
+  }
+  if(audit_append(state,op,"start",id,0,0)){
+   if(strcmp(op,"drain")&&strcmp(op,"recover"))goto done;
+   fprintf(stderr,"audit unavailable; safety operation continues\n");
+  }else audited=1;
+ }
  // Drain is a safety operation and must not require healthy kernel pins.
  if(!strcmp(op,"drain")&&argc==5){
   if(reopen(&c,state,scope,-1,-1,-1))goto done;
@@ -320,7 +337,6 @@ int main(int argc,char **argv){
     links_check(pins,ids,held_links)){
   int e=errno;if(scope_drain(scope))goto done;errno=e;goto done;
  }
- uint64_t id=0;
  if(!strcmp(op,"retire")&&argc==5){
   if(retire(pin_dir,state,scope,scopes,rules,names))goto done;
  }else if(!strcmp(op,"recover")&&argc==5){
@@ -352,7 +368,9 @@ int main(int argc,char **argv){
   if(sigaction(SIGTERM,&sa,NULL)||sigaction(SIGINT,&sa,NULL))goto done;
   if(worker_launch(&c,id,&spec,&child))goto done;
   controller_close(&c);held=0;
-  int monitored=supervise_worker(&c,state,scope,scopes,rules,names,pins,ids,held_links,id,child,&st);
+  int monitored;
+  if(audit_append(state,op,"admitted",id,0,0))monitored=-1;
+  else monitored=supervise_worker(&c,state,scope,scopes,rules,names,pins,ids,held_links,id,child,&st);
   int health_errno=errno;
   // run.lock prevents another launch while draining, even if the
   // transaction lock is broken. Retain the link FDs during cleanup.
@@ -361,6 +379,7 @@ int main(int argc,char **argv){
   if(monitored){
    if(drained)kill(child,SIGKILL);
    while(waitpid(child,&st,0)<0&&errno==EINTR){}
+   (void)audit_append(state,op,"health-failure",id,2,health_errno);
    fprintf(stderr,"worker health supervision failed: %s\n",strerror(health_errno));
    errno=drained?drain_errno:health_errno;goto done;
   }
@@ -369,7 +388,15 @@ int main(int argc,char **argv){
   goto done;
  }else{errno=EINVAL;goto done;}
  result=0;
-done:
+done:;
+ int operation_errno=result==2?errno:0;
+ if(state>=0&&audit_op(op)&&(audited||result==2||!strcmp(op,"drain")||!strcmp(op,"recover"))){
+  if(audit_append(state,op,"end",id,result,operation_errno)){
+   fprintf(stderr,"control audit record failed: %s\n",strerror(errno));
+   if(result==0&&strcmp(op,"drain")&&strcmp(op,"recover")){result=2;operation_errno=EIO;}
+  }
+ }
+ errno=operation_errno;
  if(result==2)fprintf(stderr,"controller %s failed: %s\n",op,strerror(errno));
  if(held)controller_close(&c);
  generation_free(&plan);

@@ -96,7 +96,13 @@ contents, retains link references through draining, and handles SIGTERM/SIGINT
 by draining the managed scope. The guest injects pin loss and map corruption
 without an external status command and checks termination of the worker and
 its descendants. This is periodic health detection, not protection against a
-hostile root or an uncatchable supervisor death. This is a local lifecycle primitive,
+hostile root or an uncatchable supervisor death. Root-local control-plane audit
+records persist across retirement and reprovisioning, with one previous and one
+current 1 MiB journal. Entries include fixed operation metadata only; unsafe or
+unwritable audit storage blocks ordinary lifecycle admission, while safety drain
+and recovery remain available. The guest tests actual persistence, rotation,
+unsafe log refusal, and health-failure records. This does not yet collect every
+kernel file access or export a centralized audit stream. This is a local lifecycle primitive,
 not a boot installer; a crash leaving incomplete pins requires inspection.
 The live guest test keeps the authenticated relay connection open while web
 add/update/remove requests compile and activate new generations, drain and

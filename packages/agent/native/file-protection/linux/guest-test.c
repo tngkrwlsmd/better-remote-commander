@@ -52,6 +52,7 @@ extern int bpf_link_get_fd_by_id(uint32_t);
 #define FOLDER 16u
 #define ANCESTOR 32u
 #include "worker-launch.h"
+#include "audit-journal.h"
 static int failures,tests;
 #define WORKER_UID 10001
 #define WORKER_GID 10001
@@ -127,11 +128,40 @@ static int run_cli(char *const argv[]){
  int s;if(waitpid(p,&s,0)<0)die("controller cli wait");
  return WIFEXITED(s)?WEXITSTATUS(s):128+WTERMSIG(s);
 }
+static void audit_tests(void){
+ const char *p="/control/audit-test";
+ if(mkdir(p,0700))die("audit test directory");
+ int dir=open(p,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+ if(dir<0)die("audit test open");
+ if(audit_append(dir,"apply","start",17,0,0)||audit_append(dir,"apply","end",17,0,0))die("audit append");
+ struct stat s;
+ if(fstatat(dir,"audit.log",&s,AT_SYMLINK_NOFOLLOW))die("audit stat");
+ expect("audit records root private and durable",audit_stat_valid(&s)&&s.st_size>0?0:-1,1);
+ int fd=openat(dir,"audit.log",O_WRONLY|O_CLOEXEC|O_NOFOLLOW);
+ if(fd<0||ftruncate(fd,BRC_AUDIT_LIMIT)||close(fd))die("audit rotation setup");
+ if(audit_append(dir,"run","end",18,2,ESTALE))die("audit rotation");
+ struct stat old;
+ if(fstatat(dir,"audit.old",&old,AT_SYMLINK_NOFOLLOW)||fstatat(dir,"audit.log",&s,AT_SYMLINK_NOFOLLOW))die("audit rotation stat");
+ expect("audit rotation bounded and previous retained",audit_stat_valid(&old)&&old.st_size==BRC_AUDIT_LIMIT&&s.st_size>0&&s.st_size<256?0:-1,1);
+ fd=openat(dir,"audit.log",O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+ char buf[256]={0};ssize_t n=fd<0?-1:read(fd,buf,sizeof(buf)-1);
+ if(fd>=0)close(fd);
+ expect("audit stores only fixed operation metadata",n>0&&strstr(buf,"run end generation=18 result=2 errno=")?0:-1,1);
+ if(unlinkat(dir,"audit.log",0)||symlinkat("/control/policy",dir,"audit.log"))die("audit link test");
+ expect("audit refuses redirected log",audit_append(dir,"run","start",19,0,0)<0&&errno==EPERM?0:-1,1);
+ if(unlinkat(dir,"audit.log",0)||unlinkat(dir,"audit.old",0)||unlinkat(dir,"audit.lock",0))die("audit cleanup");
+ close(dir);if(rmdir(p))die("audit directory cleanup");
+ printf("BRC_CONTROL_AUDIT_ROTATION_PASS\n");
+}
 static void provision_tests(void){
  if(access("/brc-generation-b.plan",F_OK))return;
  char *pins="/sys/fs/bpf/brc-provision-test",*state="/control/provision-test",*scope="/sys/fs/cgroup/brc-provision-test";
  if(mkdir(pins,0700)||mkdir(state,0700)||mkdir(scope,0755))die("provision test directories");
  char *provision[]={"/brc-controller","provision",pins,state,scope,"/protection.bpf.o",NULL};
+ char audit_path[256];snprintf(audit_path,sizeof(audit_path),"%s/audit.log",state);
+ if(symlink("/control/policy",audit_path))die("audit failure setup");
+ expect("provision fails closed on unsafe audit log",run_cli(provision)==2?0:-1,1);
+ if(unlink(audit_path))die("unsafe audit cleanup");
  char *invalid[]={"/brc-controller","provision",pins,state,scope,"/missing-bpf-image",NULL};
  char *apply[]={"/brc-controller","apply",pins,state,scope,"7001","/brc-generation-b.plan",NULL};
  char *status[]={"/brc-controller","status",pins,state,scope,"7001",NULL};
@@ -239,6 +269,19 @@ static void provision_tests(void){
  expect("fresh empty engine retirement",run_cli(retire),1);
  char lock[256];snprintf(lock,sizeof(lock),"%s/lock",state);if(unlink(lock))die("provision lock cleanup");
  snprintf(lock,sizeof(lock),"%s/run.lock",state);if(unlink(lock))die("provision run lock cleanup");
+ // Audit remains after retirement and reprovisioning.
+ FILE *journal=fopen(audit_path,"r");if(!journal)die("provision audit read");
+ char row[256];int started=0,admitted=0,health=0,retired=0;
+ while(fgets(row,sizeof(row),journal)){
+  if(strstr(row,"provision start "))started=1;
+  if(strstr(row,"run admitted "))admitted=1;
+  if(strstr(row,"run health-failure "))health=1;
+  if(strstr(row,"retire end ")&&strstr(row,"result=0"))retired=1;
+ }
+ fclose(journal);
+ expect("control audit survives engine retirement",started&&admitted&&health&&retired?0:-1,1);
+ if(unlink(audit_path))die("provision audit cleanup");
+ snprintf(audit_path,sizeof(audit_path),"%s/audit.lock",state);if(unlink(audit_path))die("provision audit lock cleanup");
  if(rmdir(pins)||rmdir(state)||rmdir(scope))die("provision directory cleanup");
  printf("BRC_STANDALONE_ENGINE_LIFECYCLE_PASS\n");
 }
@@ -711,6 +754,7 @@ static int guest(void){
  make_dir("/control");if(chmod("/control",0700))die("controller directory mode");
  file("/control/policy","synthetic supervisor policy");
  if(chmod("/control/policy",0600))die("controller policy mode");
+ audit_tests();
  make_dir("/etc");
  file("/etc/passwd","root:x:0:0:root:/root:/bin/sh\nbrcworker:x:10001:10001:Test worker:/fixture/public:/bin/sh\n");
  file("/etc/group","root:x:0:\nbrcworker:x:10001:\n");
