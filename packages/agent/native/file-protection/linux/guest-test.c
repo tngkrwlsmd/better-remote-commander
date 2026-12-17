@@ -135,7 +135,7 @@ static void provision_tests(void){
  char *invalid[]={"/brc-controller","provision",pins,state,scope,"/missing-bpf-image",NULL};
  char *apply[]={"/brc-controller","apply",pins,state,scope,"7001","/brc-generation-b.plan",NULL};
  char *status[]={"/brc-controller","status",pins,state,scope,"7001",NULL};
- char *run[]={"/brc-controller","run",pins,state,scope,"7001","10001","10001","/init","/fixture/public","--launch-test",NULL};
+ char *run[]={"/brc-controller","run",pins,state,scope,"7001","10001","10001","/init","/fixture/public","/brc-launch-test",NULL};
  char *retire[]={"/brc-controller","retire",pins,state,scope,NULL};
  char *remove[]={"/brc-controller","remove",pins,state,scope,"7001",NULL};
  char *drain[]={"/brc-controller","drain",pins,state,scope,NULL};
@@ -149,10 +149,12 @@ static void provision_tests(void){
  if(apply_rc)die("standalone engine policy prerequisite");
  expect("standalone provisioned engine health",run_cli(status),1);
  expect("retire refuses committed policy",run_cli(retire)==2?0:-1,1);
- expect("standalone provisioned engine enforces worker access",run_cli(run),1);
+ int run_rc=run_cli(run);
+ expect("standalone provisioned engine enforces worker access",run_rc,1);
+ if(run_rc)die("standalone engine worker prerequisite");
  // Remove one pin while a trusted controller is supervising a live child.
  // The controller owns a reference; the kernel link must still exist.
- char *hold[]={"/brc-controller","run",pins,state,scope,"7001","10001","10001","/init","/fixture/public","--link-hold-test",NULL};
+ char *hold[]={"/brc-controller","run",pins,state,scope,"7001","10001","10001","/init","/fixture/public","/brc-link-hold-test",NULL};
  pid_t p=fork();if(p<0)die("hold controller fork");
  if(!p){execv("/brc-controller",hold);_exit(99);}
  struct timespec delay={.tv_nsec=20000000};
@@ -702,6 +704,7 @@ static int guest(void){
  int recovered_scopes=bpf_obj_get("/sys/fs/bpf/brc/scopes");
  if(recovered<0||recovered_names<0||recovered_scopes<0)die("recover pinned policy");
  if(scope_populated(scope_dir)!=0)die("recovery scope populated");
+ provision_tests();
  if(access("/brc-live-control-test.mjs",F_OK)==0)expect("live web policy changes through independent controller and persistent worker",run_external("/usr/bin/node","/brc-live-control-test.mjs",NULL),1);
  rule(recovered,scope,"/fixture/revoke/a",W|D);
  expect("recovered controller can apply policy after drain",access_worker(scope_dir,0),1);
@@ -720,7 +723,6 @@ static int guest(void){
  }
  if(unlink("/sys/fs/bpf/brc/rules")||unlink("/sys/fs/bpf/brc/names")||unlink("/sys/fs/bpf/brc/scopes")||
     rmdir("/sys/fs/bpf/brc"))die("cleanup pinned guest policy");
- provision_tests();
  if(umount("/sys/fs/bpf"))die("unmount guest bpffs");
  if(!WIFEXITED(s)||WEXITSTATUS(s)||failures){printf("BRC_GUEST_FAIL\n");return 1;}
  printf("BRC_GUEST_PASS\n");return 0;
@@ -728,8 +730,8 @@ static int guest(void){
 int main(int argc,char **argv){
  if(argc==2&&!strcmp(argv[1],"--descendant")){int r=rd("/fixture/private/a");return (r<0&&(errno==EACCES||errno==EPERM))?0:1;}
  if(argc==2&&!strcmp(argv[1],"--worker"))return worker();
- if(argc==2&&!strcmp(argv[1],"--launch-test"))return launcher_test_worker();
- if(argc==2&&!strcmp(argv[1],"--link-hold-test")){
+ if(argc==2&&(!strcmp(argv[1],"--launch-test")||!strcmp(argv[1],"/brc-launch-test")))return launcher_test_worker();
+ if(argc==2&&!strcmp(argv[1],"/brc-link-hold-test")){
   if(getuid()!=WORKER_UID)return 2;
   int fd=open("/fixture/public/link-ready",O_CREAT|O_EXCL|O_WRONLY,0600);
   if(fd<0)return 2;

@@ -287,8 +287,10 @@ int main(int argc,char **argv){
  }else if(!strcmp(op,"run")&&argc==11){
   uint64_t uid,gid;
   if(parse_id(argv[5],&id)||parse_id(argv[6],&uid)||parse_id(argv[7],&gid)||
-     uid>=UINT32_MAX||gid>=UINT32_MAX||argv[8][0]!='/'||argv[9][0]!='/'||argv[10][0]!='/'||
-     status(&c,id)||scope_populated(scope)!=0)goto done;
+     uid>=UINT32_MAX||gid>=UINT32_MAX||argv[8][0]!='/'||argv[9][0]!='/'||argv[10][0]!='/'){errno=EINVAL;goto done;}
+  if(status(&c,id))goto done;
+  int populated=scope_populated(scope);
+  if(populated!=0){if(populated>0)errno=EBUSY;goto done;}
   char *args[]={argv[8],argv[10],NULL};
   char home[4096];int n=snprintf(home,sizeof(home),"HOME=%s",argv[9]);
   if(n<0||(size_t)n>=sizeof(home)){errno=EINVAL;goto done;}
