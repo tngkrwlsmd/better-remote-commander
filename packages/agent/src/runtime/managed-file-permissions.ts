@@ -4,6 +4,8 @@ import {AgentError} from './errors.js';
 
 export type DraftSnapshot=ReturnType<FilePermissions['draftSnapshot']>;
 export interface ProtectedWorker<T> {
+ /** Stop the previous worker and verify that its entire scope is empty. */
+ quiesce():Promise<void>;
  activate(snapshot:DraftSnapshot):Promise<T>;
  verify():Promise<void>;
  call(name:string,args:Record<string,unknown>):Promise<unknown>;
@@ -15,6 +17,7 @@ export class ManagedFilePermissions<T> extends FilePermissions {
  private transition=false;
  private inFlight=0;
  private activeRevision:number|undefined;
+ private stopping?:Promise<void>;
  lastActivation?:T;
  constructor(root:string,private readonly worker:ProtectedWorker<T>){super(root);}
  private unavailable():never{
@@ -24,18 +27,27 @@ export class ManagedFilePermissions<T> extends FilePermissions {
   super.assertWorkAvailable();
   if(this.transition||this.activeRevision===undefined||this.draftSnapshot().revision!==this.activeRevision)this.unavailable();
  }
+ private async quiesce(){
+  this.activeRevision=undefined;this.lastActivation=undefined;
+  if(this.stopping)return this.stopping;
+  const pending=Promise.resolve().then(()=>this.worker.quiesce());
+  this.stopping=pending;
+  try{await pending;}finally{if(this.stopping===pending)this.stopping=undefined;}
+ }
  private async activate(){
   super.assertWorkAvailable();
   const snapshot=this.draftSnapshot();
-  this.lastActivation=await this.worker.activate(snapshot);
-  await this.worker.verify();
-  if(this.draftSnapshot().revision!==snapshot.revision)this.unavailable();
-  this.activeRevision=snapshot.revision;
+  try{
+   const activation=await this.worker.activate(snapshot);
+   await this.worker.verify();
+   if(this.draftSnapshot().revision!==snapshot.revision)this.unavailable();
+   this.lastActivation=activation;this.activeRevision=snapshot.revision;
+  }catch(e){await this.quiesce();throw e;}
  }
  async initialize(){
   if(this.transition||this.inFlight)this.unavailable();
   this.transition=true;this.activeRevision=undefined;
-  try{await this.activate();}finally{this.transition=false;}
+  try{await this.quiesce();await this.activate();}finally{this.transition=false;}
  }
  override async admin(req:FilePermissionRequest):Promise<FilePermissionReply>{
   if(req.action==='list'||req.action==='browse')return super.admin(req);
@@ -44,13 +56,14 @@ export class ManagedFilePermissions<T> extends FilePermissions {
   const old=this.activeRevision;
   this.activeRevision=undefined;
   try{
+   // A completed RPC may have left background descendants or mapped handles.
+   // Drain them before saving a revision, not merely before publishing it.
+   await this.quiesce();
    const reply=await super.admin(req);
    if(reply.error){
-    // A rejected request need not invalidate a verified unchanged generation.
-    // If persistence changed despite an error, remain unavailable.
-    if(old!==undefined&&this.draftSnapshot().revision===old){
-     await this.worker.verify();this.activeRevision=old;
-    }
+    // Never resume the old worker. Re-launch the unchanged verified draft
+    // only if it was active before this rejected mutation.
+    if(old!==undefined&&this.draftSnapshot().revision===old)await this.activate();
     return reply;
    }
    await this.activate();
@@ -66,7 +79,7 @@ export class ManagedFilePermissions<T> extends FilePermissions {
    // No policy mutation can interleave with verification and dispatch.
    this.assertWorkAvailable();
    return await this.worker.call(name,args);
-  }catch(e){this.activeRevision=undefined;throw e;}
+  }catch(e){await this.quiesce();throw e;}
   finally{this.inFlight--;}
  }
 }

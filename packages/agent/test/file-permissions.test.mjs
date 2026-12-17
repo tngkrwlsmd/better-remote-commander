@@ -127,6 +127,7 @@ test('managed policy serializes activation with real-work admission and refuses 
  await fs.writeFile(file,'fixture');
  let fail=false,healthy=true,release,entered;
  const policy=new ManagedFilePermissions(store,{
+  async quiesce(){},
   async activate(snapshot){if(fail)throw Error('activation failed');return snapshot.revision;},
   async verify(){if(!healthy)throw Error('worker unavailable');},
   async call(){entered?.();await new Promise(r=>{release=r;});return 'result';}
@@ -143,4 +144,41 @@ test('managed policy serializes activation with real-work admission and refuses 
  const r=await policy.admin({action:'list',kind:'file'});assert.equal(r.rules.length,1);
  fail=false;await policy.initialize();assert.equal(policy.lastActivation,r.revision);policy.assertWorkAvailable();
  healthy=false;await assert.rejects(policy.dispatch('read_files',{path:file}));assert.throws(()=>policy.assertWorkAvailable());
+});
+
+test('managed policy drains the old scope before persisting and suspends on drain failure',async t=>{
+ const {ManagedFilePermissions}=await import('../dist/runtime/managed-file-permissions.js');
+ const {work,store}=await fixture(t),file=path.join(work,'quiesce.txt');
+ await fs.writeFile(file,'fixture');
+ let failDrain=false,holdDrain=false,unblock,entered,alive=false,verified=true,drains=0;
+ const policy=new ManagedFilePermissions(store,{
+  async quiesce(){
+   drains++;
+   if(failDrain)throw Error('drain failed');
+   if(holdDrain){entered();await new Promise(r=>{unblock=r;});}
+   alive=false;
+  },
+  async activate(snapshot){assert.equal(alive,false);alive=true;return snapshot.revision;},
+  async verify(){if(!alive||!verified)throw Error('unverified');},
+  async call(){return 'ok';}
+ });
+ await policy.initialize();assert.equal(alive,true);
+ holdDrain=true;
+ const draining=new Promise(r=>{entered=r;});
+ const mutation=policy.admin({action:'add',kind:'file',path:file,rights:rights({read:false})});
+ await draining;
+ assert.equal(new FilePermissions(store).draftSnapshot().revision,0);
+ assert.ok((await policy.admin({action:'add',kind:'file',path:file,rights:rights({read:true})})).error);
+ await assert.rejects(policy.dispatch('read_files',{path:file}));
+ holdDrain=false;unblock();
+ const saved=await mutation;assert.equal(saved.error,undefined);assert.equal(saved.revision,1);
+ assert.equal(alive,true);assert.equal(await policy.dispatch('read_files',{path:file}),'ok');
+ failDrain=true;
+ assert.ok((await policy.admin({action:'remove',kind:'file',id:saved.rules[0].id})).error);
+ assert.equal(new FilePermissions(store).draftSnapshot().revision,1);
+ assert.throws(()=>policy.assertWorkAvailable());
+ failDrain=false;await policy.initialize();
+ verified=false;const count=drains;
+ await assert.rejects(policy.dispatch('read_files',{path:file}));
+ assert.equal(drains,count+1);assert.equal(alive,false);assert.throws(()=>policy.assertWorkAvailable());
 });

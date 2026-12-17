@@ -65,11 +65,11 @@ function startWorker(id){
  }};
 }
 async function stopWorker(){
- if(!channel)return;
- await control('drain');channel.child.stdin.end();await channel.closed;channel=null;
+ await control('drain');
+ if(channel){channel.child.stdin.end();await channel.closed;channel=null;}
+ assert.match(await fs.readFile(scope+'/cgroup.events','utf8'),/^populated 0$/m);
 }
 async function activate(snapshot){
- await stopWorker();
  const started=performance.now();
  const plan=await compileDraft(snapshot),id=newGeneration(),file=state+'/candidate';
  const compiled=performance.now();
@@ -84,6 +84,7 @@ async function activate(snapshot){
   applyMs:Math.round(applied-compiled),verifyMs:Math.round(verified-applied),launchMs:Math.round(performance.now()-verified)};
 }
 const policy=new ManagedFilePermissions('/control/live/owner-policy',{
+ quiesce:stopWorker,
  activate,
  verify:async()=>{if(!channel||!generation)throw Error('worker unavailable');await control('status',generation);},
  call:(name,args)=>channel.call(name,args)
@@ -111,6 +112,20 @@ try{
  const allowed=async file=>{const r=await read(file);assert.ok(!r.isError);assert.match(JSON.stringify(r),new RegExp(file+'-fixture'));};
  const denied=async file=>{const r=await read(file);assert.equal(r.isError,true);assert.match(JSON.stringify(r),/EACCES|Permission denied/i);};
  await allowed('one');await allowed('two');
+ const previousWorker=channel;
+ const before=policy.draftSnapshot().revision;
+ const racing=policy.admin({action:'add',kind:'file',path:work+'/two',rights:{read:false,write:true,create:true,delete:true}});
+ const rejected=await policy.admin({action:'add',kind:'file',path:work+'/one',rights:{read:false,write:true,create:true,delete:true}});
+ assert.ok(rejected.error);
+ await assert.rejects(policy.dispatch('read_files',{path:work,files:[{path:'one'}]}));
+ const applied=await racing;
+ assert.equal(applied.error,undefined);assert.equal(applied.revision,before+1);
+ assert.equal(applied.rules.length,1);
+ await previousWorker.closed;assert.notEqual(channel,previousWorker);
+ await allowed('one');await denied('two');
+ assert.equal((await policy.admin({action:'remove',kind:'file',id:applied.rules[0].id})).error,undefined);
+ await allowed('two');
+ console.log('BRC_SERIALIZED_LIVE_ADMISSION_PASS');
  const old=generation;
  assert.equal((await request({action:'add',path:work+'/one',read:'deny',write:'allow',delete:'allow'})).status,303);
  assert.notEqual(generation,old);
