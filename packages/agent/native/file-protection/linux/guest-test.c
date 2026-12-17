@@ -384,7 +384,7 @@ static void controller_tests(int scopes,int rules,int names){
  expect("fully staged unused candidate removed",controller_verify(&c,g3,0,0),1);
  expect("previous policy survives staged crash",controller_worker(&c,g1,1),1);
  // Keep a real mapped worker alive before the next update.
- pid_t live=launch_mapping_worker(dir);controller_close(&c);
+ controller_close(&c);pid_t live=launch_mapping_worker(dir);
  controller_crash(state,dir,scopes,rules,names,g4,1,0);
  int s;if(waitpid(live,&s,0)<0||!WIFSIGNALED(s)||WTERMSIG(s)!=SIGKILL)die("controller drain mapping");
  if(controller_open(&c,state,dir,scopes,rules,names))die("recover published generation");
@@ -398,6 +398,7 @@ static void controller_tests(int scopes,int rules,int names){
  struct brc_generation b={0};if(generation_read("/brc-generation-b.plan",g4,&b))die("load committed plan");
  if(bpf_map_delete_elem(rules,&b.inodes[0].key))die("inject missing map entry");
  expect("recovery rejects incomplete committed generation",controller_recover(&c)<0&&errno==ESTALE?0:-1,1);
+ expect("incomplete committed generation refuses admission",controller_worker(&c,g4,0)<0?0:-1,1);
  if(bpf_map_update_elem(rules,&b.inodes[0].key,&b.inodes[0].mask,1)||controller_recover(&c))die("restore fixture map");
  // Invalid durable record fails closed.
  if(renameat(state,"state",state,"state.valid"))die("save state");

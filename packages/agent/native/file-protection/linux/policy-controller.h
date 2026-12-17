@@ -169,6 +169,7 @@ static int controller_admit(struct brc_controller *c,uint64_t expected,pid_t chi
  struct brc_intent s;
  if(controller_read(c,&s))return -1;
  if(s.next||!s.active||s.active!=expected)return controller_error(ESTALE);
+ if(controller_verify(c,s.active,s.active_i,s.active_n))return -1;
  return generation_admit(c->scopes,c->scope_dir,expected,child);
 }
 #endif
