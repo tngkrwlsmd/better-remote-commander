@@ -49,7 +49,7 @@ import { registerArcAdminRoutes } from './features/arc-admin.js';
 import { registerUnregisterRoutes,pendingRemoval,requestRemoval,cancelBrcRemoval,pruneRemovalReceipts } from './features/device-unregister.js';
 import { accountState,accountDevices,changeAccount,finishRemovedAccounts } from './features/account-lifecycle.js';
 import { registerArcOwnerRoutes } from './features/arc-owner.js';
-import { registerInviteSignup } from './features/invite-signup.js';
+import { registerInviteSignup,hasSignupInvite } from './features/invite-signup.js';
 import { LoginLimiter } from './auth/rate-limit.js';
 import { RegistryClient } from './plugins/registry.js';
 import { registerPluginRoutes } from './plugins/admin-routes.js';
@@ -205,7 +205,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     return !!origin && origin !== (privateRequests.has(req) ? privateOrigin : publicUrl.origin);
   };
   const enrollments = new Map<string, { secret: Buffer; csrf: string; expires: number }>();
-  const loginPage = (ret: string, error?: string) => pages.loginPage(ret, error, security.anyEnabled());
+  const loginPage = (ret: string, error?: string, invited=false) => pages.loginPage(ret, error, security.anyEnabled(),invited);
 
   /* ---------- OAuth ---------- */
   const oauthResource = (resourcePath: string) => new URL(resourcePath, cfg.publicUrl).toString();
@@ -316,7 +316,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     return target.origin === publicUrl.origin && !target.pathname.startsWith('//') ? target.pathname + target.search + target.hash : '/';
   };
 
-  app.get('/auth/login', (req, res) => res.type('html').send(loginPage(safeReturn(req.query.returnTo))));
+  app.get('/auth/login', (req, res) => res.type('html').send(loginPage(safeReturn(req.query.returnTo),req.query.invite==='invalid'?'사용할 수 없는 초대 링크입니다.':req.query.invite==='signed-in'?'로그아웃 후 초대 링크를 다시 열어 주세요.':undefined,hasSignupInvite(store,req))));
   const limiter = new LoginLimiter();
   const ipFailures = new LoginLimiter(10, 5 * 60_000);
   app.post('/auth/login', (req, res) => {
@@ -798,7 +798,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.post('/admin/brc/confirm',operatorOnly,requireCsrf,(req,res)=>adminDeviceAction(req,res));
 
   registerArcOwnerRoutes({app,db:store.db,currentUser,requireLogin,requireCsrf,rateLimit:limit('arc_owner',30,120),crossSite,publicUrl:cfg.publicUrl});
-  registerInviteSignup({app,store,publicOrigin:publicUrl.origin,operatorOnly,requireCsrf,rateLimit:limit('signup',5,30),operatorRateLimit:limit('signup_operator',5,15),currentUser,mfaEnabled:()=>security.enabled(admin.id),reauth:(password,factor)=>{const u=store.getUser(admin.id);return !!u&&verifyPassword(password,u.password_hash)&&(!security.enabled(admin.id)||security.verify(admin.id,factor));},audit:event});
+  registerInviteSignup({app,store,publicOrigin:publicUrl.origin,operatorOnly,requireCsrf,rateLimit:limit('signup',5,30),linkRateLimit:limit('signup_link',20,120),operatorRateLimit:limit('signup_operator',5,15),currentUser,audit:event});
   /* ---------- Administrator security ---------- */
   const requireSecurityAdmin = (req: Request, res: Response, next: NextFunction) =>
     currentUser(req) === admin.id ? next() : res.status(403).type('html').send(pages.messagePage('접근 거부', '관리자 로그인이 필요합니다.', false));

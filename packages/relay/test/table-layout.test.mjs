@@ -65,10 +65,16 @@ test('client cards use responsive two columns and selection buttons affect only 
  const button=Object.assign(new ElementFixture(),{dataset:{deviceSelection:'all'},closest(selector){return selector==='form'?form:this;}});
  const listeners=[];
  const doc={addEventListener(type,fn){if(type==='click')listeners.push(fn);},querySelector(){return null;},createElement(){return {setAttribute(){}};}};
- runInNewContext(UI_CLIENT_JS,{document:doc,Element:ElementFixture});
+ runInNewContext(UI_CLIENT_JS,{document:doc,Element:ElementFixture,location:{pathname:'/'}});
  const click=()=>listeners.forEach(fn=>{if(fn.constructor.name!=='AsyncFunction')fn({target:button});});
  // Only the selection handler receives this button; other click handlers do not match it.
  button.closest=function(selector){if(selector==='form')return form;return selector==='button[data-device-selection]'?this:null;};
  click();assert.ok(selected.every(x=>x.checked));assert.equal(other[0].checked,false);assert.equal(unrelated.checked,true);
  button.dataset.deviceSelection='none';click();assert.ok(selected.every(x=>!x.checked));
+});
+
+test('BRC unregister action uses the common danger button style',()=>{
+ const html=inventoryTable([{device_id:'fixture',name:'PC',username:'example',platform:'win32/x64',online:true,paused:0,last_seen:ts}]);
+ assert.match(html,/<a class="btn secondary danger" href="\/admin\/brc\/confirm\?id=fixture&amp;action=remove">등록 해제<\/a>/);
+ assert.doesNotMatch(html,/등록 삭제/);
 });

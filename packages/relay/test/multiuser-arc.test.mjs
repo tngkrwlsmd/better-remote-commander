@@ -223,7 +223,7 @@ test('private operator ingress, BRC and ARC account ownership, one-use registrat
     assert.equal(confirm.status,200);
     const html=await confirm.text();
     assert.match(html,/DELETE_FIXTURE/);
-    assert.match(html,/정말 삭제하시겠습니까/);
+    assert.match(html,/정말 등록 해제하시겠습니까/);assert.match(html,/name="confirm" value="yes" required/);assert.doesNotMatch(html,/등록 삭제/);
     assert.doesNotMatch(html,/name="password"|name="factor"/);
     assert.equal((await get(priv+confirmation,cb)).status,403);
     assert.equal((await get(pub+confirmation,ca)).status,403);
