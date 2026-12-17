@@ -745,7 +745,7 @@ static int guest(void){
  }
  if(bpf_obj_pin(rules,"/sys/fs/bpf/brc/rules")||
     bpf_obj_pin(names,"/sys/fs/bpf/brc/names")||
-    bpf_obj_pin(scopes,"/sys/fs/bpf/brc/scopes"))die("pin policy maps");
+    bpf_obj_pin(scopes,"/sys/fs/bpf/brc/scopes")||bpf_obj_pin(ac,"/sys/fs/bpf/brc/audit_counts")||bpf_obj_pin(ae,"/sys/fs/bpf/brc/audit_events"))die("pin policy maps");
  for(int i=n-1;i>=0;i--)bpf_link__destroy(links[i]);
  bpf_object__close(obj);
  expect("policy retained after controller handles close",access_worker(scope_dir,1),1);
@@ -759,6 +759,18 @@ static int guest(void){
  rule(recovered,scope,"/fixture/revoke/a",R|W|D);
  expect("recovered controller can restore restriction",access_worker(scope_dir,1),1);
  close(recovered);close(recovered_names);close(recovered_scopes);
+ make_dir("/data/file-access-audit/collector");
+ if(chmod("/data/file-access-audit/collector",0700))die("collector state directory");
+ pid_t collect=fork();if(collect<0)die("collector fork");
+ if(!collect){execl("/audit-collector","/audit-collector","/sys/fs/bpf/brc","/data/file-access-audit/collector","--once",NULL);_exit(99);}
+ int cs;if(waitpid(collect,&cs,0)<0||!WIFEXITED(cs)||WEXITSTATUS(cs))die("collector initial snapshot");
+ if(access("/brc-audit-web-test.mjs",F_OK)==0&&run_external("/usr/bin/node","/brc-audit-web-test.mjs","collector-first"))die("collector first verification");
+ audit_worker(scope_dir,5,0);
+ collect=fork();if(collect<0)die("collector restart");
+ if(!collect){execl("/audit-collector","/audit-collector","/sys/fs/bpf/brc","/data/file-access-audit/collector","--once",NULL);_exit(99);}
+ if(waitpid(collect,&cs,0)<0||!WIFEXITED(cs)||WEXITSTATUS(cs))die("collector restarted snapshot");
+ if(access("/brc-audit-web-test.mjs",F_OK)==0&&run_external("/usr/bin/node","/brc-audit-web-test.mjs","collector-second"))die("collector restart verification");
+ printf("BRC_AUDIT_COLLECTOR_RESTART_PASS\n");
  if(scope_drain(scope_dir))die("final scope drain");
  close(scope_dir);
  printf("BRC_PINNED_POLICY_RECOVERY_COMPLETE\n");
@@ -769,7 +781,7 @@ static int guest(void){
   char pin[128];snprintf(pin,sizeof(pin),"/sys/fs/bpf/brc/link%d",i);
   if(unlink(pin))die("unpin LSM link");
  }
- if(unlink("/sys/fs/bpf/brc/rules")||unlink("/sys/fs/bpf/brc/names")||unlink("/sys/fs/bpf/brc/scopes")||
+ if(unlink("/sys/fs/bpf/brc/rules")||unlink("/sys/fs/bpf/brc/names")||unlink("/sys/fs/bpf/brc/scopes")||unlink("/sys/fs/bpf/brc/audit_counts")||unlink("/sys/fs/bpf/brc/audit_events")||
     rmdir("/sys/fs/bpf/brc")||umount("/sys/fs/bpf"))die("cleanup pinned guest policy");
  if(!WIFEXITED(s)||WEXITSTATUS(s)||failures){printf("BRC_GUEST_FAIL\n");return 1;}
  printf("BRC_GUEST_PASS\n");return 0;

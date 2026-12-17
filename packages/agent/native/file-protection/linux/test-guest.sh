@@ -14,6 +14,7 @@ root=$scratch/root
 mkdir -p "$root"
 clang -target bpf -O2 -g -Wall -Werror -c "$here/protection.bpf.c" -o "$root/protection.bpf.o"
 cc -O2 -Wall -Wextra -Werror "$here/guest-test.c" "$libbpf" -lelf -lz -o "$root/init"
+cc -O2 -Wall -Wextra -Werror "$here/audit-collector.c" "$libbpf" -lelf -lz -o "$root/audit-collector"
 copy_libs(){
  ldd "$1" | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' |
  while IFS= read -r p; do mkdir -p "$root$(dirname "$p")"; cp -L "$p" "$root$p"; done
@@ -82,6 +83,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_ACTUAL_KERNEL_AUDIT_WEB_PASS' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_AGENT_PASS 13' "$scratch/guest.log"
 fi
+grep -q 'BRC_AUDIT_COLLECTOR_RESTART_PASS' "$scratch/guest.log"
 grep -q 'BRC_KERNEL_AUDIT_LOSS_PASS' "$scratch/guest.log"
 grep -q 'BRC_KERNEL_AUDIT_PASS' "$scratch/guest.log"
 grep -q 'BRC_GUEST_EXIT 0' "$scratch/guest.log"
