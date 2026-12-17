@@ -156,7 +156,8 @@ static __attribute__((noinline)) long track_one(void *map,u64 *scope,u64 *genera
  u32 mask=((u32)source|(u32)target)&(R|W|D);
  if(!mask&&!(((u32)source|(u32)target)&ANCESTOR))return 0;
  struct inode *inode=0;struct super_block *sb=0;unsigned long ino=0;u16 mode=0;
- if(GET(inode,ctx->source,d_inode)||!inode||GET(mode,inode,i_mode))goto uncertain;
+ struct dentry *source_dentry=ctx->source;
+ if(GET(inode,source_dentry,d_inode)||!inode||GET(mode,inode,i_mode))goto uncertain;
  if((mode&0170000)!=0100000)goto uncertain;
  if(!mask)return 0;
  struct object_key key={.scope=gen};
