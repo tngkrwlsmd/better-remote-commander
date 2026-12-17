@@ -13,6 +13,7 @@
 #include <sys/mount.h>
 #include <sys/wait.h>
 #include <sys/reboot.h>
+#include <sys/syscall.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
@@ -181,6 +182,9 @@ static int worker(void){
  expect("create-only existing write",wr("/fixture/no-create/old",0),1);
  expect("file truncate",truncate("/fixture/private/a",0),0);
  expect("indexed folder descendant hardlink",rd("/fixture/public/private-alias"),0);
+ expect("owner-created later alias stays protected",rd("/fixture/public/later-alias"),0);
+ expect("rename exchange cannot expose destination", (int)syscall(SYS_renameat2,AT_FDCWD,"/fixture/public/exchange",AT_FDCWD,"/fixture/read-blocked/a",2),0);
+ expect("exchange source remains ordinary",rd("/fixture/public/exchange"),1);
  expect("read denial cannot be moved outside",rename("/fixture/read-blocked/a","/fixture/public/leak"),0);
  expect("renamed file retains identity protection",rd("/fixture/relocated/moved"),0);
  expect("replacement at registered name remains protected",rd("/fixture/relocated/selected"),0);
@@ -349,6 +353,7 @@ static int guest(void){
  make_dir("/fixture");const char *dirs[]={"public","private","individual","backup","no-create","readonly","relocated","read-blocked","revoke"};
  for(unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);i++){char p[128];snprintf(p,sizeof(p),"/fixture/%s",dirs[i]);make_dir(p);}
  file("/fixture/public/a","public");file("/fixture/private/a","private");
+ file("/fixture/private/later","protected");file("/fixture/public/exchange","ordinary");
  file("/fixture/individual/keep","keep");file("/fixture/individual/other","other");
  file("/fixture/backup/old","backup");file("/fixture/no-create/old","old");file("/fixture/readonly/a","r");
  file("/fixture/revoke/a","revocable");
@@ -388,11 +393,13 @@ static int guest(void){
  rule(rules,scope,"/fixture/no-create",C|FOLDER);
  rule(rules,scope,"/fixture/readonly",W|FOLDER);
  rule(rules,scope,"/fixture/private/a",R|W|D);
+ rule(rules,scope,"/fixture/private/later",R|W|D);
  rule(rules,scope,"/fixture/read-blocked",R|FOLDER);
  rule(rules,scope,"/fixture/relocated/selected",R|W|D);
  name_rule(names,scope,"/fixture/relocated","selected",R|W|C|D);
  name_rule(names,scope,"/fixture/relocated","absent",R|W|C|D);
  }
+ if(link("/fixture/private/later","/fixture/public/later-alias"))die("owner later alias");
  if(rename("/fixture/relocated/selected","/fixture/relocated/moved"))die("owner rename");
  file("/fixture/relocated/selected","replacement");
  int gate[2];if(pipe(gate))die("pipe");

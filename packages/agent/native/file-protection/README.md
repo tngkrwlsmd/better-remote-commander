@@ -35,7 +35,11 @@ actual web routes over HTTP and WebSocket, disconnects the agent, then reloads
 and compiles the persisted policy into bounded inode and parent/name map entries.
 The actual kernel and BRC tool tests use those rules. This verifies the complete
 fixture data path, not a production policy activation controller. It rejects unsupported objects, mount boundaries, changed
-identities and capacity overflows; it indexes existing hard-link aliases only.
+identities and capacity overflows; it indexes all existing regular descendants for restricted read/write/delete rights,
+including objects that acquire another hardlink after compilation. New descendant
+identities created after compilation still require dynamic tracking. Exchange of
+an existing destination is conservatively treated as a potential two-way move;
+this currently also requires read permission on an overwritten destination.
 
 The isolated supervisor now transfers only synthetic fixture data to a separate
 non-root worker identity before launch. The worker sets no-new-privileges and

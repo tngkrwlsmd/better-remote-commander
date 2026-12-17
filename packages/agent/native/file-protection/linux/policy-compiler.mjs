@@ -72,7 +72,11 @@ export async function compileDraft(snapshot){
      if(a.isSymbolicLink())continue;
      if(a.dev!==s.dev)fail('cross-mount descendant');
      if(a.isDirectory())stack.push({p:child,depth:cur.depth+1});
-     else if(a.isFile()){if(a.nlink>1n&&(mask&(R|W|D)))inode(a,mask&(R|W|D));}
+     else if(a.isFile()){
+      // Track every existing descendant that can be exposed through a later
+      // owner-created hardlink, not just objects already having aliases.
+      if(mask&(R|W|D))inode(a,mask&(R|W|D));
+     }
      else fail('special file in selected subtree');
     }
    }
