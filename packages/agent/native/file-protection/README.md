@@ -36,7 +36,10 @@ and compiles the persisted policy into bounded inode and parent/name map entries
 The actual kernel and BRC tool tests use those rules. The Linux file-receive
 hook also checks descriptors passed over Unix sockets against the receiver's
 policy; real SCM_RIGHTS tests check that protected descriptors are refused
-while ordinary descriptors remain usable. This verifies the complete
+while ordinary descriptors remain usable. The guest additionally exercises actual
+inherited-handle vectored I/O, sendfile, splice, Linux legacy AIO and mprotect
+with paired protected and ordinary files. These tests do not certify io_uring
+or arbitrary device-specific asynchronous I/O. This verifies the complete
 fixture data path, not a production policy activation controller. It rejects unsupported objects, mount boundaries, changed
 identities and capacity overflows; it indexes all existing regular descendants for restricted read/write/delete rights,
 including objects that acquire another hardlink after compilation. New descendant
@@ -188,8 +191,12 @@ protected descendants. The isolated fixture now also compiles actual 128-bit NTF
 for existing selected files and descendants, queries existing objects with a
 non-destructive attribute open below the filter, and checks opened object IDs
 for selected metadata operations. It exercises hardlinks, aliases made after
-compilation, owner renames and replacement paths. These lookups are bounded to
-the synthetic root, not a production-wide race-safe resolver. Unsupported
+compilation, owner renames and replacement paths. The pre-create probes are bounded to the synthetic root. A non-destructive
+FILE_OPEN on the fixture volume is additionally rechecked by its actual opened
+file ID in post-create, before returning the handle. The guest fixture creates
+hardlinks outside the registered root to verify protected alias refusal and
+ordinary alias access. Post-create cancellation cannot undo a destructive open
+or metadata modification, and does not certify a production-wide race-safe resolver. Unsupported
 information classes, name tunneling and concurrent namespace changes remain
 outside its certified coverage.
 The fixture additionally checks non-paging read/write requests against actual

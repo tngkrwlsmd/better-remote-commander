@@ -101,6 +101,19 @@ static BOOLEAN within(PUNICODE_STRING root,PUNICODE_STRING name){
  if(!RtlPrefixUnicodeString(root,name,TRUE))return FALSE;
  return name->Length==root->Length||name->Buffer[root->Length/sizeof(WCHAR)]==L'\\';
 }
+/* Only the NTFS volume containing the synthetic fixture is in scope for
+ * opened-object alias checks outside the registered path prefix. */
+static BOOLEAN fixture_volume(PUNICODE_STRING name){
+ UNICODE_STRING prefix=RTL_CONSTANT_STRING(L"\\Device\\HarddiskVolume");
+ if(!RtlPrefixUnicodeString(&prefix,&Root,TRUE))return FALSE;
+ for(USHORT i=prefix.Length/sizeof(WCHAR);i<Root.Length/sizeof(WCHAR);i++){
+  if(Root.Buffer[i]==L'\\'){
+   UNICODE_STRING volume={(USHORT)((i+1)*sizeof(WCHAR)),(USHORT)((i+1)*sizeof(WCHAR)),Root.Buffer};
+   return RtlPrefixUnicodeString(&volume,name,TRUE);
+  }
+ }
+ return FALSE;
+}
 static FLT_PREOP_CALLBACK_STATUS deny(PFLT_CALLBACK_DATA data){
  data->IoStatus.Status=STATUS_ACCESS_DENIED;data->IoStatus.Information=0;return FLT_PREOP_COMPLETE;
 }
@@ -156,7 +169,7 @@ static BOOLEAN contains_rule(PUNICODE_STRING name){
  return FALSE;
 }
 static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATED_OBJECTS objects,PVOID *context){
- UNREFERENCED_PARAMETER(objects);UNREFERENCED_PARAMETER(context);
+ *context=NULL;
  BRC_REQUEST_SCOPE scope=BrcGetRequestScope(data);
  if(scope==BrcRequestOrdinary)return FLT_PREOP_SUCCESS_NO_CALLBACK;
  // An unknown requestor is not equivalent to an ordinary process. Fail closed
@@ -169,6 +182,7 @@ static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATE
  int directory=0;
  ULONG mask=path_mask(&info->Name,&directory);
  BOOLEAN fixture=within(&Root,&info->Name);
+ BOOLEAN same_volume=fixture_volume(&info->Name);
  if(fixture){
   s=probe_existing(objects,&info->Name,&mask,&directory);
   if(!NT_SUCCESS(s)&&s!=STATUS_OBJECT_NAME_NOT_FOUND&&s!=STATUS_OBJECT_PATH_NOT_FOUND&&s!=STATUS_NO_SUCH_FILE){
@@ -176,24 +190,49 @@ static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATE
   }
  }
  FltReleaseFileNameInformation(info);
- if(!mask)return fixture?FLT_PREOP_SUCCESS_WITH_CALLBACK:FLT_PREOP_SUCCESS_NO_CALLBACK;
  PFLT_IO_PARAMETER_BLOCK io=data->Iopb;
  if(!io->Parameters.Create.SecurityContext)return deny(data);
  ULONG desired=io->Parameters.Create.SecurityContext->DesiredAccess;
  ULONG disposition=io->Parameters.Create.Options>>24,options=io->Parameters.Create.Options&0xffffffu;
+ // An opened, non-destructive handle has an authoritative file ID. Always
+ // validate it before delivering the handle, even if the name is an alias
+ // outside the registered fixture root. Never claim to undo a truncation.
+ BOOLEAN verify_open=same_volume&&disposition==FILE_OPEN&&!(options&FILE_DELETE_ON_CLOSE);
+ if(verify_open)*context=UlongToPtr(1);
+ if(!mask)return (fixture||verify_open)?FLT_PREOP_SUCCESS_WITH_CALLBACK:FLT_PREOP_SUCCESS_NO_CALLBACK;
  if(options&FILE_DIRECTORY_FILE)directory=1;
  struct brc_access a=brc_nt_open(desired,disposition,options,directory,disposition==FILE_CREATE?BRC_MISSING:BRC_EXISTS);
  if(disposition==FILE_OPEN_IF||disposition==FILE_OVERWRITE_IF||disposition==FILE_SUPERSEDE){
   struct brc_access missing=brc_nt_open(desired,disposition,options,directory,BRC_MISSING);
   a.source|=missing.source;a.known=a.known&&missing.known;
  }
- return (!a.known||(a.source&mask))?deny(data):(fixture?FLT_PREOP_SUCCESS_WITH_CALLBACK:FLT_PREOP_SUCCESS_NO_CALLBACK);
+ return (!a.known||(a.source&mask))?deny(data):((fixture||verify_open)?FLT_PREOP_SUCCESS_WITH_CALLBACK:FLT_PREOP_SUCCESS_NO_CALLBACK);
 }
 struct brc_created_handle {ULONG created;};
 static FLT_POSTOP_CALLBACK_STATUS post_create(PFLT_CALLBACK_DATA data,PCFLT_RELATED_OBJECTS objects,PVOID context,FLT_POST_OPERATION_FLAGS flags){
- UNREFERENCED_PARAMETER(context);
- if((flags&FLTFL_POST_OPERATION_DRAINING)||!NT_SUCCESS(data->IoStatus.Status)||data->IoStatus.Status==STATUS_REPARSE||
-    data->IoStatus.Information!=FILE_CREATED)return FLT_POSTOP_FINISHED_PROCESSING;
+ if((flags&FLTFL_POST_OPERATION_DRAINING)||!NT_SUCCESS(data->IoStatus.Status)||data->IoStatus.Status==STATUS_REPARSE)
+  return FLT_POSTOP_FINISHED_PROCESSING;
+ if(context&&data->IoStatus.Information==FILE_OPENED){
+  FILE_ID_INFORMATION id={0};
+  NTSTATUS verified=BrcQueryOpenedFileId(objects,&id);
+  ULONG mask=NT_SUCCESS(verified)?identity_mask(&id):0;
+  // Query the actual opened object rather than trusting the pre-create probe.
+  // Failure to identify a file on the selected volume is not an allow.
+  BOOLEAN blocked=!NT_SUCCESS(verified);
+  if(mask){
+   PFLT_IO_PARAMETER_BLOCK io=data->Iopb;
+   ULONG desired=io->Parameters.Create.SecurityContext->DesiredAccess;
+   ULONG options=io->Parameters.Create.Options&0xffffffu;
+   struct brc_access a=brc_nt_open(desired,FILE_OPEN,options,(options&FILE_DIRECTORY_FILE)!=0,BRC_EXISTS);
+   blocked=!a.known||(a.source&mask)!=0;
+  }
+  if(blocked){
+   FltCancelFileOpen(objects->Instance,objects->FileObject);
+   data->IoStatus.Status=STATUS_ACCESS_DENIED;data->IoStatus.Information=0;
+   return FLT_POSTOP_FINISHED_PROCESSING;
+  }
+ }
+ if(data->IoStatus.Information!=FILE_CREATED)return FLT_POSTOP_FINISHED_PROCESSING;
  struct brc_created_handle *h=NULL;
  NTSTATUS s=FltAllocateContext(Filter,FLT_STREAMHANDLE_CONTEXT,sizeof(*h),NonPagedPoolNx,(PFLT_CONTEXT*)&h);
  if(NT_SUCCESS(s)){

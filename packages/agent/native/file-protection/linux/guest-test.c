@@ -15,6 +15,9 @@
 #include <sys/reboot.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
+#include <sys/sendfile.h>
+#include <linux/aio_abi.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
 #include <grp.h>
@@ -406,6 +409,59 @@ static int receive_fixture_fd(int sock){
  int fd=-1;memcpy(&fd,CMSG_DATA(c),sizeof(fd));
  if(fd<0){errno=EIO;return -1;}return fd;
 }
+/* Actual legacy Linux AIO requests on descriptors opened before admission.
+ * Errors can be returned by submission or by the completion event. */
+static int aio_byte(int fd,int write_op){
+ aio_context_t ctx=0;char byte='z';
+ if(syscall(SYS_io_setup,2,&ctx))return -1;
+ struct iocb cb={.aio_lio_opcode=write_op?IOCB_CMD_PWRITE:IOCB_CMD_PREAD,
+  .aio_fildes=(uint32_t)fd,.aio_buf=(uint64_t)(uintptr_t)&byte,.aio_nbytes=1};
+ struct iocb *list[]={&cb};struct io_event event={0};
+ struct timespec timeout={.tv_sec=5};
+ long submitted=syscall(SYS_io_submit,ctx,1,list);int e=errno,rc=-1;
+ if(submitted==1){
+  long n=syscall(SYS_io_getevents,ctx,1,1,&event,&timeout);
+  if(n==1){if(event.res==1)rc=0;else e=event.res<0?(int)-event.res:EIO;}
+  else e=n<0?errno:ETIMEDOUT;
+ }else if(submitted>=0)e=EIO;
+ if(syscall(SYS_io_destroy,ctx)&&!rc){rc=-1;e=errno;}
+ errno=e;return rc;
+}
+static void special_io_tests(void){
+ int ordinary=open("/fixture/public/a",O_RDWR),out=open("/fixture/public/special-io",O_RDWR|O_CREAT|O_EXCL,0600),p[2];
+ if(ordinary<0||out<0||pipe(p))die("special I/O fixture");
+ char byte='z';struct iovec vec={&byte,1};
+ expect("protected inherited preadv denied",preadv(50,&vec,1,0)<0?-1:0,0);
+ expect("ordinary preadv allowed",preadv(ordinary,&vec,1,0)==1?0:-1,1);
+ expect("protected inherited pwritev denied",pwritev(50,&vec,1,0)<0?-1:0,0);
+ expect("ordinary pwritev allowed",pwritev(ordinary,&vec,1,0)==1?0:-1,1);
+ off_t offset=0;
+ expect("protected sendfile denied",sendfile(out,50,&offset,1)<0?-1:0,0);
+ offset=0;expect("ordinary sendfile allowed",sendfile(out,ordinary,&offset,1)==1?0:-1,1);
+ offset=0;expect("protected splice read denied",splice(50,&offset,p[1],NULL,1,0)<0?-1:0,0);
+ offset=0;expect("ordinary splice read allowed",splice(ordinary,&offset,p[1],NULL,1,0)==1?0:-1,1);
+ offset=0;expect("protected splice write denied",splice(p[0],NULL,50,&offset,1,0)<0?-1:0,0);
+ offset=0;expect("ordinary splice write allowed",splice(p[0],NULL,ordinary,&offset,1,0)==1?0:-1,1);
+ expect("protected Linux AIO read denied",aio_byte(50,0),0);
+ expect("ordinary Linux AIO read allowed",aio_byte(ordinary,0),1);
+ expect("protected Linux AIO write denied",aio_byte(50,1),0);
+ expect("ordinary Linux AIO write allowed",aio_byte(ordinary,1),1);
+ void *view=mmap(NULL,4096,PROT_NONE,MAP_PRIVATE,50,0);
+ expect("protected PROT_NONE mapping has no access",view==MAP_FAILED?-1:0,1);
+ if(view!=MAP_FAILED){
+  expect("protected mprotect cannot acquire read",mprotect(view,4096,PROT_READ),0);
+  munmap(view,4096);
+ }
+ view=mmap(NULL,4096,PROT_NONE,MAP_PRIVATE,ordinary,0);
+ expect("ordinary PROT_NONE mapping allowed",view==MAP_FAILED?-1:0,1);
+ if(view!=MAP_FAILED){
+  expect("ordinary mprotect can acquire read",mprotect(view,4096,PROT_READ),1);
+  munmap(view,4096);
+ }
+ close(p[0]);close(p[1]);close(ordinary);close(out);
+ if(unlink("/fixture/public/special-io"))die("special I/O cleanup");
+ printf("BRC_SPECIAL_IO_TESTED\n");
+}
 static int worker(void){
  setenv("PATH","/bin:/usr/bin",1);setenv("HOME","/fixture/public",1);setenv("LC_ALL","C",1);
 
@@ -462,6 +518,7 @@ static int worker(void){
  close(51);
  printf("BRC_SCM_RIGHTS_RECEIVE_TESTED\n");
  char held;expect("inherited open handle rechecked",read(50,&held,1)<0?-1:0,0);
+ special_io_tests();
  void *held_map=mmap(NULL,1,PROT_READ,MAP_PRIVATE,50,0);expect("inherited handle mmap denied",held_map==MAP_FAILED?-1:0,0);if(held_map!=MAP_FAILED)munmap(held_map,1);
  int fd=open("/fixture/readonly/a",O_RDONLY);
  if(fd>=0){void *m=mmap(NULL,1,PROT_READ,MAP_PRIVATE,fd,0);expect("read-only mmap read",m==MAP_FAILED?-1:0,1);if(m!=MAP_FAILED)munmap(m,1);close(fd);}
@@ -858,7 +915,7 @@ static int guest(void){
  file("/etc/passwd","root:x:0:0:root:/root:/bin/sh\nbrcworker:x:10001:10001:Test worker:/fixture/public:/bin/sh\n");
  file("/etc/group","root:x:0:\nbrcworker:x:10001:\n");
  own_fixture("/fixture");
- int held=open("/fixture/private/a",O_RDONLY);if(held<0||dup2(held,50)<0)die("fixture handle");if(held!=50)close(held);
+ int held=open("/fixture/private/a",O_RDWR);if(held<0||dup2(held,50)<0)die("fixture handle");if(held!=50)close(held);
  struct bpf_object *obj=bpf_object__open_file("/protection.bpf.o",NULL);
  if(!obj||libbpf_get_error(obj))die("open BPF object");
  if(bpf_object__load(obj))die("load BPF");

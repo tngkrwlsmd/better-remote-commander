@@ -35,6 +35,7 @@ $worker=Join-Path $Work 'kernel-fixture-test.exe'
 $tag=[Guid]::NewGuid().ToString('N').Substring(0,12)
 $name="BrcKernelFixture$tag"
 $fixture=Join-Path $env:RUNNER_TEMP "brc-kernel-fixture-$tag"
+$external="$fixture-external"
 $serviceKey="HKLM:\SYSTEM\CurrentControlSet\Services\$name"
 $cert=$null;$created=$false;$loaded=$false;$launcher=$null
 function Read-FixtureShared([string]$Path){
@@ -49,6 +50,9 @@ try {
  foreach($relative in @('public/a.txt','private/a.txt','private/later.txt','individual/keep.txt','individual/other.txt','readonly/old.txt','no-create/old.txt','backup/old.txt','read-denied/old.txt')){[IO.File]::WriteAllText((Join-Path $fixture $relative),'synthetic fixture')}
  New-Item -ItemType HardLink -Path (Join-Path $fixture 'public/private-alias.txt') -Target (Join-Path $fixture 'private/a.txt')|Out-Null
  New-Item -ItemType HardLink -Path (Join-Path $fixture 'public/keep-alias.txt') -Target (Join-Path $fixture 'individual/keep.txt')|Out-Null
+ New-Item -ItemType Directory -Path $external|Out-Null
+ New-Item -ItemType HardLink -Path (Join-Path $external 'private.txt') -Target (Join-Path $fixture 'private/a.txt')|Out-Null
+ New-Item -ItemType HardLink -Path (Join-Path $external 'ordinary.txt') -Target (Join-Path $fixture 'public/a.txt')|Out-Null
  $plan=Join-Path $Work 'fixture-policy.bin'
  $objectPlan=Join-Path $Work 'fixture-objects.bin'
  & node.exe "$Source/policy-plan.mjs" $fixture $plan $worker $objectPlan
@@ -123,7 +127,7 @@ try {
  $result=Get-Content -LiteralPath $out
  $result
  if(Test-Path -LiteralPath $err){Get-Content -LiteralPath $err}
- if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 53/53'){throw 'Real kernel fixture test failed'}
+ if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 57/57'){throw 'Real kernel fixture test failed'}
  if((Read-FixtureShared (Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner access or contents changed'}
  if($result -notcontains 'BRC_WINDOWS_NATIVE_AGENT_PASS 6'){throw 'Real BRC integration failed'}
  if($result -notcontains 'BRC_WINDOWS_RESTRICTED_WORKER_PASS 9/9' -or $result -notcontains 'BRC_WINDOWS_RESTRICTED_JOB_DRAIN_PASS'){throw 'Restricted worker launch or drain verification failed'}
@@ -142,5 +146,6 @@ try {
    if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force}
   }
  }
+ if(Test-Path -LiteralPath $external){Remove-Item -LiteralPath $external -Recurse -Force}
  if(Test-Path -LiteralPath $fixture){Remove-Item -LiteralPath $fixture -Recurse -Force}
 }

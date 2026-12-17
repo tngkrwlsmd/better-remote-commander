@@ -262,6 +262,14 @@ int wmain(int argc,WCHAR **argv){
  check("owner-renamed object cannot be moved by worker",!MoveFileExW(p,q,MOVEFILE_WRITE_THROUGH)&&GetLastError()==ERROR_ACCESS_DENIED);
  join(p,argv[1],L"individual\\keep.txt");
  check("replacement at registered path remains protected",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ // These aliases are deliberately outside the registered synthetic root.
+ // Their FILE_OPEN pre-check has no path rule; the actual opened ID is decisive.
+ if(swprintf_s(p,32768,L"%ls-external\\private.txt",argv[1])<0)return 2;
+ check("external alias read denied by actual opened ID",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ check("external alias write denied by actual opened ID",open_error(p,GENERIC_WRITE,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ if(swprintf_s(p,32768,L"%ls-external\\ordinary.txt",argv[1])<0)return 2;
+ check("external ordinary alias read allowed",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==0);
+ check("external ordinary alias write allowed",open_error(p,GENERIC_WRITE,OPEN_EXISTING,0)==0);
  if(argc==8){
   HANDLE h[4];
   for(unsigned i=0;i<4;i++)h[i]=(HANDLE)(ULONG_PTR)_wcstoui64(argv[i+3],NULL,16);
