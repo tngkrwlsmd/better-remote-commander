@@ -9,6 +9,12 @@
 #define BRC_WORKER_LAUNCH_H
 #include <grp.h>
 #include <linux/capability.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sched.h>
+#include <stddef.h>
+#include <sys/mount.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -36,6 +42,47 @@ static int worker_drop_identity(uid_t uid,gid_t gid){
  if(syscall(SYS_capset,&header,data)||syscall(SYS_capget,&header,data))return -1;
  for(unsigned i=0;i<2;i++)if(data[i].effective||data[i].permitted||data[i].inheritable){errno=EPERM;return -1;}
  return 0;
+}
+/* The policy backend attributes file operations to a managed cgroup.
+ * Do not allow asynchronous kernel submission mechanisms whose attribution
+ * is not verified, or changes to the worker's private mount namespace.
+ * This filter is inherited by children, independent of command names. Ordinary
+ * threads and synchronous file access remain available. clone3 gets ENOSYS
+ * so glibc can use clone for regular threads/processes. */
+static int worker_syscall_boundary(void){
+#if !defined(__x86_64__)
+ errno=ENOTSUP;return -1;
+#else
+ const uint32_t unsupported=SECCOMP_RET_ERRNO|ENOSYS;
+ const uint32_t forbidden=SECCOMP_RET_ERRNO|EPERM;
+ const uint32_t ns=CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|
+  CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET;
+ struct sock_filter code[]={
+  BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,arch)),
+  BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,AUDIT_ARCH_X86_64,1,0),
+  BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_KILL_PROCESS),
+  BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+  BPF_JUMP(BPF_JMP|BPF_JGE|BPF_K,0x40000000u,0,1),
+  BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_KILL_PROCESS),
+#define BRC_SYSCALL(n,r) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(n),0,1),BPF_STMT(BPF_RET|BPF_K,(r))
+  BRC_SYSCALL(SYS_io_uring_setup,unsupported),
+  BRC_SYSCALL(SYS_io_uring_enter,unsupported),
+  BRC_SYSCALL(SYS_io_uring_register,unsupported),
+  BRC_SYSCALL(SYS_io_setup,unsupported),
+  BRC_SYSCALL(SYS_io_submit,unsupported),
+  BRC_SYSCALL(SYS_unshare,forbidden),
+  BRC_SYSCALL(SYS_setns,forbidden),
+  BRC_SYSCALL(SYS_clone3,unsupported),
+#undef BRC_SYSCALL
+  BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_clone,0,3),
+  BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
+  BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,ns,0,1),
+  BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EPERM),
+  BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)
+ };
+ struct sock_fprog prog={.len=(unsigned short)(sizeof(code)/sizeof(code[0])),.filter=code};
+ return prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&prog);
+#endif
 }
 /* Parent retains the unreaped child PID until admission/exec result; this
  * avoids PID reuse between fork and cgroup admission. Child executes no
@@ -67,7 +114,10 @@ static int worker_launch(struct brc_controller *c,uint64_t generation,const stru
   char signal=0;
   if(read(3,&signal,1)!=1||signal!='1'){err=ECANCELED;goto report;}
   close(3);
-  if(worker_drop_identity(s->uid,s->gid)||chdir(s->cwd)){err=errno;goto report;}
+  // Snapshot the trusted mount topology and stop subsequent propagation.
+  // Do this before dropping privilege, but only after admission to the scope.
+  if(unshare(CLONE_NEWNS)||mount(NULL,"/",NULL,MS_REC|MS_PRIVATE,NULL)||
+     worker_drop_identity(s->uid,s->gid)||worker_syscall_boundary()||chdir(s->cwd)){err=errno;goto report;}
   if(prctl(PR_SET_PDEATHSIG,SIGKILL)){err=errno;goto report;}
   if(getppid()!=supervisor){err=ECANCELED;goto report;}
   execve(s->executable,s->argv,s->env);err=errno;

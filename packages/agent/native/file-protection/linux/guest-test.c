@@ -291,6 +291,37 @@ static void provision_tests(void){
  int run_rc=run_cli(run);
  expect("standalone provisioned engine enforces worker access",run_rc,1);
  if(run_rc)die("standalone engine worker prerequisite");
+ // Actual mount changes in the owner namespace must not change what an
+ // admitted worker sees. Underlying normal file changes remain shared.
+ make_dir("/fixture/public/mount-view");make_dir("/fixture/public/mount-source");
+ file("/fixture/public/mount-view/data","A");file("/fixture/public/mount-source/data","B");
+ char *isolated[]={"/brc-controller","run",pins,state,scope,"7001","10001","10001","/init","/fixture/public","/brc-mount-isolation-test",NULL};
+ pid_t mp=fork();if(mp<0)die("mount isolation fork");
+ if(!mp){execv("/brc-controller",isolated);_exit(99);}
+ const struct timespec mpause={.tv_nsec=20000000};
+ unsigned mloops=0;
+ while(access("/fixture/public/mount-ready",F_OK)){
+  if(++mloops>500||waitpid(mp,NULL,WNOHANG)==mp)die("mount isolation readiness");
+  nanosleep(&mpause,NULL);
+ }
+ if(mount("/fixture/public/mount-source","/fixture/public/mount-view",NULL,MS_BIND,NULL))die("owner runtime bind mount");
+ int mfd=open("/fixture/public/mount-view/data",O_RDONLY);char mc=0;
+ if(mfd<0||read(mfd,&mc,1)!=1||mc!='B')die("owner new mount visible");
+ close(mfd);
+ file("/fixture/public/mount-continue","go");
+ int ms,finished_mount=0;
+ for(unsigned i=0;i<500;i++){
+  pid_t w=waitpid(mp,&ms,WNOHANG);
+  if(w==mp){finished_mount=1;break;}
+  if(w<0)die("mount isolation wait");
+  nanosleep(&mpause,NULL);
+ }
+ if(!finished_mount){(void)run_cli(drain);die("mount isolation timed out");}
+ expect("owner mount change not propagated to native worker; async and namespace boundary inherited",WIFEXITED(ms)&&WEXITSTATUS(ms)==0?0:-1,1);
+ if(umount("/fixture/public/mount-view")||unlink("/fixture/public/mount-view/data")||
+    unlink("/fixture/public/mount-source/data")||unlink("/fixture/public/mount-ready")||
+    unlink("/fixture/public/mount-continue")||rmdir("/fixture/public/mount-view")||rmdir("/fixture/public/mount-source"))die("mount isolation cleanup");
+ printf("BRC_WORKER_MOUNT_AND_ASYNC_BOUNDARY_PASS\n");
  // Remove one pin while a trusted controller is supervising a live child.
  // The controller owns a reference; the kernel link must still exist.
  char *hold[]={"/brc-controller","run",pins,state,scope,"7001","10001","10001","/init","/fixture/public","/brc-link-hold-test",NULL};
@@ -1061,6 +1092,31 @@ int main(int argc,char **argv){
  if(argc==2&&!strcmp(argv[1],"--descendant")){int r=rd("/fixture/private/a");return (r<0&&(errno==EACCES||errno==EPERM))?0:1;}
  if(argc==2&&!strcmp(argv[1],"--worker"))return worker();
  if(argc==2&&(!strcmp(argv[1],"--launch-test")||!strcmp(argv[1],"/brc-launch-test")))return launcher_test_worker();
+ if(argc==2&&!strcmp(argv[1],"/brc-mount-isolation-test")){
+  if(getuid()!=WORKER_UID||prctl(PR_GET_SECCOMP,0,0,0,0)!=SECCOMP_MODE_FILTER)return 2;
+  // Kernel submission and namespace entry return fixed errors before
+  // processing arguments. This is a restriction, not async I/O support.
+  if(syscall(SYS_io_uring_setup,0,NULL)!=-1||errno!=ENOSYS)return 3;
+  if(syscall(SYS_io_setup,0,NULL)!=-1||errno!=ENOSYS)return 4;
+  if(unshare(0)!=-1||errno!=EPERM)return 5;
+  pid_t p=fork();if(p<0)return 6;
+  if(!p){
+   if(syscall(SYS_io_uring_enter,-1,0,0,0,NULL,0)!=-1||errno!=ENOSYS)_exit(7);
+   if(unshare(CLONE_NEWUSER)!=-1||errno!=EPERM)_exit(8);
+   _exit(rd("/fixture/public/a")?9:0);
+  }
+  int s;if(waitpid(p,&s,0)!=p||!WIFEXITED(s)||WEXITSTATUS(s))return 10;
+  file("/fixture/public/mount-ready","ready");
+  const struct timespec delay={.tv_nsec=20000000};
+  unsigned loops=0;
+  while(access("/fixture/public/mount-continue",F_OK)){
+   if(++loops>500)return 11;
+   nanosleep(&delay,NULL);
+  }
+  int fd=open("/fixture/public/mount-view/data",O_RDONLY);char c=0;
+  if(fd<0||read(fd,&c,1)!=1||c!='A')return 12;
+  close(fd);return 0;
+ }
  if(argc==2&&!strcmp(argv[1],"/brc-link-hold-test")){
   if(getuid()!=WORKER_UID)return 2;
   int fd=open("/fixture/public/link-ready",O_CREAT|O_EXCL|O_WRONLY,0600);

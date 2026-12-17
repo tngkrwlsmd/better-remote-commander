@@ -85,6 +85,8 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_DRAFT_POLICY_COMPILED' "$scratch/guest.log"
  grep -q 'BRC_MOUNT_BOUNDARY_PASS bound' "$scratch/guest.log"
  grep -q 'BRC_MOUNT_BOUNDARY_PASS unbound' "$scratch/guest.log"
+ grep -q 'BRC_COMPILER_NAMESPACE_CHANGE_REJECTED' "$scratch/guest.log"
+ grep -q 'BRC_WORKER_MOUNT_AND_ASYNC_BOUNDARY_PASS' "$scratch/guest.log"
  grep -q 'BRC_DRAFT_POLICY_LOADED' "$scratch/guest.log"
  grep -q 'BRC_GENERATION_PLANS_COMPILED' "$scratch/guest.log"
  grep -q 'BRC_ATOMIC_GENERATION_REPLACEMENT_COMPLETE' "$scratch/guest.log"
