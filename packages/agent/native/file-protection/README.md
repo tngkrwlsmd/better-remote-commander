@@ -29,10 +29,12 @@ After building the development workspace, optionally set
 shell/direct execution, file tools, Git and background jobs inside that same
 diskless, networkless guest. The script stages only development runtime files.
 
-The guest now compiles the persisted FilePermissions draft into bounded inode and
-parent/name map entries, reloads the saved rules, and exercises those rules in
-actual kernel access tests. This is a quiescent fixture compiler, not an active
-web-to-kernel bridge. It rejects unsupported objects, mount boundaries, changed
+The guest now runs a real, isolated relay and agent on guest-only loopback,
+authenticates an owner, browses synthetic files, creates draft rules using the
+actual web routes over HTTP and WebSocket, disconnects the agent, then reloads
+and compiles the persisted policy into bounded inode and parent/name map entries.
+The actual kernel and BRC tool tests use those rules. This verifies the complete
+fixture data path, not a production policy activation controller. It rejects unsupported objects, mount boundaries, changed
 identities and capacity overflows; it indexes existing hard-link aliases only.
 
 The isolated supervisor now transfers only synthetic fixture data to a separate

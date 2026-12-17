@@ -42,7 +42,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  repo=$(CDPATH= cd -- "$BRC_TEST_AGENT_ROOT" && pwd)
  test -f "$repo/packages/agent/dist/dispatcher.js"
  test -d "$repo/node_modules/.pnpm"
- for p in node_modules packages/agent/dist packages/agent/node_modules packages/agent/package.json packages/shared/dist packages/shared/package.json; do
+ for p in node_modules packages/agent/dist packages/agent/node_modules packages/agent/package.json packages/shared/dist packages/shared/package.json packages/relay/dist packages/relay/node_modules packages/relay/package.json; do
   mkdir -p "$root/brc/$(dirname "$p")"; cp -a "$repo/$p" "$root/brc/$p"
  done
  node_bin=$(command -v node); cp -L "$node_bin" "$root/usr/bin/node"; copy_libs "$node_bin"
@@ -63,6 +63,7 @@ cat "$scratch/guest.log"
 test "$rc" -eq 0
 grep -q 'BRC_GUEST_PASS' "$scratch/guest.log"
 if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
+ grep -q 'BRC_GUEST_WEB_POLICY_SAVED 8' "$scratch/guest.log"
  grep -q 'BRC_DRAFT_POLICY_COMPILED' "$scratch/guest.log"
  grep -q 'BRC_DRAFT_POLICY_LOADED' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_AGENT_PASS 13' "$scratch/guest.log"

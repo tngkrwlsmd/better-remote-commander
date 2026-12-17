@@ -2,13 +2,19 @@
 // Exercise actual owner policy storage, reload and compilation, not hand-coded map masks.
 import fs from 'node:fs/promises';
 import assert from 'node:assert/strict';
+import {randomBytes,randomUUID} from 'node:crypto';
 process.env.BRC_HOME='/fixture-policy';
+process.env.BRC_PLUGINS='none';
 const {FilePermissions}=await import('/brc/packages/agent/dist/runtime/file-permissions.js');
 const {compileDraft}=await import('/brc-policy-compiler.mjs');
 const rights=over=>({read:true,write:true,create:true,delete:true,...over});
 await fs.mkdir('/fixture-policy',{mode:0o700});
 await fs.writeFile('/fixture/relocated/absent','temporary',{flag:'wx'});
-const owner=new FilePermissions('/fixture-policy');
+const {buildRelay}=await import('/brc/packages/relay/dist/app.js');
+const {WsClient}=await import('/brc/packages/agent/dist/transport/ws-client.js');
+const {callTool,listTools}=await import('/brc/packages/agent/dist/dispatcher.js');
+const {configManager}=await import('/brc/packages/agent/dist/core/config-manager.js');
+const {setFilePermissions}=await import('/brc/packages/agent/dist/runtime/file-permissions.js');
 const rules=[
  ['folder','/fixture/private',{read:false,write:false,create:false,delete:false}],
  ['file','/fixture/individual/keep',{read:false,write:false,delete:false}],
@@ -19,11 +25,54 @@ const rules=[
  ['file','/fixture/relocated/selected',{read:false,write:false,delete:false}],
  ['file','/fixture/relocated/absent',{read:false,write:false,delete:false}],
 ];
-for(const [kind,path,over] of rules){
- const r=await owner.admin({action:'add',kind,path,rights:rights(over)});
- assert.equal(r.error,undefined);
- assert.equal(r.enforcement,'unavailable');
- assert.ok(r.rules.some(x=>x.path===path&&x.status==='draft'));
+// The real relay and WsClient run only on guest loopback. No external NIC or
+// credentials are present. Only authenticated owner requests create rules.
+const id=randomUUID();
+const password=randomBytes(24).toString('hex');
+await configManager.setValue('allowedDirectories',['/fixture']);
+const relay=buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3299',trustProxy:false,dbFile:':memory:',sessionSecret:randomBytes(32).toString('hex'),adminUser:'fixture',adminPassword:password,relayVersion:'test'},()=>{});
+let client;
+async function until(fn){
+ for(let i=0;i<200;i++){if(fn())return;await new Promise(r=>setTimeout(r,50));}
+ throw Error('Guest relay/agent connection timeout');
+}
+try{
+ await new Promise((resolve,reject)=>{relay.http.once('error',reject);relay.http.listen(0,'127.0.0.1',resolve);});
+ const base='http://127.0.0.1:'+relay.http.address().port;
+ const owner=relay.store.getUserByName('fixture').id;
+ const token=relay.store.issueDeviceToken(id,owner,'Fixture PC',process.platform);
+ client=new WsClient({relayUrl:base,token,deviceId:id,name:'Fixture PC',agentVersion:'test',coreVersion:'test',tools:listTools(),callTool});
+ client.start();
+ await until(()=>relay.hub.get(id)?.filePermissions===true);
+ const get=(p,cookie='')=>fetch(base+p,{headers:{cookie},redirect:'manual'});
+ const post=(p,b,cookie='')=>fetch(base+p,{method:'POST',headers:{cookie,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams(b),redirect:'manual'});
+ const login=await post('/auth/login',{username:'fixture',password,returnTo:'/brc'});
+ assert.equal(login.status,302);
+ const cookie=login.headers.get('set-cookie').split(';')[0];
+ const {csrf}=await (await get('/api/session/status',cookie)).json();
+ assert.ok(csrf);
+ const url='/brc/file-permissions';
+ const request=(body)=>post(url,{device_id:id,csrf,...body},cookie);
+ const browser=await request({action:'browse',kind:'folder',path:'/fixture'});
+ assert.equal(browser.status,200);assert.match(await browser.text(),/private/);
+ for(const [kind,path,over] of rules){
+  const configured=Object.fromEntries(Object.entries(rights(over)).map(([k,v])=>[k,v?'allow':'deny']));
+  const add=await request({action:'add',kind,path,...configured});
+  assert.equal(add.status,303);
+  const list=await request({action:'list',kind,format:'json'});
+  assert.equal(list.status,200);
+  const r=await list.json();
+  assert.equal(r.enforcement,'unavailable');
+  assert.ok(r.rules.some(x=>x.path===path&&x.status==='draft'));
+ }
+ client.stop();
+ await until(()=>!relay.hub.get(id));
+ const offline=await request({action:'list',kind:'folder',format:'json'});
+ assert.equal(offline.status,409);
+ console.log('BRC_GUEST_WEB_POLICY_SAVED '+rules.length);
+}finally{
+ client?.stop();setFilePermissions(undefined);
+ relay.http.closeAllConnections();await relay.close();await configManager.close();
 }
 const loaded=new FilePermissions('/fixture-policy');
 const snapshot=loaded.draftSnapshot();

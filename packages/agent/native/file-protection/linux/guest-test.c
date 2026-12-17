@@ -18,6 +18,11 @@
 #include <sys/prctl.h>
 #include <grp.h>
 #include <signal.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <linux/reboot.h>
 
 struct bpf_object; struct bpf_program; struct bpf_link;
@@ -61,6 +66,18 @@ static void own_fixture(const char *p){
   own_fixture(child);
  }
  closedir(d);
+}
+/* QEMU has no NIC. Bring up guest-local loopback for the real HTTP/WS test. */
+static void setup_loopback(void){
+ int fd=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);if(fd<0)die("loopback socket");
+ struct ifreq req={0};strcpy(req.ifr_name,"lo");
+ struct sockaddr_in addr={.sin_family=AF_INET,.sin_addr={.s_addr=htonl(INADDR_LOOPBACK)}};
+ memcpy(&req.ifr_addr,&addr,sizeof(addr));
+ if(ioctl(fd,SIOCSIFADDR,&req))die("loopback address");
+ if(ioctl(fd,SIOCGIFFLAGS,&req))die("loopback flags");
+ req.ifr_flags|=IFF_UP;
+ if(ioctl(fd,SIOCSIFFLAGS,&req))die("loopback up");
+ close(fd);
 }
 static void drop_worker_privileges(void){
  if(setgroups(0,NULL)||setgid(WORKER_GID)||setuid(WORKER_UID))die("drop worker identity");
@@ -249,6 +266,7 @@ static int guest(void){
  int names=bpf_object__find_map_fd_by_name(obj,"names");if(scopes<0||rules<0||names<0)die("maps");
  uint32_t one=1;if(bpf_map_update_elem(scopes,&scope,&one,0))die("scope map");
  if(access("/brc-policy-plan.mjs",F_OK)==0){
+  setup_loopback();
   if(run_external("/usr/bin/node","/brc-policy-plan.mjs",NULL))die("compile saved policy");
   load_plan(rules,names,scope);
  }else{
