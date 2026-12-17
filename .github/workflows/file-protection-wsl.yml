@@ -14,12 +14,18 @@ permissions:
 jobs:
   wsl2:
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 27
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Verify bounded process runner
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          & packages/agent/native/file-protection/wsl/bounded-process-test.ps1
       - name: Actual WSL2 shared paths and Linux kernel enforcement
+        timeout-minutes: 24
         shell: pwsh
         run: |
           & packages/agent/native/file-protection/wsl/test-shared.ps1
