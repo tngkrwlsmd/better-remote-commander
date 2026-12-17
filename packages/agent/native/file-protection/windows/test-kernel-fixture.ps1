@@ -37,6 +37,13 @@ $name="BrcKernelFixture$tag"
 $fixture=Join-Path $env:RUNNER_TEMP "brc-kernel-fixture-$tag"
 $serviceKey="HKLM:\SYSTEM\CurrentControlSet\Services\$name"
 $cert=$null;$created=$false;$loaded=$false;$launcher=$null
+function Read-FixtureShared([string]$Path){
+ $stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+ try{
+  $reader=[IO.StreamReader]::new($stream)
+  try{return $reader.ReadToEnd()}finally{$reader.Dispose()}
+ }finally{$stream.Dispose()}
+}
 try {
  foreach($sub in @('public','private','individual','readonly','no-create','backup','read-denied')){New-Item -ItemType Directory -Path (Join-Path $fixture $sub) -Force|Out-Null}
  foreach($relative in @('public/a.txt','private/a.txt','private/later.txt','individual/keep.txt','individual/other.txt','readonly/old.txt','no-create/old.txt','backup/old.txt','read-denied/old.txt')){[IO.File]::WriteAllText((Join-Path $fixture $relative),'synthetic fixture')}
@@ -106,7 +113,7 @@ try {
  if($LASTEXITCODE){throw 'Filter instance check failed'}
  # The PowerShell launcher itself is ordinary. Only its subsequently created
  # children are scoped. These checks use the same owner and same NTFS ACLs.
- if([IO.File]::ReadAllText((Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner precondition failed'}
+ if((Read-FixtureShared (Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner precondition failed'}
  New-Item -ItemType HardLink -Path (Join-Path $fixture 'public/later-alias.txt') -Target (Join-Path $fixture 'private/later.txt')|Out-Null
  Move-Item -LiteralPath (Join-Path $fixture 'individual/keep.txt') -Destination (Join-Path $fixture 'public/owner-moved.txt')
  [IO.File]::WriteAllText((Join-Path $fixture 'individual/keep.txt'),'replacement')
@@ -117,7 +124,7 @@ try {
  $result
  if(Test-Path -LiteralPath $err){Get-Content -LiteralPath $err}
  if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 50/50'){throw 'Real kernel fixture test failed'}
- if([IO.File]::ReadAllText((Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner access or contents changed'}
+ if((Read-FixtureShared (Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner access or contents changed'}
  if($result -notcontains 'BRC_WINDOWS_NATIVE_AGENT_PASS 6'){throw 'Real BRC integration failed'}
  'BRC_WINDOWS_KERNEL_OWNER_UNAFFECTED'
 }finally{
