@@ -87,7 +87,13 @@ LSM link and its map IDs before apply/status/run. It refuses to overwrite
 existing pins or retire an engine containing policies, retains actual link
 references for the worker lifetime, and supports draining even with missing
 pins. The isolated guest verifies provisioning, refusal cases, worker access,
-pin loss, retirement and reprovisioning. This is a local lifecycle primitive,
+pin loss, retirement and reprovisioning. The running native supervisor now
+periodically checks exact pinned map/link identities and committed manifest
+contents, retains link references through draining, and handles SIGTERM/SIGINT
+by draining the managed scope. The guest injects pin loss and map corruption
+without an external status command and checks termination of the worker and
+its descendants. This is periodic health detection, not protection against a
+hostile root or an uncatchable supervisor death. This is a local lifecycle primitive,
 not a boot installer; a crash leaving incomplete pins requires inspection.
 The live guest test keeps the authenticated relay connection open while web
 add/update/remove requests compile and activate new generations, drain and

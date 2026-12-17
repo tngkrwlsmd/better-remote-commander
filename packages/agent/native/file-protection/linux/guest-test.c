@@ -171,14 +171,67 @@ static void provision_tests(void){
  if(unlink(name))die("remove test pin");
  fd=bpf_link_get_fd_by_id(info.id);
  expect("live supervisor retains unpinned kernel link",fd>=0?0:-1,1);
- // Status must report missing pin, and drain must work even without pins.
+ // Do not call status/drain first: the running supervisor must discover
+ // pin loss and terminate the whole scope on its own.
+ int s,finished=0;
+ for(unsigned i=0;i<1000;i++){
+  pid_t w=waitpid(p,&s,WNOHANG);
+  if(w==p){finished=1;break;}
+  if(w<0)die("wait monitored worker");
+  nanosleep(&delay,NULL);
+ }
+ if(!finished){(void)run_cli(drain);die("automatic pin-loss drain timed out");}
+ expect("automatic pin-loss supervisor failure",WIFEXITED(s)&&WEXITSTATUS(s)==2?0:-1,1);
+ int scfd=open(scope,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+ if(scfd<0)die("monitor scope open");
+ expect("automatic pin-loss drained all descendants",scope_populated(scfd),1);
  expect("missing pin fails health check",run_cli(status)==2?0:-1,1);
  expect("drain available with missing pin",run_cli(drain),1);
- int s;if(waitpid(p,&s,0)<0)die("wait drained worker");
  if(fd<0||bpf_obj_pin(fd,name))die("restore test pin");
  close(fd);
  if(unlink("/fixture/public/link-ready"))die("remove readiness marker");
  expect("restored pin permits verified launch",run_cli(run),1);
+ // Independently mutate one committed mask, without asking status to drain.
+ p=fork();if(p<0)die("manifest monitor fork");
+ if(!p){execv("/brc-controller",hold);_exit(99);}
+ loops=0;
+ while(access("/fixture/public/link-ready",F_OK)){
+  if(++loops>500)die("manifest worker readiness");
+  nanosleep(&delay,NULL);
+ }
+ int map=bpf_obj_get("/sys/fs/bpf/brc-provision-test/rules");
+ struct brc_generation plan={0};
+ if(map<0||generation_read("/brc-generation-b.plan",7001,&plan)||!plan.ni)die("manifest monitor setup");
+ uint32_t changed=plan.inodes[0].mask^R;
+ if(bpf_map_update_elem(map,&plan.inodes[0].key,&changed,2))die("manifest monitor tamper");
+ finished=0;
+ for(unsigned i=0;i<1000;i++){
+  pid_t w=waitpid(p,&s,WNOHANG);
+  if(w==p){finished=1;break;}
+  if(w<0)die("wait manifest monitor");
+  nanosleep(&delay,NULL);
+ }
+ if(!finished){(void)run_cli(drain);die("automatic manifest drain timed out");}
+ expect("automatic manifest supervisor failure",WIFEXITED(s)&&WEXITSTATUS(s)==2?0:-1,1);
+ expect("automatic manifest drained all descendants",scope_populated(scfd),1);
+ if(bpf_map_update_elem(map,&plan.inodes[0].key,&plan.inodes[0].mask,2))die("restore monitored manifest");
+ generation_free(&plan);close(map);
+ if(unlink("/fixture/public/link-ready"))die("manifest readiness cleanup");
+ expect("restored manifest permits verified launch",run_cli(run),1);
+ // Graceful supervisor stop must drain descendants, not just the main PID.
+ p=fork();if(p<0)die("signal monitor fork");
+ if(!p){execv("/brc-controller",hold);_exit(99);}
+ loops=0;
+ while(access("/fixture/public/link-ready",F_OK)){
+  if(++loops>500)die("signal worker readiness");
+  nanosleep(&delay,NULL);
+ }
+ if(kill(p,SIGTERM))die("stop supervisor");
+ if(waitpid(p,&s,0)<0)die("wait stopped supervisor");
+ expect("supervisor stop drains descendants",scope_populated(scfd),1);
+ close(scfd);
+ if(unlink("/fixture/public/link-ready"))die("signal readiness cleanup");
+ printf("BRC_CONTINUOUS_HEALTH_SUPERVISION_PASS\n");
  expect("remove policy before engine retirement",run_cli(remove),1);
  expect("standalone engine retirement",run_cli(retire),1);
  expect("retired engine cannot admit",run_cli(run)==2?0:-1,1);
@@ -744,7 +797,9 @@ int main(int argc,char **argv){
   if(getuid()!=WORKER_UID)return 2;
   int fd=open("/fixture/public/link-ready",O_CREAT|O_EXCL|O_WRONLY,0600);
   if(fd<0)return 2;
-  close(fd);for(;;)pause();
+  close(fd);pid_t descendant=fork();if(descendant<0)return 2;
+  // The health monitor must drain both the direct worker and its descendant.
+  for(;;)pause();
  }
  if(getpid()!=1){fprintf(stderr,"Guest only\n");return 2;}
  int r=guest();printf("BRC_GUEST_EXIT %d\n",r);sync();reboot(RB_POWER_OFF);return r;
