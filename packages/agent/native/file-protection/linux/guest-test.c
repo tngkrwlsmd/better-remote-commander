@@ -157,7 +157,7 @@ static void audit_tests(void){
 static void broker_tests(void){
  if(access("/brc-broker-client-test.mjs",F_OK))return;
  const char *pins="/sys/fs/bpf/brc-broker-test",*state="/control/broker-test",*scope="/sys/fs/cgroup/brc-broker-test";
- if(mkdir(pins,0700)||mkdir(state,0700)||mkdir(scope,0755)||mkdir("/brc-broker-socket",0711)||mkdir("/fixture/live-worker",0755))die("broker fixture directories");
+ if(mkdir(pins,0700)||mkdir(state,0700)||mkdir(scope,0755)||mkdir("/brc-broker-socket",0711)||mkdir("/fixture/live-worker",0755)||mkdir("/brc-broker-control",0700)||chown("/brc-broker-control",10002,10002))die("broker fixture directories");
  file("/fixture/live-worker/one","one-fixture");file("/fixture/live-worker/two","two-fixture");
  own_fixture("/fixture/live-worker");
  char *provision[]={"/brc-controller","provision",(char*)pins,(char*)state,(char*)scope,"/protection.bpf.o",NULL};
@@ -201,7 +201,8 @@ static void broker_tests(void){
   if(unlink(path))die("broker state cleanup");
  }
  if(rmdir(pins)||rmdir(state)||rmdir(scope)||rmdir("/brc-broker-socket")||
-    run_external("/usr/bin/rm","-rf","/fixture/live-worker"))die("broker cleanup");
+    run_external("/usr/bin/rm","-rf","/fixture/live-worker")||
+    run_external("/usr/bin/rm","-rf","/brc-broker-control"))die("broker cleanup");
  printf("BRC_PRIVILEGED_BROKER_PEER_AND_CLEANUP_PASS\n");
 }
 static void provision_tests(void){

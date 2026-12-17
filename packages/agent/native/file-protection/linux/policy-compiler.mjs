@@ -6,7 +6,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {assertSameMount,readMountTopology} from './mount-boundaries.mjs';
 const R=1,W=2,C=4,D=8,FOLDER=16,ANCESTOR=32;
-const INODE_LIMIT=120000,NAME_LIMIT=8192;
+const INODE_LIMIT=120000,NAME_LIMIT=8192,SCAN_BATCH=32;
+const directoryStamp=s=>identity(s)+':'+s.mtimeNs+':'+s.ctimeNs;
 const fail=msg=>{throw Error('Cannot compile file policy: '+msg);};
 const identity=s=>s.dev+':'+s.ino+':'+s.birthtimeNs;
 function device(dev){
@@ -25,7 +26,8 @@ export async function compileDraft(snapshot){
  if(process.platform!=='linux')fail('requires Linux');
  if(!snapshot||!Array.isArray(snapshot.rules)||snapshot.rules.length>128)fail('invalid snapshot');
  const topology=await readMountTopology();
- const inodes=new Map(),names=new Map();
+ const inodes=new Map(),names=new Map(),directories=new Map();
+ const remember=(p,s)=>{const stamp=directoryStamp(s),previous=directories.get(p);if(previous!==undefined&&previous!==stamp)fail('directory changed during compilation');directories.set(p,stamp);};
  let visited=0;
  const insert=(map,key,mask)=>{
   map.set(key,(map.get(key)||0)|mask);
@@ -51,6 +53,7 @@ export async function compileDraft(snapshot){
   inode(s,flags);
   const parent=await checked(path.dirname(p));
   if(!parent.isDirectory()||parent.dev!==s.dev)fail('mount boundary');
+  remember(path.dirname(p),parent);
   // Keep the registered name protected after an owner moves or replaces
   // an object. A restrictive file reservation also denies recreation.
   reservation(parent,path.basename(p),flags|(kind==='file'?C:0));
@@ -58,6 +61,7 @@ export async function compileDraft(snapshot){
   while(ancestor!=='/'){
    const a=await checked(ancestor);
    if(a.dev!==s.dev)fail('cross-mount ancestry');
+   remember(ancestor,a);
    inode(a,ANCESTOR);
    ancestor=path.dirname(ancestor);
   }
@@ -66,25 +70,46 @@ export async function compileDraft(snapshot){
    while(stack.length){
     const cur=stack.pop();
     if(cur.depth>=48)fail('directory depth limit');
-    const dir=await fs.opendir(cur.p);
+    const before=await checked(cur.p);
+    if(!before.isDirectory()||before.dev!==s.dev||await fs.realpath(cur.p)!==cur.p)fail('directory identity changed');
+    remember(cur.p,before);
+    const dir=await fs.opendir(cur.p,{bufferSize:256});
+    let batch=[];
+    const consume=async ()=>{
+     // Bound outstanding stat requests and settle all of them on error.
+     const paths=batch;batch=[];
+     const results=await Promise.allSettled(paths.map(p=>fs.lstat(p,{bigint:true})));
+     for(let i=0;i<paths.length;i++){
+      const result=results[i];if(result.status==='rejected')throw result.reason;
+      const a=result.value,child=paths[i];
+      if(a.isSymbolicLink())continue;
+      if(!a.ino||a.dev!==s.dev)fail('cross-mount or invalid descendant');
+      if(a.isDirectory()){remember(child,a);stack.push({p:child,depth:cur.depth+1});}
+      else if(a.isFile()){if(mask&(R|W|D))inode(a,mask&(R|W|D));}
+      else fail('special file in selected subtree');
+     }
+    };
     for await(const ent of dir){
      if(++visited>250000)fail('subtree enumeration limit');
-     nameHex(ent.name);
-     const child=path.join(cur.p,ent.name);
-     const a=await fs.lstat(child,{bigint:true});
-     if(a.isSymbolicLink())continue;
-     if(a.dev!==s.dev)fail('cross-mount descendant');
-     if(a.isDirectory())stack.push({p:child,depth:cur.depth+1});
-     else if(a.isFile()){
-      // Track every existing descendant that can be exposed through a later
-      // owner-created hardlink, not just objects already having aliases.
-      if(mask&(R|W|D))inode(a,mask&(R|W|D));
-     }
-     else fail('special file in selected subtree');
+     nameHex(ent.name);batch.push(path.join(cur.p,ent.name));
+     if(batch.length===SCAN_BATCH)await consume();
     }
+    if(batch.length)await consume();
+    remember(cur.p,await checked(cur.p));
    }
   }
   if(identity(await checked(p))!==rule.identity)fail('identity changed during compilation');
+ }
+ // Recheck all observed directories after the scan. This detects observed
+ // namespace mutations, not atomic snapshot isolation or post-apply changes.
+ const entries=[...directories];
+ for(let i=0;i<entries.length;i+=SCAN_BATCH){
+  const batch=entries.slice(i,i+SCAN_BATCH);
+  const results=await Promise.allSettled(batch.map(async ([p,stamp])=>{
+   const s=await checked(p);
+   if(!s.isDirectory()||directoryStamp(s)!==stamp)fail('directory changed during compilation');
+  }));
+  const error=results.find(r=>r.status==='rejected');if(error)throw error.reason;
  }
  // Detect same-device bind mounts and topology changes observed during compilation.
  // This is a snapshot guard, not continuous namespace monitoring.

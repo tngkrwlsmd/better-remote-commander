@@ -44,7 +44,10 @@ identities created after compilation still require dynamic tracking. The compile
 also checks the actual Linux mount table before and after compilation and rejects
 nested or ancestor mount points, including same-device bind mounts; the isolated
 guest tests a real bind mount with a space in its name and normal compilation
-after unmounting. This does not prevent mounts created after publication. Linux
+after unmounting. The compiler bounds parallel metadata requests to 32 and checks directory
+identity/change timestamps during traversal and after enumeration. This detects
+observed namespace changes but is not an atomic filesystem snapshot. It does not
+prevent changes after publication, including new mounts. Linux
 invokes the inode rename hook in both directions for exchange; the guest checks
 that an exchange cannot reveal a read-protected destination while an ordinary
 overwrite still requires only destination write/delete permissions.
@@ -111,7 +114,11 @@ root-selected worker binaries and entry points. No peer may request arbitrary
 privileged execution. The isolated guest runs a genuinely non-root control
 client and the original BRC dispatcher, checks denied and allowed reads,
 rejects an unauthorized peer and malformed operations, and tests shutdown and
-cleanup. This broker is not yet wired into the installed agent or boot service.
+cleanup. The reusable broker session now connects the actual relay and web policy editor
+from a non-root control process to the separate protected worker, with persisted
+policy recovery after session restart, serialized mutation, and closed admission
+on shutdown. The guest verifies this full path. This is still not the installed
+agent or boot service.
 The live guest test keeps the authenticated relay connection open while web
 add/update/remove requests compile and activate new generations, drain and
 replace the persistent unprivileged BRC dispatcher, and exercise actual file

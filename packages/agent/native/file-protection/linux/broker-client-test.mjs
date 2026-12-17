@@ -5,6 +5,8 @@ import net from 'node:net';
 import readline from 'node:readline';
 import {once} from 'node:events';
 import {compileDraft} from '/brc-policy-compiler.mjs';
+import {BrokerClient,BrokerPolicySession} from '/brc-broker-session.mjs';
+import {randomBytes,randomUUID} from 'node:crypto';
 assert.equal(process.getuid(),10002);
 const socket='/brc-broker-socket/control.sock',work='/fixture/live-worker';
 await assert.rejects(fs.access('/control/broker-test'),{code:'EACCES'});
@@ -52,3 +54,76 @@ try{
  assert.equal(await request('remove '+generation),'RESULT 0');
  console.log('BRC_PRIVILEGED_BROKER_REAL_AGENT_PASS');
 }finally{worker.destroy();}
+
+// The relay-connected control agent itself is non-root and can reach the
+// kernel only through the fixed-operation, peer-authenticated broker.
+process.env.BRC_HOME='/brc-broker-control/home';
+process.env.BRC_PLUGINS='none';
+const {FilePermissions,setFilePermissions}=await import('/brc/packages/agent/dist/runtime/file-permissions.js');
+const {WsClient}=await import('/brc/packages/agent/dist/transport/ws-client.js');
+const {listTools}=await import('/brc/packages/agent/dist/dispatcher.js');
+const {AgentError}=await import('/brc/packages/agent/dist/runtime/errors.js');
+const {configManager}=await import('/brc/packages/agent/dist/core/config-manager.js');
+const {buildRelay}=await import('/brc/packages/relay/dist/app.js');
+let session=new BrokerPolicySession(new BrokerClient(socket));
+class ManagedPolicy extends FilePermissions{
+ assertWorkAvailable(){
+  super.assertWorkAvailable();
+  if(!session.ready)throw new AgentError('FILE_PROTECTION_UNAVAILABLE','Protected worker unavailable');
+ }
+ async admin(req){
+  if(['list','browse'].includes(req.action))return super.admin(req);
+  try{return await session.change(()=>super.admin(req),()=>this.draftSnapshot());}
+  catch{return {error:'Protected worker unavailable'};}
+ }
+}
+const policy=new ManagedPolicy();
+const id=randomUUID(),password=randomBytes(24).toString('hex');
+const relay=buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3299',trustProxy:false,dbFile:':memory:',sessionSecret:randomBytes(32).toString('hex'),adminUser:'fixture',adminPassword:password,relayVersion:'test'},()=>{});
+let client;
+try{
+ await session.initialize(()=>policy.draftSnapshot());
+ await new Promise((r,j)=>{relay.http.once('error',j);relay.http.listen(0,'127.0.0.1',r);});
+ const base='http://127.0.0.1:'+relay.http.address().port;
+ const owner=relay.store.getUserByName('fixture').id,token=relay.store.issueDeviceToken(id,owner,'Broker live guest',process.platform);
+ client=new WsClient({relayUrl:base,token,deviceId:id,name:'Broker live guest',agentVersion:'test',coreVersion:'test',tools:listTools(),filePermissions:policy,concurrency:1,callTool:(name,args)=>session.dispatch(name,args)});
+ client.start();
+ for(let i=0;i<200&&!relay.hub.get(id)?.filePermissions;i++)await new Promise(r=>setTimeout(r,50));
+ assert.equal(relay.hub.get(id)?.filePermissions,true);
+ const post=(p,b,cookie='')=>fetch(base+p,{method:'POST',headers:{cookie,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams(b),redirect:'manual'});
+ const login=await post('/auth/login',{username:'fixture',password,returnTo:'/brc'});
+ assert.equal(login.status,302);
+ const cookie=login.headers.get('set-cookie').split(';')[0];
+ const {csrf}=await(await fetch(base+'/api/session/status',{headers:{cookie}})).json();
+ const request=over=>post('/brc/file-permissions',{device_id:id,csrf,kind:'file',action:'list',...over},cookie);
+ const read=async(name,deny)=>{
+  const result=await relay.hub.call(id,'read_files',{path:work,files:[{path:name}]});
+  if(deny){assert.equal(result.isError,true);assert.match(JSON.stringify(result),/EACCES|Permission denied/i);}
+  else{assert.ok(!result.isError);assert.match(JSON.stringify(result),new RegExp(name+'-fixture'));}
+ };
+ await read('one',false);
+ assert.equal((await request({action:'add',path:file,read:'deny',write:'allow',delete:'allow'})).status,303);
+ await read('one',true);await read('two',false);
+ const list=await(await request({format:'json'})).json(),rule=list.rules[0];
+ // Restart the control session without clearing the persisted restrictions.
+ await session.close();
+ session=new BrokerPolicySession(new BrokerClient(socket));
+ await session.initialize(()=>new FilePermissions().draftSnapshot());
+ await read('one',true);await read('two',false);
+ assert.equal((await request({action:'update',id:rule.id,read:'allow',write:'deny',delete:'allow'})).status,303);
+ await read('one',false);
+ const denied=await relay.hub.call(id,'run_command',{cwd:work,command:'printf bad > one',raw:true});
+ assert.notEqual(denied.structuredContent?.exitCode,0);
+ assert.equal(await fs.readFile(file,'utf8'),'one-fixture');
+ assert.equal((await request({action:'remove',id:rule.id})).status,303);
+ await read('one',false);
+ await session.close({remove:true});
+ assert.equal(session.ready,false);
+ const stopped=await relay.hub.call(id,'read_files',{path:work,files:[{path:'one'}]});
+ assert.equal(stopped.isError,true);
+ console.log('BRC_NONROOT_BROKER_WEB_RESTART_PASS');
+}finally{
+ client?.stop();setFilePermissions(undefined);
+ relay.http.closeAllConnections();await relay.close();await configManager.close();
+ await session.close({remove:true});
+}

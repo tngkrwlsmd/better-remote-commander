@@ -1,0 +1,128 @@
+// Reusable control-side adapter for the fixed-operation local native broker.
+// Deliberately not enabled by the installed agent until production isolation is verified.
+import net from 'node:net';
+import {randomBytes} from 'node:crypto';
+import {PolicyTransition} from './policy-transition.mjs';
+import {compileDraft} from './brc-policy-compiler.mjs';
+const generation=()=>String((randomBytes(8).readBigUInt64LE()&0x3fffffffffffffffn)|0x6000000000000000n);
+const MAX_PLAN=32*1024*1024,MAX_REPLY=1048600,MAX_REQUEST=262144;
+const timeout=120000;
+function connect(socket){
+ return new Promise((resolve,reject)=>{
+  const s=net.createConnection(socket);
+  // An error after connection must also have a listener until its owner attaches.
+  s.on('error',reject);
+  s.setTimeout(timeout,()=>s.destroy(Error('Protection broker timeout')));
+  s.once('connect',()=>resolve(s));
+ });
+}
+export class BrokerClient{
+ constructor(socket){this.socket=socket;}
+ async command(op,id,text){
+  if(!['drain','recover','status','remove','apply'].includes(op))throw Error('Invalid broker operation');
+  if(['status','remove','apply'].includes(op)&&!(/^[1-9]\d{0,19}$/.test(id)))throw Error('Invalid generation');
+  const payload=op==='apply'?Buffer.from(text):null;
+  if(payload&&(!payload.length||payload.length>MAX_PLAN))throw Error('Invalid plan size');
+  const s=await connect(this.socket);
+  try{
+   s.write(op+(id?' '+id:'')+(payload?' '+payload.length:'')+'\n');
+   s.end(payload??undefined);
+   let result='',n=0;
+   for await(const chunk of s){n+=chunk.length;if(n>128)throw Error('Invalid broker reply');result+=chunk.toString('ascii');}
+   if(result!=='RESULT 0\n')throw Error('Protection broker rejected '+op);
+  }finally{s.destroy();}
+ }
+ async worker(id){
+  const socket=await connect(this.socket);
+  let dead=false,ready=false,buffer='',pending=new Map(),next=0;
+  let readyResolve,readyReject;
+  const started=new Promise((r,j)=>{readyResolve=r;readyReject=j;});
+  const startTimer=setTimeout(()=>fail(Error('Protected worker start timeout')),15000);
+  function fail(e){
+   if(dead)return;dead=true;clearTimeout(startTimer);readyReject(e);
+   for(const p of pending.values()){clearTimeout(p.timer);p.reject(e);}
+   pending.clear();socket.destroy();
+  }
+  const closed=new Promise(r=>socket.once('close',()=>{fail(Error('Protected worker disconnected'));r();}));
+  socket.on('error',fail);
+  socket.setEncoding('utf8');
+  socket.on('data',chunk=>{
+   try{
+    buffer+=chunk;
+    let end;
+    while((end=buffer.indexOf('\n'))>=0){
+     const line=buffer.slice(0,end);buffer=buffer.slice(end+1);
+     if(Buffer.byteLength(line)>MAX_REPLY)throw Error('Worker reply exceeds limit');
+     if(!line.startsWith('BRC_RPC '))continue;
+     const reply=JSON.parse(line.slice(8));
+     if(!ready&&reply.ready===true){ready=true;clearTimeout(startTimer);readyResolve();continue;}
+     const p=pending.get(reply.id);
+     if(!ready||!p||!reply.result||typeof reply.result!=='object')throw Error('Invalid worker reply');
+     pending.delete(reply.id);clearTimeout(p.timer);p.resolve(reply.result);
+    }
+    if(Buffer.byteLength(buffer)>MAX_REPLY)throw Error('Worker reply exceeds limit');
+   }catch(e){fail(e);}
+  });
+  socket.write('run '+id+'\n');
+  try{await started;}catch(e){socket.destroy();await closed;throw e;}
+  return {get alive(){return !dead;},closed,close(){socket.destroy();},
+   call(name,args){
+    if(dead||!ready||pending.size>=16)return Promise.reject(Error('Protected worker unavailable or busy'));
+    const id=++next,line=JSON.stringify({id,name,args})+'\n';
+    if(Buffer.byteLength(line)>MAX_REQUEST)return Promise.reject(Error('Worker request exceeds limit'));
+    return new Promise((resolve,reject)=>{
+     const timer=setTimeout(()=>fail(Error('Protected worker response timeout')),60000);
+     pending.set(id,{resolve,reject,timer});
+     socket.write(line,e=>{if(e)fail(e);});
+    });
+   }};
+ }
+}
+export class BrokerPolicySession{
+ #gate=new PolicyTransition();
+ #channel;
+ #generation;
+ #closed=false;
+ constructor(client){this.client=client;}
+ get ready(){return !this.#closed&&this.#gate.ready&&!!this.#channel?.alive;}
+ get changing(){return this.#gate.changing;}
+ async #drain(){
+  const old=this.#channel;this.#channel=undefined;
+  try{await this.client.command('drain');}
+  finally{if(old){old.close();await old.closed;}}
+ }
+ async #activate(snapshot){
+  const plan=await compileDraft(snapshot),id=generation();
+  await this.client.command('apply',id,plan.text);
+  this.#generation=id;
+  await this.client.command('status',id);
+  this.#channel=await this.client.worker(id);
+ }
+ async initialize(snapshot){
+  if(this.#closed)throw Error('Session closed');
+  return this.#gate.change(async()=>{
+   await this.#drain();await this.client.command('recover');
+   try{await this.#activate(snapshot());}catch(e){await this.#drain();throw e;}
+  });
+ }
+ async change(save,snapshot){
+  if(this.#closed)throw Error('Session closed');
+  return this.#gate.change(async()=>{
+   await this.#drain();
+   try{const result=await save();await this.#activate(snapshot());return result;}
+   catch(e){await this.#drain();throw e;}
+  });
+ }
+ async dispatch(name,args){
+  if(!this.ready)throw Error('Protected worker unavailable');
+  const channel=this.#channel,id=this.#generation;
+  return this.#gate.admit(()=>this.client.command('status',id),()=>channel.call(name,args),()=>this.#drain());
+ }
+ async close({remove=false}={}){
+  if(this.#closed)return;
+  await this.#gate.change(async()=>{
+   this.#closed=true;await this.#drain();
+   if(remove&&this.#generation)await this.client.command('remove',this.#generation);
+  });
+ }
+}
