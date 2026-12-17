@@ -22,6 +22,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "audit-journal.h"
+#include "access-event.h"
 #define MAX_CHILDREN 16
 #define MAX_PLAN (32u*1024u*1024u)
 static volatile sig_atomic_t stopping;
@@ -158,10 +160,65 @@ static int controller(const struct broker *b,const char *op,const char *id,const
  int s;pid_t w;do{w=waitpid(p,&s,0);}while(w<0&&errno==EINTR);
  return w==p&&WIFEXITED(s)?WEXITSTATUS(s):125;
 }
+/* Export only bounded fixed-format access records after collection has
+ * stopped. The shared lifetime lock prevents a concurrent collector or
+ * rotation; the control peer never supplies a path. */
+static int send_all(int sock,const void *data,size_t size){
+ const unsigned char *p=data;int64_t end=now_ms()+10000;
+ while(size){
+  int64_t now=now_ms();if(now<0||now>=end)return -1;
+  struct pollfd ready={.fd=sock,.events=POLLOUT};
+  int rc=poll(&ready,1,(int)(end-now));
+  if(rc<0&&errno==EINTR)continue;
+  if(rc<=0)return -1;
+  ssize_t n=send(sock,p,size,MSG_NOSIGNAL|MSG_DONTWAIT);
+  if(n<0&&(errno==EINTR||errno==EAGAIN))continue;
+  if(n<=0)return -1;
+  p+=n;size-=(size_t)n;
+ }
+ return 0;
+}
+static int audit_snapshot(const struct broker *b,int sock){
+ int dir=open(b->state,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),lock=-1,fd=-1,rc=-1;
+ unsigned char *buf=NULL;size_t size=0;
+ if(dir<0)goto done;
+ lock=openat(dir,"access.lock",O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+ struct stat st;
+ if(lock<0||fstat(lock,&st)||!audit_stat_valid(&st)||flock(lock,LOCK_SH|LOCK_NB))goto done;
+ buf=malloc(2u*BRC_AUDIT_LIMIT);if(!buf)goto done;
+ const char *logs[]={"access.old","access.log"};
+ for(unsigned i=0;i<2;i++){
+  fd=openat(dir,logs[i],O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+  if(fd<0){if(errno==ENOENT)continue;goto done;}
+  if(fstat(fd,&st)||!audit_stat_valid(&st)||st.st_size<0||st.st_size>BRC_AUDIT_LIMIT||
+     st.st_size%(off_t)sizeof(struct brc_access_event)){errno=EINVAL;goto done;}
+  size_t left=(size_t)st.st_size;
+  while(left){
+   ssize_t n=read(fd,buf+size,left);
+   if(n<0&&errno==EINTR)continue;
+   if(n<=0){errno=EIO;goto done;}
+   size+=(size_t)n;left-=(size_t)n;
+  }
+  close(fd);fd=-1;
+ }
+ if(!size){errno=ENOENT;goto done;}
+ close(lock);lock=-1; // The immutable in-memory copy is now independent.
+ char head[64];int n=snprintf(head,sizeof(head),"AUDIT %zu\n",size);
+ if(n<=0||(size_t)n>=sizeof(head)||send_all(sock,head,(size_t)n)||send_all(sock,buf,size)){errno=EIO;goto done;}
+ rc=0;
+done:{
+ int e=errno;if(fd>=0)close(fd);if(lock>=0)close(lock);if(dir>=0)close(dir);free(buf);errno=e;return rc;
+ }
+}
 static void serve(const struct broker *b,int sock){
  char line[128];if(header(sock,line)){reply(sock,"ERROR",EINVAL);return;}
  char *save=NULL,*op=strtok_r(line," ",&save),*id=strtok_r(NULL," ",&save),*length=strtok_r(NULL," ",&save);
  if(!op||strtok_r(NULL," ",&save)){reply(sock,"ERROR",EINVAL);return;}
+ if(!strcmp(op,"audit")){
+  if(id){reply(sock,"ERROR",EINVAL);return;}
+  if(audit_snapshot(b,sock))reply(sock,"ERROR",errno?errno:EIO);
+  return;
+ }
  if(!strcmp(op,"drain")||!strcmp(op,"recover")){
   if(id){reply(sock,"ERROR",EINVAL);return;}
   reply(sock,"RESULT",controller(b,op,NULL,NULL,-1));return;

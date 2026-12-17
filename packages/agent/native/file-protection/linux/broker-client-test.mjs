@@ -5,7 +5,7 @@ import net from 'node:net';
 import readline from 'node:readline';
 import {once} from 'node:events';
 import {compileDraft} from './policy-compiler.mjs';
-import {BrokerClient,BrokerPolicySession} from '/brc-broker-session.mjs';
+import {BrokerClient,BrokerPolicySession,uploadAuditSnapshot} from '/brc-broker-session.mjs';
 import {randomBytes,randomUUID} from 'node:crypto';
 assert.equal(process.getuid(),10002);
 const socket='/brc-broker-socket/control.sock',work='/fixture/live-worker';
@@ -89,7 +89,7 @@ class ManagedPolicy extends FilePermissions{
 }
 const policy=new ManagedPolicy();
 const id=randomUUID(),password=randomBytes(24).toString('hex');
-const relay=buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3299',trustProxy:false,dbFile:':memory:',sessionSecret:randomBytes(32).toString('hex'),adminUser:'fixture',adminPassword:password,relayVersion:'test'},()=>{});
+const relay=buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3299',trustProxy:false,dbFile:':memory:',sessionSecret:randomBytes(32).toString('hex'),adminUser:'fixture',adminPassword:password,relayVersion:'test',nativeProtectionAudit:true},()=>{});
 let client;
 try{
  await session.initialize(()=>policy.draftSnapshot());
@@ -129,6 +129,24 @@ try{
  await read('one',false);
  await session.close({remove:true});
  assert.equal(session.ready,false);
+ // The broker exports a consistent, bounded snapshot only after drain.
+ const auditClient=new BrokerClient(socket),snapshot=await auditClient.auditSnapshot();
+ assert.ok(snapshot.length>=48);
+ const decisions=[];
+ for(let at=0;at<snapshot.length;at+=48)if(snapshot.readUInt32LE(at+36))decisions.push(snapshot.readInt32LE(at+44));
+ assert.ok(decisions.includes(0)&&decisions.includes(-13));
+ const url=base+'/device/file-protection/audit';
+ assert.equal((await fetch(url,{method:'POST',headers:{'content-type':'application/octet-stream'},body:snapshot})).status,401);
+ assert.equal((await fetch(url,{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/octet-stream'},body:Buffer.alloc(48)})).status,400);
+ assert.equal(await uploadAuditSnapshot(auditClient,base,token),snapshot.length/48);
+ const download=base+'/brc/file-protection/audit?device_id='+encodeURIComponent(id);
+ assert.notEqual((await fetch(download,{redirect:'manual'})).status,200);
+ const received=await fetch(download,{headers:{cookie}});
+ assert.equal(received.status,200);assert.deepEqual(Buffer.from(await received.arrayBuffer()),snapshot);
+ assert.equal((await fetch(base+'/brc/file-protection/audit?device_id=unrelated',{headers:{cookie}})).status,404);
+ assert.equal(await uploadAuditSnapshot(auditClient,base,token),snapshot.length/48);
+ assert.equal(relay.store.db.prepare('SELECT count(*) AS count FROM native_protection_audit').get().count,1);
+ console.log('BRC_CENTRAL_NATIVE_AUDIT_SNAPSHOT_PASS');
  const stopped=await relay.hub.call(id,'read_files',{path:work,files:[{path:'one'}]});
  assert.equal(stopped.isError,true);
  console.log('BRC_NONROOT_BROKER_WEB_RESTART_PASS');

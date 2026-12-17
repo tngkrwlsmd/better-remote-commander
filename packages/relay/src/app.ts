@@ -36,6 +36,7 @@ import { DeviceHub } from './device-hub.js';
 import { PRIVACY_ACTIONS, parsePrivacyStatus, type PrivacyAction } from 'brc-shared';
 import { privacyCards, privacySection, type PrivacyDeviceView } from './pages/privacy.js';
 import {filePermissionsPage} from './pages/file-permissions.js';
+import {createNativeAuditStore,validNativeAudit} from './features/native-protection-audit.js';
 import {validFilePermissionRequest,type FilePermissionRequest,type FileKind} from 'brc-shared';
 import { DeviceOwnershipError, SqliteStore, verifyPassword, type ConnectionLinkRow, type AuditFilter } from './store/sqlite.js';
 import { parseAuthorizeRequest, approveCallback } from './auth/client-recovery.js';
@@ -75,6 +76,7 @@ export interface RelayConfig {
   relayVersion: string;
   privateAdminPort?: number;
   privateAdminOrigin?: string;
+  nativeProtectionAudit?: boolean;
 }
 
 export function loadConfig(): RelayConfig {
@@ -92,6 +94,7 @@ export function loadConfig(): RelayConfig {
     relayVersion: '2.0.18',
     privateAdminPort: env.BRC_PRIVATE_ADMIN_PORT ? Number(env.BRC_PRIVATE_ADMIN_PORT) : undefined,
     privateAdminOrigin: env.BRC_PRIVATE_ADMIN_ORIGIN,
+    nativeProtectionAudit: env.BRC_NATIVE_PROTECTION_AUDIT==='1',
   };
 }
 
@@ -664,6 +667,36 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   });
 
 
+  // Off by default. The device must explicitly upload a bounded snapshot;
+  // no MCP tool, automatic collection, or relay-directed file reads exist.
+  if(cfg.nativeProtectionAudit===true){
+    const nativeAudit=createNativeAuditStore(store.db);
+    app.post('/device/file-protection/audit',limit('native_audit_upload',10,100),(req,res,next)=>{
+      const h=req.headers.authorization;
+      const token=typeof h==='string'&&/^Bearer\s+/i.test(h)?h.replace(/^Bearer\s+/i,'').trim():undefined;
+      const dev=token&&token.length<=8192?store.getDeviceByToken(token):undefined;
+      if(!dev)return res.sendStatus(401);
+      if(dev.paused||store.operatorDisabled(dev.device_id)||pendingRemoval(store.db,'brc',dev.device_id)||!store.getUser(dev.user_id))return res.sendStatus(403);
+      res.locals.nativeAuditDevice=dev.device_id;next();
+    },express.raw({type:'application/octet-stream',limit:'2mb',inflate:false}),(req,res)=>{
+      if(!validNativeAudit(req.body))return res.sendStatus(400);
+      const dev=store.getDevice(String(res.locals.nativeAuditDevice));
+      const h=req.headers.authorization;
+      const token=typeof h==='string'?h.replace(/^Bearer\s+/i,'').trim():'';
+      if(!dev||store.getDeviceByToken(token)?.device_id!==dev.device_id||dev.paused||
+         store.operatorDisabled(dev.device_id)||pendingRemoval(store.db,'brc',dev.device_id)||!store.getUser(dev.user_id))return res.sendStatus(403);
+      nativeAudit.put(dev.device_id,req.body);return res.sendStatus(204);
+    });
+    app.get('/brc/file-protection/audit',requireLogin,limit('native_audit_read',10,100),(req,res)=>{
+      if(crossSite(req)||req.get('sec-fetch-site')==='same-site')return res.sendStatus(403);
+      const id=typeof req.query.device_id==='string'?req.query.device_id:'',dev=store.getDevice(id);
+      if(!dev||dev.user_id!==currentUser(req))return res.sendStatus(404);
+      const snapshot=nativeAudit.get(id);
+      if(!snapshot)return res.sendStatus(404);
+      return res.set('Cache-Control','no-store').set('Content-Disposition','attachment; filename="brc-access-audit.bin"')
+        .set('X-BRC-Audit-Received-At',String(snapshot.received_at)).type('application/octet-stream').send(Buffer.from(snapshot.payload));
+    });
+  }
   /* Owner-only live file policy management. Never expose these actions as MCP tools. */
   const filePermissionDevice=(req:Request,res:Response,id:string)=>{
     const user=currentUser(req)!,dev=store.getDevice(id),live=hub.get(id);

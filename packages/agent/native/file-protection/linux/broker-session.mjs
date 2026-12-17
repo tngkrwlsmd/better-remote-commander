@@ -32,6 +32,21 @@ export class BrokerClient{
    if(result!=='RESULT 0\n')throw Error('Protection broker rejected '+op);
   }finally{s.destroy();}
  }
+ async auditSnapshot(){
+  const s=await connect(this.socket),chunks=[];let size=0;
+  try{
+   s.end('audit\n');
+   for await(const chunk of s){
+    size+=chunk.length;if(size>2*1024*1024+64)throw Error('Audit snapshot exceeds limit');
+    chunks.push(chunk);
+   }
+   const all=Buffer.concat(chunks),end=all.indexOf(10);
+   if(end<0||end>63)throw Error('Invalid audit snapshot');
+   const header=all.subarray(0,end).toString('ascii'),data=all.subarray(end+1);
+   if(header!=='AUDIT '+data.length||!data.length||data.length%48)throw Error('Audit snapshot unavailable or invalid');
+   return data;
+  }finally{s.destroy();}
+ }
  async worker(id){
   const socket=await connect(this.socket);
   // A healthy worker may be idle indefinitely. Bound startup and individual
@@ -129,4 +144,17 @@ export class BrokerPolicySession{
    this.#closed=true;
   });
  }
+}
+
+// Explicit local caller only; never scheduled or enabled by the default agent.
+// Credentials remain in the unprivileged control process, never the worker.
+export async function uploadAuditSnapshot(client,relayUrl,token){
+ const url=new URL(relayUrl);
+ if(url.username||url.password||url.search||url.hash||
+    !(url.protocol==='https:'||(url.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(url.hostname))))throw Error('Unsafe audit relay URL');
+ url.pathname=url.pathname.replace(/\/$/,'')+'/device/file-protection/audit';
+ const data=await client.auditSnapshot();
+ const reply=await fetch(url,{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/octet-stream'},body:data,redirect:'error',signal:AbortSignal.timeout(15000)});
+ if(reply.status!==204)throw Error('Audit relay rejected snapshot');
+ return data.length/48;
 }

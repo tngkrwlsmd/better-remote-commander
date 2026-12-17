@@ -120,7 +120,13 @@ operation zero records the cumulative ring-buffer loss count in the inode
 field. The isolated guest verifies actual allowed and denied decisions persist
 after engine retirement. No file contents, names, or command strings are
 collected. Only decisions made by these hooks are covered; ring overflow,
-rotation and interruption prevent claiming a lossless or centralized audit. This is a local lifecycle primitive,
+rotation and interruption prevent claiming a lossless audit. An explicit broker snapshot export after
+worker drain now feeds an opt-in relay endpoint using the existing device
+bearer credential. The central database retains one bounded snapshot per
+device, accessible only to the registered owner. The guest checks real kernel
+allow/deny records, unauthenticated and malformed upload rejection, owner
+retrieval and repeated replacement. No default collection or transmission is
+enabled. This is not a continuously streamed or lossless audit archive. This is a local lifecycle primitive,
 not a boot installer; a crash leaving incomplete pins requires inspection.
 A separate root-local Unix socket broker now accepts only a fixed control UID
 and a different worker UID. It supports a fixed set of native lifecycle calls,
