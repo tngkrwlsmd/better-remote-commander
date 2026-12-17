@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import readline from 'node:readline';
 import {once} from 'node:events';
+import {spawn} from 'node:child_process';
 import {compileDraft} from './policy-compiler.mjs';
 import {BrokerClient,BrokerPolicySession,uploadAuditSnapshot} from '/brc-broker-session.mjs';
 import {randomBytes,randomUUID} from 'node:crypto';
@@ -172,6 +173,82 @@ try{
  const stopped=await relay.hub.call(id,'read_files',{path:work,files:[{path:'one'}]});
  assert.equal(stopped.isError,true);
  console.log('BRC_NONROOT_BROKER_WEB_RESTART_PASS');
+ // Use the real installed Agent CLI and its packaged protected worker.
+ // The control process is non-root and the worker is a different UID.
+ client.stop();client=undefined;
+ const cliId=randomUUID(),cliToken=relay.store.issueDeviceToken(cliId,owner,'Native CLI guest',process.platform);
+ const cliHome='/brc-broker-control/cli-home';
+ const cliArgs=['/brc/packages/agent/dist/cli.js','--relay',base,'--device-id',cliId,'--name','Native CLI guest','--non-interactive','--no-browser','--no-plugins'];
+ const env={PATH:'/usr/bin:/bin',HOME:'/brc-broker-control',BRC_HOME:cliHome,BRC_TOKEN:cliToken,BRC_PLUGINS:'none'};
+ const launch=(native=true)=>{
+  const child=spawn(process.execPath,[...cliArgs,...(native?['--native-file-protection-socket',socket]:[])],{env,stdio:['ignore','pipe','pipe']});
+  let logs='';
+  for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{logs=(logs+chunk).slice(-40000);});
+  const ended=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',(code,signal)=>resolve({code,signal}));});
+  return {child,ended,details:()=>logs.replaceAll(cliToken,'[redacted]')};
+ };
+ const until=async(condition,message,ms=30000)=>{
+  const end=Date.now()+ms;
+  while(Date.now()<end){if(await condition())return;await new Promise(r=>setTimeout(r,50));}
+  throw Error(message);
+ };
+ const stopAgent=async a=>{
+  a.child.kill('SIGTERM');
+  let timer;
+  try{
+   const out=await Promise.race([a.ended,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Native CLI shutdown timeout')),25000);})]);
+   assert.equal(out.code,0,a.details());
+  }finally{clearTimeout(timer);if(a.child.exitCode===null)a.child.kill('SIGKILL');}
+  await until(()=>!relay.hub.get(cliId),'Native CLI did not disconnect');
+ };
+ const cliRequest=over=>post('/brc/file-permissions',{device_id:cliId,csrf,kind:'file',action:'list',...over},cookie);
+ const cliRead=async(name,deny)=>{
+  const result=await relay.hub.call(cliId,'read_files',{path:work,files:[{path:name}]});
+  if(deny){assert.equal(result.isError,true);assert.match(JSON.stringify(result),/EACCES|Permission denied/i);}
+  else{assert.ok(!result.isError);assert.match(JSON.stringify(result),new RegExp(name+'-fixture'));}
+ };
+ let a=launch();
+ try{
+  await until(()=>relay.hub.get(cliId)?.filePermissions,'Native CLI connection missing: '+a.details());
+  const dup=launch();
+  assert.equal((await dup.ended).code,2,dup.details());
+  await cliRead('one',false);
+  assert.equal((await cliRequest({action:'add',path:file,read:'deny',write:'allow',delete:'allow'})).status,303);
+  const active=await(await cliRequest({format:'json'})).json();
+  assert.equal(active.enforcement,'native-active');assert.equal(active.rules[0].status,'active');
+  await cliRead('one',true);await cliRead('two',false);
+  assert.equal((await relay.hub.pluginAdmin(cliId,{action:'refresh'})).ok,false);
+  const marker=JSON.parse(await fs.readFile(cliHome+'/file-permissions.json','utf8'));
+  assert.equal(marker.version,3);assert.equal(marker.enforcement,'native-required');
+  // A cancelled relay call must not keep executing in the other process.
+  const abort=new AbortController();
+  const command=relay.hub.call(cliId,'run_command',{cwd:work,program:'/usr/bin/python3',argv:['-c','import time;open("cancel-started","w").close();time.sleep(6);open("cancel-finished","w").close()'],timeout_ms:15000},{signal:abort.signal,timeoutMs:20000});
+  const rejected=assert.rejects(command,/CALL_CANCELLED/);
+  await until(async()=>{try{await fs.access(work+'/cancel-started');return true;}catch{return false;}},'Protected command did not start',10000);
+  abort.abort();await rejected;
+  await new Promise(r=>setTimeout(r,6500));
+  await assert.rejects(fs.access(work+'/cancel-finished'),{code:'ENOENT'});
+  await cliRead('two',false);
+  console.log('BRC_NATIVE_CLI_CANCEL_PROPAGATED_PASS');
+  await stopAgent(a);
+  a=null;
+  const blocked=launch(false);
+  assert.equal((await blocked.ended).code,2,blocked.details());
+  assert.equal(relay.hub.get(cliId),undefined);
+  a=launch();
+  await until(()=>relay.hub.get(cliId)?.filePermissions,'Native CLI restart missing');
+  await cliRead('one',true);await cliRead('two',false);
+  assert.equal((await cliRequest({action:'remove',id:active.rules[0].id})).status,303);
+  await cliRead('one',false);
+  await stopAgent(a);
+  a=null;
+  const empty=JSON.parse(await fs.readFile(cliHome+'/file-permissions.json','utf8'));
+  assert.equal(empty.enforcement,'native-required');assert.equal(empty.rules.length,0);
+  console.log('BRC_NATIVE_CLI_POLICY_RESTART_AND_FAIL_CLOSED_PASS');
+ }finally{
+  if(a&&a.child.exitCode===null){a.child.kill('SIGKILL');await a.ended;}
+ }
+
 }finally{
  client?.stop();setFilePermissions(undefined);
  relay.http.closeAllConnections();await relay.close();await configManager.close();

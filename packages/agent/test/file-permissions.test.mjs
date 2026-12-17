@@ -92,3 +92,19 @@ test('corrupt policy fails closed without inspecting commands',async t=>{
  assert.equal(m.supported,false);
  assert.equal(code(await callTool('run_command',{program:process.execPath,argv:['-v'],cwd:work})),'FILE_PERMISSION_UNVERIFIED');
 });
+
+test('native-required policy never becomes an inactive draft on ordinary restart',async t=>{
+ const {m,work,store}=await fixture(t);
+ const r=await m.admin({action:'add',kind:'folder',path:work,rights:rights({read:false})});
+ const p=path.join(store,'file-permissions.json'),old=JSON.parse(await fs.readFile(p,'utf8'));
+ await fs.writeFile(p,JSON.stringify({version:3,enforcement:'native-required',rules:old.rules}));
+ const ordinary=new FilePermissions(store);setFilePermissions(ordinary);
+ assert.equal(ordinary.requiresNative,true);
+ assert.equal(ordinary.enforcement,'legacy-blocked');
+ assert.equal(code(await callTool('run_command',{program:process.execPath,argv:['-v'],cwd:work})),'FILE_PROTECTION_UNAVAILABLE');
+ assert.ok((await ordinary.admin({action:'remove',kind:'folder',id:r.rules[0].id})).error);
+ assert.equal(JSON.parse(await fs.readFile(p,'utf8')).version,3);
+ await fs.writeFile(p,JSON.stringify({version:3,enforcement:'native-required',rules:[]}));
+ const empty=new FilePermissions(store);assert.equal(empty.enforcement,'legacy-blocked');
+ assert.throws(()=>empty.assertWorkAvailable(),/cannot be enforced/);
+});

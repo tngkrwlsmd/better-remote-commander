@@ -58,7 +58,7 @@ export class BrokerClient{
   const startTimer=setTimeout(()=>fail(Error('Protected worker start timeout')),15000);
   function fail(e){
    if(dead)return;dead=true;clearTimeout(startTimer);readyReject(e);
-   for(const p of pending.values()){clearTimeout(p.timer);p.reject(e);}
+   for(const p of pending.values()){clearTimeout(p.timer);p.cleanup();p.reject(e);}
    pending.clear();socket.destroy();
   }
   const closed=new Promise(r=>socket.once('close',()=>{fail(Error('Protected worker disconnected'));r();}));
@@ -76,7 +76,7 @@ export class BrokerClient{
      if(!ready&&reply.ready===true){ready=true;clearTimeout(startTimer);readyResolve();continue;}
      const p=pending.get(reply.id);
      if(!ready||!p||!reply.result||typeof reply.result!=='object')throw Error('Invalid worker reply');
-     pending.delete(reply.id);clearTimeout(p.timer);p.resolve(reply.result);
+     pending.delete(reply.id);clearTimeout(p.timer);p.cleanup();p.resolve(reply.result);
     }
     if(Buffer.byteLength(buffer)>MAX_REPLY)throw Error('Worker reply exceeds limit');
    }catch(e){fail(e);}
@@ -84,14 +84,20 @@ export class BrokerClient{
   socket.write('run '+id+'\n');
   try{await started;}catch(e){socket.destroy();await closed;throw e;}
   return {get alive(){return !dead;},closed,close(){socket.destroy();},
-   call(name,args){
+   call(name,args,context,signal,internal=false){
     if(dead||!ready||pending.size>=16)return Promise.reject(Error('Protected worker unavailable or busy'));
-    const id=++next,line=JSON.stringify({id,name,args})+'\n';
+    if(signal?.aborted)return Promise.reject(signal.reason??Error('Cancelled'));
+    const id=++next,line=JSON.stringify(internal?{id,control:'state'}:{id,name,args,...(context?{context}:{})})+'\n';
     if(Buffer.byteLength(line)>MAX_REQUEST)return Promise.reject(Error('Worker request exceeds limit'));
     return new Promise((resolve,reject)=>{
-     const timer=setTimeout(()=>fail(Error('Protected worker response timeout')),60000);
-     pending.set(id,{resolve,reject,timer});
+     const duration=context?.deadline?Math.max(1000,Math.min(605000,context.deadline-Date.now()+5000)):60000;
+     const timer=setTimeout(()=>fail(Error('Protected worker response timeout')),duration);
+     const cancel=()=>socket.write(JSON.stringify({cancel:id})+'\n',e=>{if(e)fail(e);});
+     const cleanup=()=>signal?.removeEventListener('abort',cancel);
+     pending.set(id,{resolve,reject,timer,cleanup});
      socket.write(line,e=>{if(e)fail(e);});
+     signal?.addEventListener('abort',cancel,{once:true});
+     if(signal?.aborted)cancel();
     });
    }};
  }
@@ -101,8 +107,10 @@ export class BrokerPolicySession{
  #channel;
  #generation;
  #closed=false;
+ #closing=false;
+ #closePromise;
  constructor(client){this.client=client;}
- get ready(){return !this.#closed&&this.#gate.ready&&!!this.#channel?.alive;}
+ get ready(){return !this.#closing&&!this.#closed&&this.#gate.ready&&!!this.#channel?.alive;}
  get changing(){return this.#gate.changing;}
  async #drain(){
   const old=this.#channel;this.#channel=undefined;
@@ -117,32 +125,58 @@ export class BrokerPolicySession{
   this.#channel=await this.client.worker(id);
  }
  async initialize(snapshot){
-  if(this.#closed)throw Error('Session closed');
+  if(this.#closed||this.#closing)throw Error('Session closed');
   return this.#gate.change(async()=>{
    await this.#drain();await this.client.command('recover');
    try{await this.#activate(snapshot());}catch(e){await this.#drain();throw e;}
   });
  }
  async change(save,snapshot){
-  if(this.#closed)throw Error('Session closed');
+  if(this.#closed||this.#closing)throw Error('Session closed');
   return this.#gate.change(async()=>{
    await this.#drain();
    try{const result=await save();await this.#activate(snapshot());return result;}
    catch(e){await this.#drain();throw e;}
   });
  }
- async dispatch(name,args){
+ async verify(){
+  if(!this.ready)throw Error('Protected worker unavailable');
+  const id=this.#generation;
+  await this.#gate.admit(()=>this.client.command('status',id),()=>{if(!this.ready)throw Error('Protected worker unavailable');},()=>this.#drain());
+ }
+ async busy(){
   if(!this.ready)throw Error('Protected worker unavailable');
   const channel=this.#channel,id=this.#generation;
-  return this.#gate.admit(()=>this.client.command('status',id),()=>channel.call(name,args),()=>this.#drain());
+  const result=await this.#gate.admit(()=>this.client.command('status',id),()=>channel.call('',{},undefined,undefined,true),()=>this.#drain());
+  if(typeof result?.busy!=='boolean')throw Error('Invalid protected worker state');
+  return result.busy;
+ }
+ async dispatch(name,args,context,signal){
+  if(!this.ready)throw Error('Protected worker unavailable');
+  signal?.throwIfAborted();
+  const channel=this.#channel,id=this.#generation;
+  return this.#gate.admit(()=>this.client.command('status',id),()=>{
+   if(!this.ready)throw Error('Protected worker unavailable');
+   signal?.throwIfAborted();
+   return channel.call(name,args,context,signal);
+  },()=>this.#drain());
  }
  async close({remove=false}={}){
   if(this.#closed)return;
-  await this.#gate.change(async()=>{
-   await this.#drain();
-   if(remove&&this.#generation)await this.client.command('remove',this.#generation);
-   this.#closed=true;
-  });
+  if(this.#closePromise)return this.#closePromise;
+  // Immediately stop admissions, wait for the current activation/health
+  // transaction, then durably drain the scope. Never race a new generation.
+  this.#closing=true;
+  const closing=(async()=>{
+   await this.#gate.idle();
+   await this.#gate.change(async()=>{
+    await this.#drain();
+    if(remove&&this.#generation)await this.client.command('remove',this.#generation);
+    this.#closed=true;
+   });
+  })();
+  this.#closePromise=closing;
+  try{await closing;}finally{this.#closePromise=undefined;}
  }
 }
 

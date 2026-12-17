@@ -44,6 +44,8 @@ function arg(name: string, env?: string, def?: string): string | undefined {
   return (env && process.env[env]) || def;
 }
 const flag = (name: string) => process.argv.includes(`--${name}`);
+const nativeOption=flag('native-file-protection-socket');
+const nativeSocket=arg('native-file-protection-socket');
 
 // A version query must never pair or open a second device connection.
 if (process.argv.length===3 && (flag('version')||process.argv[2]==='-v')) {
@@ -70,6 +72,7 @@ if (flag('help')) {
     '  --forget-relay|--logout   forget the saved relay URL and local pairing, then exit',
     '  --non-interactive      never prompt or wait; use saved credentials or --relay',
     '  --allow-dir <path>     restrict tools to a directory (repeatable)',
+    '  --native-file-protection-socket <path>   explicit Linux protected control mode (managed broker required)',
     '  --compact | --verbose | --debug   console detail',
     '  --install-service [--service-log] | --uninstall-service   run in the background (--service-log keeps an agent.log)',
     '  --list-plugins | --add-plugin <id> | --remove-plugin <id> | --enable-plugin <id> | --disable-plugin <id> | --update-plugins | --no-plugins',
@@ -79,6 +82,10 @@ if (flag('help')) {
   process.exit(0);
 }
 
+if (process.argv.slice(2).some(a=>a.startsWith('--native-file-protection-socket=')) ||
+    (nativeOption&&(!nativeSocket||process.platform!=='linux'||!flag('non-interactive')||flag('allow-dir')||flag('install-service')||flag('uninstall-service')||flag('setup'))) ) {
+  console.error('Native protection requires Linux, an explicit broker socket and non-interactive managed startup.'); process.exit(2);
+}
 if (flag('logout') || flag('forget-relay')) {
   try {
     const result=await synchronizeSavedRemoval(true);
@@ -122,6 +129,10 @@ if (allowDirs.length) {
   console.log(`allowedDirectories set to: ${allowDirs.join(', ')}`);
 }
 
+const {FilePermissions}=await import('./runtime/file-permissions.js');
+if(!nativeOption&&new FilePermissions().requiresNative){
+  console.error('Native protection is required by the saved policy. Refusing an unprotected Agent start.'); process.exit(2);
+}
 const ambientEnv = (explicitFlag: string) => !(flag('auto-connect') && !flag('non-interactive') && !process.argv.includes(explicitFlag));
 const connection: ConnectionOptions = {
   interactive: !!process.stdin.isTTY && !!process.stdout.isTTY,
@@ -170,9 +181,12 @@ if (!creds) {
   process.exit(startupExitCode);
 }
 
-const { registerInstaller } = await import('./plugins/installer.js');
-registerInstaller();
-const pluginsOff = flag('no-plugins') || (process.env.BRC_PLUGINS ?? '').toLowerCase() === 'none';
+let native:Awaited<ReturnType<typeof import('./runtime/native-protection.js').startNativeProtection>>|undefined;
+if(nativeOption){
+  try{const {startNativeProtection}=await import('./runtime/native-protection.js');native=await startNativeProtection(nativeSocket!);}
+  catch{console.error('Native protection startup failed. No remote tool connection was opened.');await activity.close();process.exit(2);}
+}else{const {registerInstaller}=await import('./plugins/installer.js');registerInstaller();}
+const pluginsOff = !!native || flag('no-plugins') || (process.env.BRC_PLUGINS ?? '').toLowerCase() === 'none';
 setCurrentClient({ name: 'brc-agent', version: AGENT_VERSION });
 const tools = listTools();
 const terminalInfo: AgentTerminal = { name: creds.name, relay: creds.relayUrl, deviceId: creds.deviceId, version: AGENT_VERSION, coreVersion: CORE_VERSION, tools: tools.length };
@@ -193,7 +207,7 @@ const startPluginSetup = () => {
 if (!pluginsOff) setTimeout(startPluginSetup, 10_000).unref();
 
 // Bounded, unref'd cache maintenance (RAM caches + owned scratch); stopped on shutdown.
-void import('./runtime/resource-limits.js').then(({ startResourceMaintenance }) => startResourceMaintenance()).catch(() => {});
+if(!native)void import('./runtime/resource-limits.js').then(({ startResourceMaintenance }) => startResourceMaintenance()).catch(() => {});
 
 const runningAbort = new AbortController();
 const foregroundControls = !connection.nonInteractive && (connection.interactive || !!connection.autoConnect);
@@ -225,13 +239,13 @@ function start(c: DeviceCredentials): void {
   activeCredentials = c;
   const next: WsClient = new WsClient({
     relayUrl: c.relayUrl, token: c.deviceToken, deviceId: c.deviceId, name: c.name,
-    agentVersion: AGENT_VERSION, coreVersion: CORE_VERSION, tools, callTool, log,
+    agentVersion: AGENT_VERSION, coreVersion: CORE_VERSION, tools, callTool:native?.callTool??callTool, ...(native?{filePermissions:native.policy}:{}), log,
     onConnected: () => { if (!pluginSetupStarted) setImmediate(startPluginSetup); },
     onUnauthorized: async (code) => {
       if (shuttingDown || client !== next) return true;
       if (c.pairedAt === 'manual') { log('warn','Externally supplied credentials must be removed by their owner.'); return false; }
       try{
-        const result=await synchronizeSavedRemoval(false,c,async()=>{next.stop();await closeCommandSessions();});
+        const result=await synchronizeSavedRemoval(false,c,async()=>{next.stop();if(native)await native.close();else await closeCommandSessions();});
         if(result==='complete'||result==='forced'||(result==='none'&&code===4410)){shutdown('Registration removed');return true;}
       }catch{
         if(hasPendingRemoval()){shutdown('Registration removal pending; restart to retry');return true;}
@@ -303,6 +317,11 @@ function shutdown(reason: string): void {
   import('./runtime/resource-limits.js').then(({ stopResourceMaintenance }) => stopResourceMaintenance()).catch(() => {});
   import('./runtime/worker-coordination.js').then(({ workerCoordinator }) => workerCoordinator.clear()).catch(() => {});
   // Persist debounced background config writes (usage stats) and stop plugin processes, bounded wait.
+  if(native){
+    const timer=setTimeout(()=>{console.error('Native protection drain did not complete.');process.exit(1);},130000);
+    native.close().then(async()=>{clearTimeout(timer);await activity.close();process.exit(0);},()=>{clearTimeout(timer);console.error('Native protection drain failed.');process.exit(1);});
+    return;
+  }
   const exit = () => process.exit(0);
   const timer = setTimeout(exit, 2500);
   Promise.allSettled([

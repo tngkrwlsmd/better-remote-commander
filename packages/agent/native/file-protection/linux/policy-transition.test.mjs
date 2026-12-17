@@ -31,3 +31,18 @@ test('late health failure must not drain a newly activated generation',async()=>
  const stale=gate.admit(async()=>{await hold.promise;throw Error('stale health');},()=>assert.fail('admitted'),()=>assert.fail('drained new worker'));
  await gate.change(()=>{});hold.resolve();await assert.rejects(stale,/stale health/);assert.equal(gate.ready,true);
 });
+
+test('idle waits for an actual activation or failed health drain',async()=>{
+ const gate=new PolicyTransition(),hold=deferred();let idle=false;
+ const change=gate.change(()=>hold.promise);
+ const waiting=gate.idle().then(()=>{idle=true;});
+ await Promise.resolve();assert.equal(idle,false);
+ hold.resolve();await change;await waiting;assert.equal(idle,true);
+ const cleanup=deferred();
+ const bad=gate.admit(()=>{throw Error('health failed');},()=>assert.fail('admitted'),()=>cleanup.promise);
+ const rejected=assert.rejects(bad,/health failed/);
+ await Promise.resolve();idle=false;
+ const barrier=gate.idle().then(()=>{idle=true;});
+ await Promise.resolve();assert.equal(idle,false);
+ cleanup.resolve();await rejected;await barrier;assert.equal(gate.ready,false);
+});

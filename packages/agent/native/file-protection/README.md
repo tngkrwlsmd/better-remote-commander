@@ -294,7 +294,29 @@ UNC paths and cross-boundary process attribution are not certified.
 
 ## Activation
 
-There is no web-to-native enforcement bridge yet. New saved restrictions are
+The installed Agent CLI now has an explicit local development control mode,
+`--native-file-protection-socket <absolute-socket> --non-interactive`.
+It requires Linux, a dedicated non-root control UID, a private control home,
+a root-controlled broker socket directory, and util-linux flock. The worker
+entry is the packaged dist/native-protection-worker.js, selected by the trusted
+native broker, with its own UID and home. The control process holds an advisory
+kernel lock until drain, persists version 3 (native-required) before connecting,
+and never dispatches a tool locally if the native worker is unavailable.
+Ordinary CLI startup and policy mutation are refused with that saved state,
+including when the rule list is empty. The live UI distinguishes an activated
+native generation from drafts. Direct relay plugin administration is refused
+rather than running outside the protected worker. Relay cancellation and
+deadline context are passed into the worker; known active jobs and command
+sessions block ordinary owner policy changes. The isolated guest exercises the
+actual CLI, duplicate-control refusal, policy application, cancellation,
+graceful stop, ordinary-start refusal, and restart with committed restrictions.
+This is an explicit development activation path, not default deployment:
+the root broker and account/filesystem permissions must still be provisioned
+and verified, and operating service installation, rollback and failure modes
+outside the isolated test remain uncertified. Native-required policy data must
+not be downgraded or deleted to start a legacy Agent.
+
+Without the explicit native control mode, new saved restrictions remain
 drafts; old restrictive policies cannot silently become active or unenforced.
 Existing BRC commands are not translated or filtered by this feature. The obsolete
 user-space path and opened-handle policy evaluator has been removed from the agent

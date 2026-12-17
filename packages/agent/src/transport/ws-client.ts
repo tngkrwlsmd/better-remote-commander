@@ -95,7 +95,8 @@ export class WsClient {
   pauseForSettings(): boolean { if (this.settingsPaused || this.callsInFlight > 0) return false; this.settingsPaused = true; return true; }
   resumeAfterSettings(): void { this.settingsPaused = false; }
 
-  start(): void { setFilePermissions(this.filePermissions); this.stopped = false; this.plugins.start(); this.privacy.start(); this.connect(); }
+  private get pluginControlBlocked(){return this.filePermissions.requiresNative||!this.filePermissions.supported||this.filePermissions.enforcement==='legacy-blocked';}
+  start(): void { setFilePermissions(this.filePermissions); this.stopped = false; if(!this.pluginControlBlocked)this.plugins.start(); this.privacy.start(); this.connect(); }
 
   stop(): void {
     this.stopped = true;
@@ -182,7 +183,7 @@ export class WsClient {
       case 'welcome':
         this.welcomed = true;
         this.log('info', `Ready: relay ${msg.relayVersion} (protocol ${msg.protocol}); ${this.opts.tools.length} tools`);
-        this.plugins.sendStatus();
+        if(this.pluginControlBlocked)this.send({type:'plugins',plugins:[]});else this.plugins.sendStatus();
         this.send({type:'privacy_status',status:this.privacy.status()});
         this.send({type:'file_permission_status',supported:this.filePermissions.supported});
         return;
@@ -196,6 +197,9 @@ export class WsClient {
       case 'call':
         return this.handleCall(msg);
       case 'plugin_admin':
+        // Direct plugin installation runs in the control process, not the
+        // kernel-scoped worker. Never offer that alternative execution path.
+        if(this.pluginControlBlocked){this.send({type:'plugin_admin_result',id:msg.id,ok:false,error:'Plugin administration requires an unprotected local configuration.'});return;}
         return this.plugins.handle(msg);
       case 'file_permission_admin': {
         if(!this.welcomed||this.settingsPaused||this.fileAdminBusy){this.send({type:'file_permission_result',id:msg.id,reply:{error:'기기가 현재 권한 관리 요청을 처리할 수 없습니다.'}});return;}

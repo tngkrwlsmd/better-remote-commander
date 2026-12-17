@@ -22,7 +22,7 @@ copy_libs(){
 }
 # Use actual system binaries and their runtime libraries. Rocky may ship
 # coreutils dispatch wrappers; Ubuntu ships separate executable files.
-for p in /bin/sh /usr/bin/cat /usr/bin/mkdir /usr/bin/rm /usr/bin/git /usr/bin/python3; do
+for p in /bin/sh /usr/bin/cat /usr/bin/mkdir /usr/bin/rm /usr/bin/git /usr/bin/python3 /usr/bin/flock; do
  test -x "$p"
  mkdir -p "$root$(dirname "$p")"; cp -L "$p" "$root$p"
  if file -Lb "$p" | grep -q 'ELF'; then copy_libs "$p"; fi
@@ -49,6 +49,9 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  for p in node_modules packages/agent/dist packages/agent/node_modules packages/agent/package.json packages/shared/dist packages/shared/package.json packages/relay/dist packages/relay/node_modules packages/relay/package.json; do
   mkdir -p "$root/brc/$(dirname "$p")"; cp -a "$repo/$p" "$root/brc/$p"
  done
+ native_root="$root/brc/packages/agent/native/file-protection/linux"
+ mkdir -p "$native_root"
+ for module in broker-session.mjs policy-transition.mjs policy-compiler.mjs mount-boundaries.mjs; do cp "$here/$module" "$native_root/$module"; done
  node_bin=$(command -v node); cp -L "$node_bin" "$root/usr/bin/node"; copy_libs "$node_bin"
  cp "$here/agent-test.mjs" "$root/brc-test.mjs"
  cp "$here/launch-agent-test.mjs" "$root/brc-launch-agent-test.mjs"
@@ -101,6 +104,8 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_SERIALIZED_LIVE_ADMISSION_PASS' "$scratch/guest.log"
  grep -q 'BRC_PRIVILEGED_BROKER_REAL_AGENT_PASS' "$scratch/guest.log"
  grep -q 'BRC_NONROOT_BROKER_WEB_RESTART_PASS' "$scratch/guest.log"
+ grep -q 'BRC_NATIVE_CLI_POLICY_RESTART_AND_FAIL_CLOSED_PASS' "$scratch/guest.log"
+ grep -q 'BRC_NATIVE_CLI_CANCEL_PROPAGATED_PASS' "$scratch/guest.log"
  grep -q 'BRC_CENTRAL_NATIVE_AUDIT_SNAPSHOT_PASS' "$scratch/guest.log"
  grep -q 'BRC_BROKER_ENDURANCE_PASS' "$scratch/guest.log"
  grep -q 'BRC_BROKER_FRESH_PROVISION_PASS' "$scratch/guest.log"

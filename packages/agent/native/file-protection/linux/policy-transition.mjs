@@ -3,6 +3,9 @@
 export class PolicyTransition {
  #state='unavailable';
  #epoch=0;
+ #waiters=[];
+ idle(){return this.changing?new Promise(resolve=>this.#waiters.push(resolve)):Promise.resolve();}
+ #settle(){for(const resolve of this.#waiters.splice(0))resolve();}
  get ready(){return this.#state==='ready';}
  get changing(){return this.#state==='changing';}
  assertReady(){if(!this.ready)throw Error('Protected worker unavailable');}
@@ -12,7 +15,7 @@ export class PolicyTransition {
   try{
    const value=await action();
    this.#state='ready';return value;
-  }catch(e){this.#state='unavailable';throw e;}
+  }catch(e){this.#state='unavailable';throw e;}finally{this.#settle();}
  }
  async admit(verify,invoke,onFailure){
   this.assertReady();const epoch=this.#epoch;
@@ -21,7 +24,7 @@ export class PolicyTransition {
    if(this.ready&&epoch===this.#epoch){
     // Keep the transition exclusively owned until cleanup settles.
     this.#state='changing';++this.#epoch;
-    try{await onFailure();}finally{this.#state='unavailable';}
+    try{await onFailure();}finally{this.#state='unavailable';this.#settle();}
    }
    throw e;
   }

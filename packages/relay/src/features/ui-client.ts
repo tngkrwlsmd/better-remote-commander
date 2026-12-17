@@ -3,13 +3,13 @@ const FILE_PERMISSIONS_CLIENT_JS=`(() => {
  let busy=false,submitting=false;
  const status=panel.querySelector('[data-permission-connection]');
  const controls=()=>Array.from(panel.querySelectorAll('button,select,input:not([type=hidden])'));
- const labels={draft:'저장됨 · 보호 미적용',unrestricted:'제한 없음',missing:'찾을 수 없음',changed:'대상 변경 · 재지정 필요',unverified:'검사 실패',moved:'이름 변경 · 재지정 필요'};
+ const labels={draft:'저장됨 · 보호 미적용',active:'커널 보호 적용',unrestricted:'제한 없음',missing:'찾을 수 없음',changed:'대상 변경 · 재지정 필요',unverified:'검사 실패',moved:'이름 변경 · 재지정 필요'};
  function setAvailable(ok){controls().forEach(x=>x.disabled=!ok);if(status)status.textContent=ok?'기기 연결 및 권한 상태 확인됨':'확인 불가 · 기기 연결 또는 보호 기능 상태 확인 필요';}
  panel.addEventListener('submit',e=>{if(!e.defaultPrevented)submitting=true;});
  async function refresh(){if(busy||submitting||document.hidden)return;busy=true;
   try{const r=await fetch('/brc/file-permissions',{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({device_id:panel.dataset.device,kind:panel.dataset.kind,csrf:panel.dataset.csrf,action:'list',format:'json'})});
    if(!r.ok)throw Error();const data=await r.json();if(!Array.isArray(data.rules))throw Error();
-   setAvailable(true);if(status)status.textContent=data.enforcement==='legacy-blocked'?'기존 보호 정책 집행 불가 · 원격 작업 중지':'기기 연결됨 · 보호 엔진 미지원 (설정 미적용)';for(const cell of panel.querySelectorAll('[data-rule-status]')){const rule=data.rules.find(x=>x.id===cell.dataset.ruleStatus);cell.textContent=rule?(labels[rule.status]||'확인 불가')+(rule.candidatePath?' · '+rule.candidatePath:'')+' · '+new Date(rule.checkedAt).toLocaleString('ko-KR',{timeZone:'Asia/Seoul'}):'설정 변경됨 · 새로고침 필요';}
+   setAvailable(true);if(status)status.textContent=data.enforcement==='native-active'?'기기 연결됨 · 커널 보호 작업자 활성':data.enforcement==='legacy-blocked'?'보호 정책 집행 불가 · 원격 작업 중지':'기기 연결됨 · 보호 엔진 미지원 (설정 미적용)';for(const cell of panel.querySelectorAll('[data-rule-status]')){const rule=data.rules.find(x=>x.id===cell.dataset.ruleStatus);cell.textContent=rule?(labels[rule.status]||'확인 불가')+(rule.candidatePath?' · '+rule.candidatePath:'')+' · '+new Date(rule.checkedAt).toLocaleString('ko-KR',{timeZone:'Asia/Seoul'}):'설정 변경됨 · 새로고침 필요';}
   }catch{setAvailable(false);for(const cell of panel.querySelectorAll('[data-rule-status]'))cell.textContent='확인 불가';}
   finally{busy=false;}}
  setAvailable(false);refresh();setInterval(refresh,5000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});

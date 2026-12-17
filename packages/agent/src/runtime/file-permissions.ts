@@ -27,21 +27,25 @@ export class FilePermissions {
  private changing=false;
  private generation=0;
  private legacy=false;
+ private nativeRequired=false;
  // Management availability and actual enforcement are intentionally separate.
  get supported(){return !this.bad;}
- get enforcement(): 'unavailable'|'legacy-blocked' {return this.legacy&&this.rules.some(restricted)?'legacy-blocked':'unavailable';}
+ get requiresNative(){return this.nativeRequired;}
+ get enforcement(): NonNullable<FilePermissionReply['enforcement']> {return this.nativeRequired||(this.legacy&&this.rules.some(restricted))?'legacy-blocked':'unavailable';}
+ protected assertPolicyReadable(){if(this.bad||this.changing)uncertain();}
  assertWorkAvailable(){
-  if(this.bad||this.changing)uncertain();
+  this.assertPolicyReadable();
   if(this.enforcement==='legacy-blocked')throw new AgentError('FILE_PROTECTION_UNAVAILABLE','Previously saved restrictions cannot be enforced by this build. Remote operations are suspended until the owner resolves the policy.');
  }
  private readonly file:string;
- constructor(root=homeDir()){
+ constructor(root=homeDir(),private readonly nativeControl=false){
   this.file=path.join(root,'file-permissions.json');
   try{
    const st=lstatSync(this.file);if(!st.isFile()||st.isSymbolicLink()||st.size>1024*1024)throw Error('Invalid policy file');
    const j=JSON.parse(readFileSync(this.file,'utf8'));
-   if(![1,2].includes(j.version)||(j.version===2&&j.enforcement!=='draft')||!Array.isArray(j.rules)||j.rules.length>128)throw Error('Invalid policy');
+   if(![1,2,3].includes(j.version)||(j.version===2&&j.enforcement!=='draft')||(j.version===3&&j.enforcement!=='native-required')||!Array.isArray(j.rules)||j.rules.length>128)throw Error('Invalid policy');
    this.legacy=j.version===1;
+   this.nativeRequired=j.version===3;
    const ids=new Set<string>();
    this.rules=j.rules.map((r:Stored)=>{
     if(!r||typeof r.id!=='string'||!/^([0-9a-f-]{36})$/.test(r.id)||ids.has(r.id)||!['file','folder'].includes(r.kind)||typeof r.path!=='string'||absolute(r.path)!==r.path||typeof r.identity!=='string'||!validRights(r.rights,r.kind))throw Error('Invalid rule');
@@ -54,18 +58,29 @@ export class FilePermissions {
   if(this.bad||this.changing)uncertain();
   return {revision:this.generation,rules:this.rules.map(r=>({...r,rights:{...r.rights}}))};
  }
- get hasRestrictions(){return this.bad||this.changing||this.rules.some(restricted);}
- private async save(next:Stored[]){
+ get hasRestrictions(){return this.bad||this.changing||this.nativeRequired||this.rules.some(restricted);}
+ /** Persist the requirement before any native-mode connection or activation.
+  * The ordinary agent cannot convert this state back into an inactive draft. */
+ protected async requireNative(){
+  this.assertPolicyReadable();
+  if(!this.nativeControl||process.platform!=='linux')throw Error('Native protection requires the local Linux control process');
+  if(this.nativeRequired)return;
+  this.changing=true;
+  try{await this.save(this.rules,true);}finally{this.changing=false;}
+ }
+ private async save(next:Stored[],native=this.nativeRequired){
   const tmp=this.file+'.'+randomUUID()+'.tmp';
   await fs.mkdir(path.dirname(this.file),{recursive:true,mode:0o700});
-  try{const h=await fs.open(tmp,'wx',0o600);try{await h.writeFile(JSON.stringify(this.legacy&&next.some(restricted)?{version:1,rules:next}:{version:2,enforcement:'draft',rules:next}));await h.sync();}finally{await h.close();}
-   await fs.rename(tmp,this.file);this.rules=next;this.legacy=this.legacy&&next.some(restricted);this.generation++;
+  try{const h=await fs.open(tmp,'wx',0o600);try{await h.writeFile(JSON.stringify(native?{version:3,enforcement:'native-required',rules:next}:this.legacy&&next.some(restricted)?{version:1,rules:next}:{version:2,enforcement:'draft',rules:next}));await h.sync();}finally{await h.close();}
+   await fs.rename(tmp,this.file);
+   this.rules=next;this.nativeRequired=native;this.legacy=!native&&this.legacy&&next.some(restricted);this.generation++;
+   if(native){try{const dir=await fs.open(path.dirname(this.file),'r');try{await dir.sync();}finally{await dir.close();}}catch(e){this.bad=true;throw e;}}
   }finally{await fs.unlink(tmp).catch(()=>{});}
  }
  private async row(r:Stored):Promise<FileRule>{
   let status:FileRule['status']='unverified';
   try{const a=await identity(r.path);
-   status=!a||a.kind!==r.kind||a.id!==r.identity?'changed':restricted(r)?(this.legacy?'unverified':'draft'):'unrestricted';
+   status=!a||a.kind!==r.kind||a.id!==r.identity?'changed':restricted(r)?(this.enforcement==='native-active'?'active':this.legacy||this.nativeRequired?'unverified':'draft'):'unrestricted';
   }catch(e){status=absent(e)?'missing':'unverified';}
   let candidatePath:string|undefined;
   if(status==='changed'||status==='missing'){
@@ -107,6 +122,7 @@ export class FilePermissions {
     }
     return {entries,parent:path.dirname(p)===p?null:path.dirname(p),...(more?{nextOffset:offset+100}:{})};
    }
+   if(this.nativeRequired&&!this.nativeControl)return {error:'보호 서비스가 연결된 Agent에서만 정책을 변경할 수 있습니다.'};
    if(this.changing)return {error:'다른 권한 변경이 진행 중입니다.'};
    this.changing=true;
    try{

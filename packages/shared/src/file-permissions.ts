@@ -1,7 +1,7 @@
 export type FileKind='folder'|'file';
 export type FileRight='read'|'write'|'create'|'delete';
 export type FileRights=Record<FileRight,boolean>;
-export type FileRuleStatus='draft'|'unrestricted'|'missing'|'changed'|'moved'|'unverified';
+export type FileRuleStatus='draft'|'active'|'unrestricted'|'missing'|'changed'|'moved'|'unverified';
 export interface FileRule {id:string;kind:FileKind;path:string;rights:FileRights;status:FileRuleStatus;checkedAt:number;candidatePath?:string}
 export interface FilePermissionRequest {
  action:'list'|'browse'|'add'|'update'|'remove'|'retarget';
@@ -10,7 +10,7 @@ export interface FilePermissionRequest {
 export interface FilePermissionEntry {path:string;name:string;kind:FileKind}
 export interface FilePermissionReply {
  rules?:FileRule[];entries?:FilePermissionEntry[];nextOffset?:number;parent?:string|null;
- supported?:boolean;enforcement?:'unavailable'|'legacy-blocked';revision?:number;error?:string;
+ supported?:boolean;enforcement?:'unavailable'|'legacy-blocked'|'native-active';revision?:number;error?:string;
 }
 export function validRights(v:unknown,kind:FileKind):v is FileRights {
  if(!v||typeof v!=='object')return false;
@@ -35,13 +35,13 @@ export function parseFilePermissionReply(value:unknown):FilePermissionReply|null
  const r=value as FilePermissionReply;
  if(r.error!==undefined&&(typeof r.error!=='string'||r.error.length>1000))return null;
  if(r.supported!==undefined&&typeof r.supported!=='boolean')return null;
- if(r.enforcement!==undefined&&!['unavailable','legacy-blocked'].includes(r.enforcement))return null;
+ if(r.enforcement!==undefined&&!['unavailable','legacy-blocked','native-active'].includes(r.enforcement))return null;
  if(r.revision!==undefined&&(!Number.isSafeInteger(r.revision)||r.revision<0))return null;
  const str=(v:unknown,n:number)=>typeof v==='string'&&v.length<=n&&!v.includes('\0');
  if(r.parent!==undefined&&r.parent!==null&&!str(r.parent,4096))return null;
  if(r.nextOffset!==undefined&&(!Number.isSafeInteger(r.nextOffset)||r.nextOffset<0||r.nextOffset>1000000))return null;
  if(r.entries!==undefined&&(!Array.isArray(r.entries)||r.entries.length>100||!r.entries.every(e=>e&&str(e.path,4096)&&str(e.name,4096)&&['file','folder'].includes(e.kind))))return null;
- if(r.rules!==undefined&&(!Array.isArray(r.rules)||r.rules.length>128||!r.rules.every(e=>e&&str(e.id,36)&&str(e.path,4096)&&['file','folder'].includes(e.kind)&&validRights(e.rights,e.kind)&&['draft','unrestricted','missing','changed','moved','unverified'].includes(e.status)&&(e.candidatePath===undefined||str(e.candidatePath,4096))&&Number.isSafeInteger(e.checkedAt))))return null;
+ if(r.rules!==undefined&&(!Array.isArray(r.rules)||r.rules.length>128||!r.rules.every(e=>e&&str(e.id,36)&&str(e.path,4096)&&['file','folder'].includes(e.kind)&&validRights(e.rights,e.kind)&&['draft','active','unrestricted','missing','changed','moved','unverified'].includes(e.status)&&(e.candidatePath===undefined||str(e.candidatePath,4096))&&Number.isSafeInteger(e.checkedAt))))return null;
  // Reconstruct the allowlisted fields, not arbitrary agent-supplied values.
  return {error:r.error,supported:r.supported,enforcement:r.enforcement,revision:r.revision,parent:r.parent,nextOffset:r.nextOffset,
  entries:r.entries?.map(e=>({name:e.name,path:e.path,kind:e.kind})),
