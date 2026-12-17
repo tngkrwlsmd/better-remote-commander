@@ -5,6 +5,10 @@
 #include "kernel-scope.h"
 #include "nt-event.h"
 static PFLT_FILTER Filter;
+/* Fixed, synthetic-run metadata only. No filenames or data are logged. */
+static volatile LONG ProbeErrors,NameErrors,LastProbeStatus,LastNameStatus;
+static WCHAR FixtureRegistryBuffer[512];
+static UNICODE_STRING FixtureRegistry;
 static WCHAR RootBuffer[1024];
 static UNICODE_STRING Root;
 #define MAX_RULES 16
@@ -165,13 +169,14 @@ static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATE
  // Fixture only: inspect actual normalized file name in the create request.
  PFLT_FILE_NAME_INFORMATION info=NULL;
  NTSTATUS s=FltGetFileNameInformation(data,FLT_FILE_NAME_NORMALIZED|FLT_FILE_NAME_QUERY_DEFAULT,&info);
- if(!NT_SUCCESS(s))return deny(data);
+ if(!NT_SUCCESS(s)){InterlockedIncrement(&NameErrors);InterlockedExchange(&LastNameStatus,s);return deny(data);}
  int directory=0;
  ULONG mask=path_mask(&info->Name,&directory);
  BOOLEAN fixture=within(&Root,&info->Name);
  if(fixture){
   s=probe_existing(objects,&info->Name,&mask,&directory);
   if(!NT_SUCCESS(s)&&s!=STATUS_OBJECT_NAME_NOT_FOUND&&s!=STATUS_OBJECT_PATH_NOT_FOUND&&s!=STATUS_NO_SUCH_FILE){
+   InterlockedIncrement(&ProbeErrors);InterlockedExchange(&LastProbeStatus,s);
    FltReleaseFileNameInformation(info);return deny(data);
   }
  }
@@ -319,11 +324,23 @@ static NTSTATUS query_teardown(PCFLT_RELATED_OBJECTS objects,FLT_INSTANCE_QUERY_
  UNREFERENCED_PARAMETER(objects);UNREFERENCED_PARAMETER(flags);
  return STATUS_FLT_DO_NOT_DETACH;
 }
+static void report_probe_diagnostics(void){
+ OBJECT_ATTRIBUTES oa;HANDLE key=NULL;
+ InitializeObjectAttributes(&oa,&FixtureRegistry,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
+ if(!NT_SUCCESS(ZwOpenKey(&key,KEY_SET_VALUE,&oa)))return;
+ const WCHAR *names[]={L"FixtureProbeErrors",L"FixtureNameErrors",L"FixtureLastProbeStatus",L"FixtureLastNameStatus"};
+ LONG vals[]={ProbeErrors,NameErrors,LastProbeStatus,LastNameStatus};
+ for(unsigned i=0;i<4;i++){
+  UNICODE_STRING name;RtlInitUnicodeString(&name,names[i]);
+  (void)ZwSetValueKey(key,&name,0,REG_DWORD,&vals[i],sizeof(vals[i]));
+ }
+ ZwClose(key);
+}
 static NTSTATUS unload(FLT_FILTER_UNLOAD_FLAGS flags){
  UNREFERENCED_PARAMETER(flags);
  // Do not detach while scoped children are alive.
  NTSTATUS s=BrcStopScopeTracking();if(!NT_SUCCESS(s))return s;
- FltUnregisterFilter(Filter);Filter=NULL;return STATUS_SUCCESS;
+ FltUnregisterFilter(Filter);Filter=NULL;report_probe_diagnostics();return STATUS_SUCCESS;
 }
 static const FLT_OPERATION_REGISTRATION Operations[]={
  {IRP_MJ_CREATE,0,pre_create,post_create},
@@ -354,6 +371,10 @@ static VOID stage(PUNICODE_STRING registry,ULONG step,NTSTATUS status){
 }
 DRIVER_INITIALIZE DriverEntry;
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver,PUNICODE_STRING registry){
+ if(!registry||registry->Length>=sizeof(FixtureRegistryBuffer))return STATUS_INVALID_PARAMETER;
+ RtlZeroMemory(FixtureRegistryBuffer,sizeof(FixtureRegistryBuffer));
+ RtlCopyMemory(FixtureRegistryBuffer,registry->Buffer,registry->Length);
+ RtlInitUnicodeString(&FixtureRegistry,FixtureRegistryBuffer);
  stage(registry,1,STATUS_SUCCESS);
  ULONG pid=0;NTSTATUS s=read_config(registry,&pid);stage(registry,2,s);if(!NT_SUCCESS(s))return s;
  PEPROCESS launcher=NULL;

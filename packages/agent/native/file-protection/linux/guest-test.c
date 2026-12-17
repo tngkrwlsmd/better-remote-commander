@@ -492,6 +492,24 @@ static void provision_tests(void){
  close(scfd);
  if(unlink("/fixture/public/link-ready"))die("signal readiness cleanup");
  printf("BRC_CONTINUOUS_HEALTH_SUPERVISION_PASS\n");
+ // Drain must not return while the previous controller still owns the
+ // lifetime lock. This exercises the actual supervisor and native worker.
+ p=fork();if(p<0)die("drain barrier fork");
+ if(!p){execv("/brc-controller",hold);_exit(99);}
+ loops=0;
+ while(access("/fixture/public/link-ready",F_OK)){
+  if(++loops>1000)die("drain barrier worker readiness");
+  nanosleep(&delay,NULL);
+ }
+ if(run_cli(drain))die("drain barrier operation");
+ char lifetime_path[256];snprintf(lifetime_path,sizeof(lifetime_path),"%s/run.lock",state);
+ int lifetime=open(lifetime_path,O_RDWR|O_CLOEXEC|O_NOFOLLOW);
+ if(lifetime<0||flock(lifetime,LOCK_EX|LOCK_NB))die("drain returned before lifetime lock released");
+ close(lifetime);
+ if(waitpid(p,&s,0)!=p)die("drain barrier supervisor wait");
+ if(unlink("/fixture/public/link-ready"))die("drain barrier marker cleanup");
+ expect("next verified worker can launch immediately after drain",run_cli(run),1);
+ printf("BRC_DRAIN_SUPERVISOR_BARRIER_PASS\n");
  expect("remove policy before engine retirement",run_cli(remove),1);
  expect("standalone engine retirement",run_cli(retire),1);
  expect("retired engine cannot admit",run_cli(run)==2?0:-1,1);

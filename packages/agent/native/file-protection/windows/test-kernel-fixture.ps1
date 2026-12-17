@@ -160,6 +160,8 @@ try {
   & fltmc.exe unload $name
   if($LASTEXITCODE){throw 'Fixture filter unload failed'}
   $loaded=$false
+  $diagnostic=Get-ItemProperty -LiteralPath $serviceKey
+  "BRC_WINDOWS_PROBE_DIAGNOSTICS errors=$($diagnostic.FixtureProbeErrors) last=0x$('{0:X8}' -f $diagnostic.FixtureLastProbeStatus) name_errors=$($diagnostic.FixtureNameErrors) last_name=0x$('{0:X8}' -f $diagnostic.FixtureLastNameStatus)"
  }
  if($created){& sc.exe delete $name;if($LASTEXITCODE){throw 'Fixture service cleanup failed'}}
  if($cert){

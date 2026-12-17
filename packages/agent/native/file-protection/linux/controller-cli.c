@@ -235,6 +235,23 @@ static int lifetime_lock(int dir){
  if(flock(fd,LOCK_EX|LOCK_NB)){int e=errno;close(fd);return controller_error(e);}
  return fd;
 }
+/* Empty cgroup does not imply the old supervisor released run.lock or
+ * flushed its audit. Wait without holding the transaction lock, which
+ * that supervisor needs during finalization. Keep the acquired lifetime
+ * lock until the drain response is committed. */
+static int wait_lifetime_lock(int state){
+ const struct timespec delay={.tv_nsec=20000000};
+ struct timespec start,now;
+ if(clock_gettime(CLOCK_MONOTONIC,&start))return -1;
+ for(;;){
+  int fd=lifetime_lock(state);
+  if(fd>=0)return fd;
+  if(errno!=EWOULDBLOCK&&errno!=EAGAIN)return -1;
+  if(clock_gettime(CLOCK_MONOTONIC,&now))return -1;
+  if(now.tv_sec-start.tv_sec>=30)return controller_error(ETIMEDOUT);
+  nanosleep(&delay,NULL);
+ }
+}
 static int reopen(struct brc_controller *c,int state,int scope,int scopes,int rules,int names){
  const struct timespec delay={.tv_nsec=10000000};
  for(unsigned i=0;i<500;i++){
@@ -323,7 +340,13 @@ int main(int argc,char **argv){
  // Drain is a safety operation and must not require healthy kernel pins.
  if(!strcmp(op,"drain")&&argc==5){
   if(reopen(&c,state,scope,-1,-1,-1))goto done;
-  held=1;if(scope_drain(scope))goto done;result=0;goto done;
+  held=1;if(scope_drain(scope))goto done;
+  controller_close(&c);held=0;
+  runlock=wait_lifetime_lock(state);if(runlock<0)goto done;
+  if(reopen(&c,state,scope,-1,-1,-1))goto done;
+  held=1;
+  if(scope_populated(scope)!=0){errno=EBUSY;goto done;}
+  result=0;goto done;
  }
  if(pin_dir<0)goto done;
  if(!strcmp(op,"run")){runlock=lifetime_lock(state);if(runlock<0)goto done;}
