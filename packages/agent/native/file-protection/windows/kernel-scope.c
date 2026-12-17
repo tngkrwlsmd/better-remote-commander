@@ -7,6 +7,53 @@ static KSPIN_LOCK ScopeLock;
 static struct brc_process_table Table;
 static BOOLEAN Tracking=FALSE;
 static BOOLEAN Draining=FALSE;
+static PVOID ObjectCallbacks=NULL;
+
+/* Object Manager permits removing these documented modifiable rights.
+ * Protect the enrolled trusted launcher from worker handle acquisition.
+ * This is not a replacement for a separate account or full IPC isolation.
+ * PROCESS_VM_READ and THREAD_GET_CONTEXT are not claimed here. */
+#define BRC_PROCESS_MUTATING_RIGHTS ((ACCESS_MASK)0x00000bebu)
+#define BRC_THREAD_MUTATING_RIGHTS ((ACCESS_MASK)0x000007b3u)
+static OB_PREOP_CALLBACK_STATUS ProtectLauncherHandle(PVOID Context,POB_PRE_OPERATION_INFORMATION Info){
+ UNREFERENCED_PARAMETER(Context);
+ if(!Info||Info->KernelHandle||!Info->Object)return OB_PREOP_SUCCESS;
+ PEPROCESS object=NULL;
+ ACCESS_MASK remove=0;
+ if(Info->ObjectType==*PsProcessType){object=(PEPROCESS)Info->Object;remove=BRC_PROCESS_MUTATING_RIGHTS;}
+ else if(Info->ObjectType==*PsThreadType){object=IoThreadToProcess((PETHREAD)Info->Object);remove=BRC_THREAD_MUTATING_RIGHTS;}
+ else return OB_PREOP_SUCCESS;
+ if(!object)return OB_PREOP_SUCCESS;
+ PEPROCESS caller=IoThreadToProcess(PsGetCurrentThread());
+ PEPROCESS destination=NULL;
+ ACCESS_MASK *desired=NULL;
+ if(Info->Operation==OB_OPERATION_HANDLE_CREATE)desired=&Info->Parameters->CreateHandleInformation.DesiredAccess;
+ else if(Info->Operation==OB_OPERATION_HANDLE_DUPLICATE){
+  desired=&Info->Parameters->DuplicateHandleInformation.DesiredAccess;
+  destination=(PEPROCESS)Info->Parameters->DuplicateHandleInformation.TargetProcess;
+ }else return OB_PREOP_SUCCESS;
+ KIRQL irql;KeAcquireSpinLock(&ScopeLock,&irql);
+ int restrict_access=brc_process_find(&Table,object)==BRC_PROCESS_LAUNCHER&&
+  ((caller&&brc_process_find(&Table,caller)==BRC_PROCESS_WORKER)||
+   (destination&&brc_process_find(&Table,destination)==BRC_PROCESS_WORKER));
+ KeReleaseSpinLock(&ScopeLock,irql);
+ if(restrict_access)*desired&=~remove;
+ return OB_PREOP_SUCCESS;
+}
+static NTSTATUS StartObjectTracking(void){
+ OB_OPERATION_REGISTRATION ops[2]={0};
+ ops[0].ObjectType=PsProcessType;ops[1].ObjectType=PsThreadType;
+ for(unsigned i=0;i<2;i++){
+  ops[i].Operations=OB_OPERATION_HANDLE_CREATE|OB_OPERATION_HANDLE_DUPLICATE;
+  ops[i].PreOperation=ProtectLauncherHandle;
+ }
+ OB_CALLBACK_REGISTRATION reg={0};
+ reg.Version=OB_FLT_REGISTRATION_VERSION;
+ reg.OperationRegistrationCount=2;
+ RtlInitUnicodeString(&reg.Altitude,L"370123.73");
+ reg.OperationRegistration=ops;
+ return ObRegisterCallbacks(&reg,&ObjectCallbacks);
+}
 
 static VOID ProcessNotify(PEPROCESS Process,HANDLE ProcessId,PPS_CREATE_NOTIFY_INFO CreateInfo){
  UNREFERENCED_PARAMETER(ProcessId);
@@ -43,8 +90,10 @@ NTSTATUS BrcStartScopeTracking(void){
  KeInitializeSpinLock(&ScopeLock);
  RtlZeroMemory(&Table,sizeof(Table));Draining=FALSE;
  NTSTATUS status=PsSetCreateProcessNotifyRoutineEx(ProcessNotify,FALSE);
- if(NT_SUCCESS(status))Tracking=TRUE;
- return status;
+ if(!NT_SUCCESS(status))return status;
+ status=StartObjectTracking();
+ if(!NT_SUCCESS(status)){(void)PsSetCreateProcessNotifyRoutineEx(ProcessNotify,TRUE);return status;}
+ Tracking=TRUE;return STATUS_SUCCESS;
 }
 NTSTATUS BrcEnrollTrustedLauncher(PEPROCESS Launcher){
  PAGED_CODE();
@@ -71,6 +120,7 @@ NTSTATUS BrcStopScopeTracking(void){
  KeReleaseSpinLock(&ScopeLock,irql);
  NTSTATUS status=PsSetCreateProcessNotifyRoutineEx(ProcessNotify,TRUE);
  if(!NT_SUCCESS(status))return status;
+ if(ObjectCallbacks){ObUnRegisterCallbacks(ObjectCallbacks);ObjectCallbacks=NULL;}
  Tracking=FALSE;
  // Removal waits for in-flight process callbacks. The trusted caller also
  // must quiesce the minifilter before freeing the tracking component.

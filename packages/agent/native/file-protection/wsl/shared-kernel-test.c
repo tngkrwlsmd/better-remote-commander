@@ -86,7 +86,7 @@ int main(int argc,char **argv){
   if(!l||libbpf_get_error(l))goto done;
   links[n++]=l;
  }
- if(n!=14)goto done;
+ if(n!=15)goto done;
  int scopes=bpf_object__find_map_fd_by_name(obj,"scopes"),rules=bpf_object__find_map_fd_by_name(obj,"rules");
  if(scopes<0||rules<0||add_rule(rules,gen,argv[3])||add_rule(rules,gen,argv[5])||
     bpf_map_update_elem(scopes,&gen,&gen,BPF_NOEXIST))goto done;

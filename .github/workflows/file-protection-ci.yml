@@ -39,7 +39,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
       - name: Mount topology unit tests
-        run: node --test packages/agent/native/file-protection/linux/mount-boundaries.test.mjs
+        run: node --test packages/agent/native/file-protection/linux/mount-boundaries.test.mjs packages/agent/native/file-protection/linux/policy-transition.test.mjs
       - name: Prepare ephemeral guest toolchain
         shell: bash
         run: |

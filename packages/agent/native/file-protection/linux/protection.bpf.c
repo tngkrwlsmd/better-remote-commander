@@ -136,6 +136,14 @@ SEC("lsm/file_open") int brc_file_open(u64 *ctx){
  if(GET(mode,f,f_mode))return finish(scope_id(),0,0,2);
  return file_check(f,((mode&FMODE_READ)?R:0)|((mode&FMODE_WRITE)?W:0),1);
 }
+/* A received descriptor must not inherit a different principal's access.
+ * Initial-create write privileges do not transfer with the descriptor. */
+SEC("lsm/file_receive") int brc_file_receive(u64 *ctx){
+ int ret=(int)ctx[1];if(ret)return ret;if(!scope_id())return 0;
+ struct file *f=(void *)ctx[0];u32 mode=0;
+ if(!f||GET(mode,f,f_mode))return -EACCES;
+ return file_check(f,((mode&FMODE_READ)?R:0)|((mode&FMODE_WRITE)?W:0),0);
+}
 SEC("lsm/file_permission") int brc_file_permission(u64 *ctx){
  int ret=(int)ctx[2];if(ret)return ret;int mask=(int)ctx[1];
  return file_check((void *)ctx[0],((mask&MAY_READ)?R:0)|((mask&(MAY_WRITE|MAY_APPEND))?W:0),1);

@@ -20,6 +20,7 @@
 #include <grp.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/ioctl.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -67,6 +68,7 @@ static int audit_sample(void *ctx,void *data,size_t size){
 #define FOLDER 16u
 #define ANCESTOR 32u
 #include "worker-launch.h"
+#include "audit-journal.h"
 static int failures,tests;
 #define WORKER_UID 10001
 #define WORKER_GID 10001
@@ -183,11 +185,90 @@ static int run_cli(char *const argv[]){
  int s;if(waitpid(p,&s,0)<0)die("controller cli wait");
  return WIFEXITED(s)?WEXITSTATUS(s):128+WTERMSIG(s);
 }
+static void audit_tests(void){
+ const char *p="/control/audit-test";
+ if(mkdir(p,0700))die("audit test directory");
+ int dir=open(p,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+ if(dir<0)die("audit test open");
+ if(audit_append(dir,"apply","start",17,0,0)||audit_append(dir,"apply","end",17,0,0))die("audit append");
+ struct stat s;
+ if(fstatat(dir,"audit.log",&s,AT_SYMLINK_NOFOLLOW))die("audit stat");
+ expect("audit records root private and durable",audit_stat_valid(&s)&&s.st_size>0?0:-1,1);
+ int fd=openat(dir,"audit.log",O_WRONLY|O_CLOEXEC|O_NOFOLLOW);
+ if(fd<0||ftruncate(fd,BRC_AUDIT_LIMIT)||close(fd))die("audit rotation setup");
+ if(audit_append(dir,"run","end",18,2,ESTALE))die("audit rotation");
+ struct stat old;
+ if(fstatat(dir,"audit.old",&old,AT_SYMLINK_NOFOLLOW)||fstatat(dir,"audit.log",&s,AT_SYMLINK_NOFOLLOW))die("audit rotation stat");
+ expect("audit rotation bounded and previous retained",audit_stat_valid(&old)&&old.st_size==BRC_AUDIT_LIMIT&&s.st_size>0&&s.st_size<256?0:-1,1);
+ fd=openat(dir,"audit.log",O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+ char buf[256]={0};ssize_t n=fd<0?-1:read(fd,buf,sizeof(buf)-1);
+ if(fd>=0)close(fd);
+ expect("audit stores only fixed operation metadata",n>0&&strstr(buf,"run end generation=18 result=2 errno=")?0:-1,1);
+ if(unlinkat(dir,"audit.log",0)||symlinkat("/control/policy",dir,"audit.log"))die("audit link test");
+ expect("audit refuses redirected log",audit_append(dir,"run","start",19,0,0)<0&&errno==EPERM?0:-1,1);
+ if(unlinkat(dir,"audit.log",0)||unlinkat(dir,"audit.old",0)||unlinkat(dir,"audit.lock",0))die("audit cleanup");
+ close(dir);if(rmdir(p))die("audit directory cleanup");
+ printf("BRC_CONTROL_AUDIT_ROTATION_PASS\n");
+}
+static void broker_tests(void){
+ if(access("/brc-broker-client-test.mjs",F_OK))return;
+ const char *pins="/sys/fs/bpf/brc-broker-test",*state="/control/broker-test",*scope="/sys/fs/cgroup/brc-broker-test";
+ if(mkdir(pins,0700)||mkdir(state,0700)||mkdir(scope,0755)||mkdir("/brc-broker-socket",0711)||mkdir("/fixture/live-worker",0755))die("broker fixture directories");
+ file("/fixture/live-worker/one","one-fixture");file("/fixture/live-worker/two","two-fixture");
+ own_fixture("/fixture/live-worker");
+ char *provision[]={"/brc-controller","provision",(char*)pins,(char*)state,(char*)scope,"/protection.bpf.o",NULL};
+ char *retire[]={"/brc-controller","retire",(char*)pins,(char*)state,(char*)scope,NULL};
+ if(run_cli(provision))die("broker provision");
+ pid_t broker=fork();if(broker<0)die("broker fork");
+ if(!broker){
+  execl("/brc-broker","/brc-broker","/brc-broker-socket","/brc-controller",pins,state,scope,"10002","10001","10001","/usr/bin/node","/fixture/live-worker","/brc-worker-rpc.mjs",NULL);
+  _exit(99);
+ }
+ struct timespec delay={.tv_nsec=20000000};unsigned loops=0;
+ const char *sock="/brc-broker-socket/control.sock";
+ while(access(sock,F_OK)){
+  if(++loops>500)die("broker socket readiness");
+  if(waitpid(broker,NULL,WNOHANG)==broker)die("broker exited before ready");
+  nanosleep(&delay,NULL);
+ }
+ // A root peer is deliberately not the configured control identity.
+ // The filesystem allows root to connect, so this checks SO_PEERCRED.
+ int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+ struct sockaddr_un addr={.sun_family=AF_UNIX};strcpy(addr.sun_path,sock);
+ if(fd<0||connect(fd,(struct sockaddr*)&addr,sizeof(addr)))die("unauthorized peer connect");
+ char reply[64]={0};ssize_t bytes=read(fd,reply,sizeof(reply)-1);close(fd);
+ expect("broker rejects non-control peer by kernel credentials",bytes>0&&!strncmp(reply,"ERROR ",6)?0:-1,1);
+ pid_t control=fork();if(control<0)die("control peer fork");
+ if(!control){
+  if(setgroups(0,NULL)||setgid(10002)||setuid(10002)||prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0))_exit(98);
+  execl("/usr/bin/node","/usr/bin/node","/brc-broker-client-test.mjs",NULL);_exit(99);
+ }
+ int s;if(waitpid(control,&s,0)!=control)die("broker control wait");
+ int passed=WIFEXITED(s)&&WEXITSTATUS(s)==0;
+ if(kill(broker,SIGTERM)||waitpid(broker,&s,0)!=broker)die("broker shutdown");
+ expect("broker worker integration",passed?0:-1,1);
+ expect("broker graceful shutdown",WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1,1);
+ expect("broker socket removed",access(sock,F_OK)<0&&errno==ENOENT?0:-1,1);
+ if(!passed)die("broker control integration");
+ if(run_cli(retire))die("broker retire");
+ char path[256];const char *files[]={"lock","run.lock","audit.log","audit.lock"};
+ for(unsigned i=0;i<sizeof(files)/sizeof(*files);i++){
+  snprintf(path,sizeof(path),"%s/%s",state,files[i]);
+  if(unlink(path))die("broker state cleanup");
+ }
+ if(rmdir(pins)||rmdir(state)||rmdir(scope)||rmdir("/brc-broker-socket")||
+    run_external("/usr/bin/rm","-rf","/fixture/live-worker"))die("broker cleanup");
+ printf("BRC_PRIVILEGED_BROKER_PEER_AND_CLEANUP_PASS\n");
+}
 static void provision_tests(void){
  if(access("/brc-generation-b.plan",F_OK))return;
  char *pins="/sys/fs/bpf/brc-provision-test",*state="/control/provision-test",*scope="/sys/fs/cgroup/brc-provision-test";
  if(mkdir(pins,0700)||mkdir(state,0700)||mkdir(scope,0755))die("provision test directories");
  char *provision[]={"/brc-controller","provision",pins,state,scope,"/protection.bpf.o",NULL};
+ char audit_path[256];snprintf(audit_path,sizeof(audit_path),"%s/audit.log",state);
+ if(symlink("/control/policy",audit_path))die("audit failure setup");
+ expect("provision fails closed on unsafe audit log",run_cli(provision)==2?0:-1,1);
+ if(unlink(audit_path))die("unsafe audit cleanup");
  char *invalid[]={"/brc-controller","provision",pins,state,scope,"/missing-bpf-image",NULL};
  char *apply[]={"/brc-controller","apply",pins,state,scope,"7001","/brc-generation-b.plan",NULL};
  char *status[]={"/brc-controller","status",pins,state,scope,"7001",NULL};
@@ -227,14 +308,67 @@ static void provision_tests(void){
  if(unlink(name))die("remove test pin");
  fd=bpf_link_get_fd_by_id(info.id);
  expect("live supervisor retains unpinned kernel link",fd>=0?0:-1,1);
- // Status must report missing pin, and drain must work even without pins.
+ // Do not call status/drain first: the running supervisor must discover
+ // pin loss and terminate the whole scope on its own.
+ int s,finished=0;
+ for(unsigned i=0;i<1000;i++){
+  pid_t w=waitpid(p,&s,WNOHANG);
+  if(w==p){finished=1;break;}
+  if(w<0)die("wait monitored worker");
+  nanosleep(&delay,NULL);
+ }
+ if(!finished){(void)run_cli(drain);die("automatic pin-loss drain timed out");}
+ expect("automatic pin-loss supervisor failure",WIFEXITED(s)&&WEXITSTATUS(s)==2?0:-1,1);
+ int scfd=open(scope,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+ if(scfd<0)die("monitor scope open");
+ expect("automatic pin-loss drained all descendants",scope_populated(scfd),1);
  expect("missing pin fails health check",run_cli(status)==2?0:-1,1);
  expect("drain available with missing pin",run_cli(drain),1);
- int s;if(waitpid(p,&s,0)<0)die("wait drained worker");
  if(fd<0||bpf_obj_pin(fd,name))die("restore test pin");
  close(fd);
  if(unlink("/fixture/public/link-ready"))die("remove readiness marker");
  expect("restored pin permits verified launch",run_cli(run),1);
+ // Independently mutate one committed mask, without asking status to drain.
+ p=fork();if(p<0)die("manifest monitor fork");
+ if(!p){execv("/brc-controller",hold);_exit(99);}
+ loops=0;
+ while(access("/fixture/public/link-ready",F_OK)){
+  if(++loops>500)die("manifest worker readiness");
+  nanosleep(&delay,NULL);
+ }
+ int map=bpf_obj_get("/sys/fs/bpf/brc-provision-test/rules");
+ struct brc_generation plan={0};
+ if(map<0||generation_read("/brc-generation-b.plan",7001,&plan)||!plan.ni)die("manifest monitor setup");
+ uint32_t changed=plan.inodes[0].mask^R;
+ if(bpf_map_update_elem(map,&plan.inodes[0].key,&changed,2))die("manifest monitor tamper");
+ finished=0;
+ for(unsigned i=0;i<1000;i++){
+  pid_t w=waitpid(p,&s,WNOHANG);
+  if(w==p){finished=1;break;}
+  if(w<0)die("wait manifest monitor");
+  nanosleep(&delay,NULL);
+ }
+ if(!finished){(void)run_cli(drain);die("automatic manifest drain timed out");}
+ expect("automatic manifest supervisor failure",WIFEXITED(s)&&WEXITSTATUS(s)==2?0:-1,1);
+ expect("automatic manifest drained all descendants",scope_populated(scfd),1);
+ if(bpf_map_update_elem(map,&plan.inodes[0].key,&plan.inodes[0].mask,2))die("restore monitored manifest");
+ generation_free(&plan);close(map);
+ if(unlink("/fixture/public/link-ready"))die("manifest readiness cleanup");
+ expect("restored manifest permits verified launch",run_cli(run),1);
+ // Graceful supervisor stop must drain descendants, not just the main PID.
+ p=fork();if(p<0)die("signal monitor fork");
+ if(!p){execv("/brc-controller",hold);_exit(99);}
+ loops=0;
+ while(access("/fixture/public/link-ready",F_OK)){
+  if(++loops>500)die("signal worker readiness");
+  nanosleep(&delay,NULL);
+ }
+ if(kill(p,SIGTERM))die("stop supervisor");
+ if(waitpid(p,&s,0)<0)die("wait stopped supervisor");
+ expect("supervisor stop drains descendants",scope_populated(scfd),1);
+ close(scfd);
+ if(unlink("/fixture/public/link-ready"))die("signal readiness cleanup");
+ printf("BRC_CONTINUOUS_HEALTH_SUPERVISION_PASS\n");
  expect("remove policy before engine retirement",run_cli(remove),1);
  expect("standalone engine retirement",run_cli(retire),1);
  expect("retired engine cannot admit",run_cli(run)==2?0:-1,1);
@@ -242,8 +376,43 @@ static void provision_tests(void){
  expect("fresh empty engine retirement",run_cli(retire),1);
  char lock[256];snprintf(lock,sizeof(lock),"%s/lock",state);if(unlink(lock))die("provision lock cleanup");
  snprintf(lock,sizeof(lock),"%s/run.lock",state);if(unlink(lock))die("provision run lock cleanup");
+ // Audit remains after retirement and reprovisioning.
+ FILE *journal=fopen(audit_path,"r");if(!journal)die("provision audit read");
+ char row[256];int started=0,admitted=0,health=0,retired=0;
+ while(fgets(row,sizeof(row),journal)){
+  if(strstr(row,"provision start "))started=1;
+  if(strstr(row,"run admitted "))admitted=1;
+  if(strstr(row,"run health-failure "))health=1;
+  if(strstr(row,"retire end ")&&strstr(row,"result=0"))retired=1;
+ }
+ fclose(journal);
+ expect("control audit survives engine retirement",started&&admitted&&health&&retired?0:-1,1);
+ if(unlink(audit_path))die("provision audit cleanup");
+ snprintf(audit_path,sizeof(audit_path),"%s/audit.lock",state);if(unlink(audit_path))die("provision audit lock cleanup");
  if(rmdir(pins)||rmdir(state)||rmdir(scope))die("provision directory cleanup");
  printf("BRC_STANDALONE_ENGINE_LIFECYCLE_PASS\n");
+}
+static int send_fixture_fd(int sock,const char *path){
+ int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return -1;
+ char payload='f';struct iovec iov={.iov_base=&payload,.iov_len=1};
+ union {struct cmsghdr alignment;char bytes[CMSG_SPACE(sizeof(int))];} control={0};
+ struct msghdr msg={.msg_iov=&iov,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control.bytes)};
+ struct cmsghdr *c=CMSG_FIRSTHDR(&msg);c->cmsg_level=SOL_SOCKET;c->cmsg_type=SCM_RIGHTS;c->cmsg_len=CMSG_LEN(sizeof(int));
+ memcpy(CMSG_DATA(c),&fd,sizeof(fd));ssize_t n=sendmsg(sock,&msg,0);int e=errno;close(fd);
+ if(n!=1){errno=n<0?e:EIO;return -1;}return 0;
+}
+static int receive_fixture_fd(int sock){
+ char payload=0;struct iovec iov={.iov_base=&payload,.iov_len=1};
+ union {struct cmsghdr alignment;char bytes[CMSG_SPACE(sizeof(int))];} control={0};
+ struct msghdr msg={.msg_iov=&iov,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control.bytes)};
+ ssize_t n=recvmsg(sock,&msg,MSG_DONTWAIT|MSG_CMSG_CLOEXEC);
+ if(n<0)return -1;
+ struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
+ if(n!=1||payload!='f'){errno=EIO;return -1;}
+ if(!c){errno=(msg.msg_flags&MSG_CTRUNC)?EACCES:EIO;return -1;}
+ if(c->cmsg_level!=SOL_SOCKET||c->cmsg_type!=SCM_RIGHTS||c->cmsg_len!=CMSG_LEN(sizeof(int))){errno=EIO;return -1;}
+ int fd=-1;memcpy(&fd,CMSG_DATA(c),sizeof(fd));
+ if(fd<0){errno=EIO;return -1;}return fd;
 }
 static int worker(void){
  setenv("PATH","/bin:/usr/bin",1);setenv("HOME","/fixture/public",1);setenv("LC_ALL","C",1);
@@ -292,6 +461,14 @@ static int worker(void){
  expect("renamed file retains identity protection",rd("/fixture/relocated/moved"),0);
  expect("replacement at registered name remains protected",rd("/fixture/relocated/selected"),0);
  expect("reserved original name cannot be recreated",wr("/fixture/relocated/absent",1),0);
+ int passed=receive_fixture_fd(51);
+ expect("protected SCM_RIGHTS descriptor refused at receipt",passed<0?-1:0,0);
+ if(passed>=0)close(passed);
+ passed=receive_fixture_fd(51);
+ expect("ordinary SCM_RIGHTS descriptor received",passed>=0?0:-1,1);
+ if(passed>=0){char x;expect("ordinary received descriptor readable",read(passed,&x,1)==1?0:-1,1);close(passed);}
+ close(51);
+ printf("BRC_SCM_RIGHTS_RECEIVE_TESTED\n");
  char held;expect("inherited open handle rechecked",read(50,&held,1)<0?-1:0,0);
  void *held_map=mmap(NULL,1,PROT_READ,MAP_PRIVATE,50,0);expect("inherited handle mmap denied",held_map==MAP_FAILED?-1:0,0);if(held_map!=MAP_FAILED)munmap(held_map,1);
  int fd=open("/fixture/readonly/a",O_RDONLY);
@@ -718,6 +895,7 @@ static int guest(void){
  make_dir("/control");if(chmod("/control",0700))die("controller directory mode");
  file("/control/policy","synthetic supervisor policy");
  if(chmod("/control/policy",0600))die("controller policy mode");
+ audit_tests();
  make_dir("/etc");
  file("/etc/passwd","root:x:0:0:root:/root:/bin/sh\nbrcworker:x:10001:10001:Test worker:/fixture/public:/bin/sh\n");
  file("/etc/group","root:x:0:\nbrcworker:x:10001:\n");
@@ -733,7 +911,7 @@ static int guest(void){
   if(!l||libbpf_get_error(l)){fprintf(stderr,"attach failed %s\n",bpf_program__name(prog));die("attach LSM");}
   links[n++]=l;printf("ATTACHED %s\n",bpf_program__name(prog));
  }
- if(n!=14)die("unexpected hook count");
+ if(n!=15)die("unexpected hook count");
  int scopes=bpf_object__find_map_fd_by_name(obj,"scopes"),rules=bpf_object__find_map_fd_by_name(obj,"rules");
  int names=bpf_object__find_map_fd_by_name(obj,"names");if(scopes<0||rules<0||names<0)die("maps");
  if(access("/brc-policy-plan.mjs",F_OK)==0){
@@ -767,9 +945,17 @@ static int guest(void){
  if(link("/fixture/private/later","/fixture/public/later-alias"))die("owner later alias");
  if(rename("/fixture/relocated/selected","/fixture/relocated/moved"))die("owner rename");
  file("/fixture/relocated/selected","replacement");
+ int sockets[2];if(socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,sockets))die("fixture descriptor socket");
+ if(send_fixture_fd(sockets[0],"/fixture/private/a")||send_fixture_fd(sockets[0],"/fixture/public/a"))die("queue fixture descriptors");
  int gate[2];if(pipe(gate))die("pipe");
  pid_t p=fork();if(p<0)die("fork worker");
- if(!p){close(gate[1]);char x;if(read(gate[0],&x,1)!=1)_exit(98);close(gate[0]);drop_worker_privileges();execl("/init","/init","--worker",NULL);_exit(99);}
+ if(!p){
+  close(sockets[0]);close(gate[1]);
+  if(dup2(sockets[1],51)<0||fcntl(51,F_SETFD,0))_exit(97);
+  if(sockets[1]!=51)close(sockets[1]);
+  char x;if(read(gate[0],&x,1)!=1)_exit(98);close(gate[0]);drop_worker_privileges();execl("/init","/init","--worker",NULL);_exit(99);
+ }
+ close(sockets[0]);close(sockets[1]);
  close(gate[0]);int fd=open("/sys/fs/cgroup/brc-fixture/cgroup.procs",O_WRONLY);if(fd<0)die("scope procs");
  char pid[32];int len=snprintf(pid,sizeof(pid),"%d",p);if(write(fd,pid,len)!=len)die("scope assignment");close(fd);
  if(write(gate[1],"1",1)!=1)die("release worker");
@@ -835,6 +1021,7 @@ static int guest(void){
  if(recovered<0||recovered_names<0||recovered_scopes<0)die("recover pinned policy");
  if(scope_populated(scope_dir)!=0)die("recovery scope populated");
  provision_tests();
+ broker_tests();
  if(access("/brc-live-control-test.mjs",F_OK)==0)expect("live web policy changes through independent controller and persistent worker",run_external("/usr/bin/node","/brc-live-control-test.mjs",NULL),1);
  rule(recovered,scope,"/fixture/revoke/a",W|D);
  expect("recovered controller can apply policy after drain",access_worker(scope_dir,0),1);
@@ -876,7 +1063,9 @@ int main(int argc,char **argv){
   if(getuid()!=WORKER_UID)return 2;
   int fd=open("/fixture/public/link-ready",O_CREAT|O_EXCL|O_WRONLY,0600);
   if(fd<0)return 2;
-  close(fd);for(;;)pause();
+  close(fd);pid_t descendant=fork();if(descendant<0)return 2;
+  // The health monitor must drain both the direct worker and its descendant.
+  for(;;)pause();
  }
  if(argc==2&&!strcmp(argv[1],"--refresh-test"))return refresh_test_worker();
  if(getpid()!=1){fprintf(stderr,"Guest only\n");return 2;}

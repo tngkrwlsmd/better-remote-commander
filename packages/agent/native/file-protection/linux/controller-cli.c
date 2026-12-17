@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <linux/openat2.h>
 #include "worker-launch.h"
+#include "audit-journal.h"
 extern int bpf_obj_get(const char *);
 extern int bpf_obj_get_info_by_fd(int,void *,uint32_t *);
 extern int bpf_prog_get_fd_by_id(uint32_t);
@@ -27,7 +28,7 @@ extern int bpf_link__pin(struct bpf_link *,const char *);
 extern int bpf_obj_pin(int,const char *);
 extern int bpf_link__destroy(struct bpf_link *);
 extern void bpf_object__close(struct bpf_object *);
-#define BRC_LINK_COUNT 14
+#define BRC_LINK_COUNT 15
 
 static int root_dir(const char *p,long fs_type,int private){
  if(!p||p[0]!='/')return controller_error(EINVAL);
@@ -57,7 +58,7 @@ static int map_check(int fd,const char *name,uint32_t type,uint32_t key,uint32_t
 /* A missing link or a link attached to unrelated programs/maps is not healthy.
  * Root-only provisioning of the pinned program image is still a prerequisite. */
 static int links_check(const char *pins,const uint32_t ids[5],int held_links[BRC_LINK_COUNT]){
- const char *names[]={"brc_file_open","brc_file_permission","brc_file_truncate","brc_inode_create","brc_inode_mkdir",
+ const char *names[]={"brc_file_open","brc_file_receive","brc_file_permission","brc_file_truncate","brc_inode_create","brc_inode_mkdir",
   "brc_inode_mknod","brc_inode_symlink","brc_inode_unlink","brc_inode_rmdir","brc_inode_rename",
   "brc_inode_link","brc_inode_setattr","brc_mmap_file","brc_file_mprotect"};
  unsigned seen=0;
@@ -97,6 +98,10 @@ static int empty_directory(int dir,int state){
  while((e=readdir(d))){
   if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
   if(state&&(!strcmp(e->d_name,"lock")||!strcmp(e->d_name,"run.lock")))continue;
+  if(state&&audit_name(e->d_name)){
+   if(audit_validate(dir,e->d_name,0)){rc=errno;break;}
+   errno=0;continue;
+  }
   rc=EBUSY;break;
  }
  if(!rc)rc=errno;
@@ -238,24 +243,88 @@ static int reopen(struct brc_controller *c,int state,int scope,int scopes,int ru
  }
  return controller_error(ETIMEDOUT);
 }
+/* Revalidate the exact pinned objects, not just their names. The original
+ * references stay alive until the entire managed scope is empty. */
+static int verify_pins(const char *pins,const uint32_t ids[5],int original[BRC_LINK_COUNT]){
+ const char *maps[]={"scopes","rules","names","audit_counts","audit_events"};
+ const uint32_t types[]={BPF_MAP_TYPE_HASH,BPF_MAP_TYPE_HASH,BPF_MAP_TYPE_HASH,BPF_MAP_TYPE_ARRAY,BPF_MAP_TYPE_RINGBUF};
+ const uint32_t key[]={sizeof(uint64_t),sizeof(struct object_key),sizeof(struct name_key),4,0};
+ const uint32_t val[]={sizeof(uint64_t),sizeof(uint32_t),sizeof(uint32_t),8,0};
+ const uint32_t limit[]={32,BRC_INODE_MAP_LIMIT,BRC_NAME_LIMIT,7,65536};
+ for(unsigned i=0;i<5;i++){
+  int fd=pin_get(pins,maps[i]);uint32_t id=0;
+  int rc=map_check(fd,maps[i],types[i],key[i],val[i],limit[i],&id),e=errno;
+  if(fd>=0)close(fd);
+  if(rc)return controller_error(e);
+  if(id!=ids[i])return controller_error(ESTALE);
+ }
+ int current[BRC_LINK_COUNT];for(unsigned i=0;i<BRC_LINK_COUNT;i++)current[i]=-1;
+ int rc=links_check(pins,ids,current),e=errno;
+ if(!rc)for(unsigned i=0;i<BRC_LINK_COUNT;i++){
+  struct bpf_link_info a={0},b={0};uint32_t alen=sizeof(a),blen=sizeof(b);
+  if(bpf_obj_get_info_by_fd(original[i],&a,&alen)||bpf_obj_get_info_by_fd(current[i],&b,&blen)){
+   rc=-1;e=errno;break;
+  }
+  if(a.id!=b.id){rc=-1;e=ESTALE;break;}
+ }
+ for(unsigned i=0;i<BRC_LINK_COUNT;i++)if(current[i]>=0)close(current[i]);
+ return rc?controller_error(e):0;
+}
+static volatile sig_atomic_t stopping;
+static void stop_signal(int signo){(void)signo;stopping=1;}
+/* One supervisor owns run.lock for the whole worker lifetime. No external
+ * caller is needed to notice missing pins or policy manifest corruption.
+ * The health check is periodic, not a claim of instantaneous revocation. */
+static int supervise_worker(struct brc_controller *c,int state,int scope,int scopes,int rules,int names,
+ const char *pins,const uint32_t ids[5],int links[BRC_LINK_COUNT],uint64_t id,pid_t child,int *st){
+ const struct timespec pause={.tv_nsec=100000000};
+ unsigned ticks=0;
+ for(;;){
+  pid_t w=waitpid(child,st,WNOHANG);
+  if(w==child)return 0;
+  if(w<0&&errno!=EINTR)return -1;
+  if(stopping)return controller_error(ECANCELED);
+  if(++ticks>=20){
+   ticks=0;
+   if(reopen(c,state,scope,scopes,rules,names))return -1;
+   int rc=verify_pins(pins,ids,links);
+   if(!rc)rc=status(c,id);
+   int e=errno;controller_close(c);
+   if(rc)return controller_error(e);
+  }
+  nanosleep(&pause,NULL);
+ }
+}
 int main(int argc,char **argv){
  if(getuid()!=0||geteuid()!=0||argc<5){fprintf(stderr,"root-local controller only\n");return 2;}
  const char *op=argv[1],*pins=argv[2];
  int state=-1,scope=-1,pin_dir=-1,scopes=-1,rules=-1,names=-1,ac=-1,ae=-1,runlock=-1,held=0,result=2;
+ uint64_t id=0;
+ int audited=0;
  struct brc_controller c={0};struct brc_generation plan={0};
  int held_links[BRC_LINK_COUNT];for(unsigned i=0;i<BRC_LINK_COUNT;i++)held_links[i]=-1;
  pin_dir=root_dir(pins,BPF_FS_MAGIC,1);
  state=root_dir(argv[3],0,1);
  scope=root_dir(argv[4],CGROUP2_SUPER_MAGIC,0);
  if(state<0||scope<0)goto done;
+ // Safety operations remain available if the audit storage has failed.
+ if(audit_op(op)&&strcmp(op,"status")){
+  if(argc>=6&&(!strcmp(op,"apply")||!strcmp(op,"remove")||!strcmp(op,"run"))){
+   uint64_t candidate=0;if(!parse_id(argv[5],&candidate))id=candidate;
+  }
+  if(audit_append(state,op,"start",id,0,0)){
+   if(strcmp(op,"drain")&&strcmp(op,"recover"))goto done;
+   fprintf(stderr,"audit unavailable; safety operation continues\n");
+  }else audited=1;
+ }
  // Drain is a safety operation and must not require healthy kernel pins.
  if(!strcmp(op,"drain")&&argc==5){
-  if(controller_open(&c,state,scope,-1,-1,-1))goto done;
+  if(reopen(&c,state,scope,-1,-1,-1))goto done;
   held=1;if(scope_drain(scope))goto done;result=0;goto done;
  }
  if(pin_dir<0)goto done;
  if(!strcmp(op,"run")){runlock=lifetime_lock(state);if(runlock<0)goto done;}
- if(controller_open(&c,state,scope,-1,-1,-1))goto done;
+ if(reopen(&c,state,scope,-1,-1,-1))goto done;
  held=1;
  if(!strcmp(op,"provision")&&argc==6){
   if(provision(pins,pin_dir,state,scope,argv[5]))goto done;
@@ -273,7 +342,6 @@ int main(int argc,char **argv){
     links_check(pins,ids,held_links)){
   int e=errno;if(scope_drain(scope))goto done;errno=e;goto done;
  }
- uint64_t id=0;
  if(!strcmp(op,"retire")&&argc==5){
   if(retire(pin_dir,state,scope,scopes,rules,names))goto done;
  }else if(!strcmp(op,"recover")&&argc==5){
@@ -301,18 +369,39 @@ int main(int argc,char **argv){
   char *env[]={"PATH=/usr/bin:/bin","LC_ALL=C","BRC_PLUGINS=none",home,NULL};
   struct brc_worker_spec spec={argv[8],argv[9],args,env,(uid_t)uid,(gid_t)gid,0,1,2};
   pid_t child;int st;
+  struct sigaction sa={0};sa.sa_handler=stop_signal;sigemptyset(&sa.sa_mask);
+  if(sigaction(SIGTERM,&sa,NULL)||sigaction(SIGINT,&sa,NULL))goto done;
   if(worker_launch(&c,id,&spec,&child))goto done;
   controller_close(&c);held=0;
-  pid_t waited;do{waited=waitpid(child,&st,0);}while(waited<0&&errno==EINTR);
-  if(waited!=child||reopen(&c,state,scope,scopes,rules,names))goto done;
-  held=1;
-  // run.lock prevents another same-generation launch while cleaning up.
-  if(scope_drain(scope))goto done;
+  int monitored;
+  if(audit_append(state,op,"admitted",id,0,0))monitored=-1;
+  else monitored=supervise_worker(&c,state,scope,scopes,rules,names,pins,ids,held_links,id,child,&st);
+  int health_errno=errno;
+  // run.lock prevents another launch while draining, even if the
+  // transaction lock is broken. Retain the link FDs during cleanup.
+  if(!reopen(&c,state,scope,scopes,rules,names))held=1;
+  int drained=scope_drain(scope),drain_errno=errno;
+  if(monitored){
+   if(drained)kill(child,SIGKILL);
+   while(waitpid(child,&st,0)<0&&errno==EINTR){}
+   (void)audit_append(state,op,"health-failure",id,2,health_errno);
+   fprintf(stderr,"worker health supervision failed: %s\n",strerror(health_errno));
+   errno=drained?drain_errno:health_errno;goto done;
+  }
+  if(drained){errno=drain_errno;goto done;}
   result=WIFEXITED(st)?WEXITSTATUS(st):128+WTERMSIG(st);
   goto done;
  }else{errno=EINVAL;goto done;}
  result=0;
-done:
+done:;
+ int operation_errno=result==2?errno:0;
+ if(state>=0&&audit_op(op)&&(audited||result==2||!strcmp(op,"drain")||!strcmp(op,"recover"))){
+  if(audit_append(state,op,"end",id,result,operation_errno)){
+   fprintf(stderr,"control audit record failed: %s\n",strerror(errno));
+   if(result==0&&strcmp(op,"drain")&&strcmp(op,"recover")){result=2;operation_errno=EIO;}
+  }
+ }
+ errno=operation_errno;
  if(result==2)fprintf(stderr,"controller %s failed: %s\n",op,strerror(errno));
  if(held)controller_close(&c);
  generation_free(&plan);

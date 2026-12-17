@@ -33,11 +33,18 @@ The guest now runs a real, isolated relay and agent on guest-only loopback,
 authenticates an owner, browses synthetic files, creates draft rules using the
 actual web routes over HTTP and WebSocket, disconnects the agent, then reloads
 and compiles the persisted policy into bounded inode and parent/name map entries.
-The actual kernel and BRC tool tests use those rules. This verifies the complete
+The actual kernel and BRC tool tests use those rules. The Linux file-receive
+hook also checks descriptors passed over Unix sockets against the receiver's
+policy; real SCM_RIGHTS tests check that protected descriptors are refused
+while ordinary descriptors remain usable. This verifies the complete
 fixture data path, not a production policy activation controller. It rejects unsupported objects, mount boundaries, changed
 identities and capacity overflows; it indexes all existing regular descendants for restricted read/write/delete rights,
 including objects that acquire another hardlink after compilation. New descendant
-identities created after compilation still require dynamic tracking. Linux
+identities created after compilation still require dynamic tracking. The compiler
+also checks the actual Linux mount table before and after compilation and rejects
+nested or ancestor mount points, including same-device bind mounts; the isolated
+guest tests a real bind mount with a space in its name and normal compilation
+after unmounting. This does not prevent mounts created after publication. Linux
 invokes the inode rename hook in both directions for exchange; the guest checks
 that an exchange cannot reveal a read-protected destination while an ordinary
 overwrite still requires only destination write/delete permissions.
@@ -83,14 +90,40 @@ LSM link and its map IDs before apply/status/run. It refuses to overwrite
 existing pins or retire an engine containing policies, retains actual link
 references for the worker lifetime, and supports draining even with missing
 pins. The isolated guest verifies provisioning, refusal cases, worker access,
-pin loss, retirement and reprovisioning. This is a local lifecycle primitive,
+pin loss, retirement and reprovisioning. The running native supervisor now
+periodically checks exact pinned map/link identities and committed manifest
+contents, retains link references through draining, and handles SIGTERM/SIGINT
+by draining the managed scope. The guest injects pin loss and map corruption
+without an external status command and checks termination of the worker and
+its descendants. This is periodic health detection, not protection against a
+hostile root or an uncatchable supervisor death. Root-local control-plane audit
+records persist across retirement and reprovisioning, with one previous and one
+current 1 MiB journal. Entries include fixed operation metadata only; unsafe or
+unwritable audit storage blocks ordinary lifecycle admission, while safety drain
+and recovery remain available. The guest tests actual persistence, rotation,
+unsafe log refusal, and health-failure records. This does not yet collect every
+kernel file access or export a centralized audit stream. This is a local lifecycle primitive,
 not a boot installer; a crash leaving incomplete pins requires inspection.
+A separate root-local Unix socket broker now accepts only a fixed control UID
+and a different worker UID. It supports a fixed set of native lifecycle calls,
+passes bounded policy data through sealed anonymous descriptors, and uses only
+root-selected worker binaries and entry points. No peer may request arbitrary
+privileged execution. The isolated guest runs a genuinely non-root control
+client and the original BRC dispatcher, checks denied and allowed reads,
+rejects an unauthorized peer and malformed operations, and tests shutdown and
+cleanup. This broker is not yet wired into the installed agent or boot service.
 The live guest test keeps the authenticated relay connection open while web
 add/update/remove requests compile and activate new generations, drain and
 replace the persistent unprivileged BRC dispatcher, and exercise actual file
 and shell access via the relay. Its injectable policy manager is a test
 adapter, not a default production activation switch. Boot provisioning,
 namespace/service isolation and dynamic identity tracking remain required.
+The reusable transition gate rejects concurrent mutations, closes admission before
+persisting a policy, rejects stale health checks after a generation switch, and
+keeps admission closed when activation or health verification fails. Unit tests
+cover transition races; the isolated guest additionally exercises conflicting
+owner updates and real kernel-enforced worker access. This is not a deployed
+service or a complete namespace race solution.
 The recovery fixture also pins the LSM links and maps in guest-only bpffs,
 closes the controller handles, verifies protection is retained, reopens the
 maps and updates the drained scope. It cleans all pins at the end. A paired
@@ -156,7 +189,12 @@ worker launcher creates a restricted LUA token, uses an explicit handle list
 and environment, and assigns a suspended child to a kill-on-close job before
 resuming it. The kernel fixture exercises ordinary mapped-file access, denial
 of a protected open, non-inheritance of a protected file and section handle,
-and draining a live descendant. A restricted token is not a separate account;
+and draining a live descendant. Object Manager callbacks now remove documented mutating process/thread
+handle rights when a scoped worker targets the enrolled trusted launcher,
+including attempts to acquire duplicate-handle rights. The kernel fixture
+checks ordinary query/self-duplication and denial of launcher-handle
+duplication. These callbacks do not restrict all ordinary processes or
+remove undocumented rights. A restricted token is not a separate account;
 external handle duplication, service delegation and paging attribution still
 require stronger production isolation.
 A trusted
@@ -209,3 +247,5 @@ The shared agent runtime now includes a managed policy adapter. Actual native wo
 The managed policy adapter now requires a trusted quiesce operation that drains the entire worker scope before persisting a policy change, not only before native publication. Admission is suspended during drain and transition. A failed activation or verification drains the scope and requires explicit reinitialization. The live fixture races policy changes and checks that the old worker exits, and a unit test proves that failed drain cannot change the persisted revision.
 
 Linux policy compilation also rejects same-device bind mount boundaries using the real mount topology before and after compilation. A diskless guest verifies rejection while mounted and successful compilation after unmounting. This is a conservative snapshot guard, not support for policies spanning mounts or continuous namespace monitoring.
+
+Integrated controller verifies both policy and audit map identities on provisioning and during periodic worker supervision, retaining the original link references until scope drain. The isolated guest also exercises the fixed-operation peer-authenticated broker, received-descriptor policy hook, bounded control audit rotation and Windows launcher handle isolation. The normal agent startup and production service are not yet configured to use the broker.
