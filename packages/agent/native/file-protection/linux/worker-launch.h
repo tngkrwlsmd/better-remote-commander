@@ -69,9 +69,11 @@ static int worker_launch(struct brc_controller *c,uint64_t generation,const stru
   if(worker_drop_identity(s->uid,s->gid)||chdir(s->cwd)){err=errno;goto report;}
   execve(s->executable,s->argv,s->env);err=errno;
 report:
-  (void)write(4,&err,sizeof(err));_exit(126);
+  if(write(4,&err,sizeof(err))!=(ssize_t)sizeof(err))_exit(125);
+  _exit(126);
 report_original:
-  (void)write(status[1],&err,sizeof(err));_exit(126);
+  if(write(status[1],&err,sizeof(err))!=(ssize_t)sizeof(err))_exit(125);
+  _exit(126);
  }
  close(gate[0]);gate[0]=-1;close(status[1]);status[1]=-1;
  for(int i=0;i<3;i++){close(std[i]);std[i]=-1;}
