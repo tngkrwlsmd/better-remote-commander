@@ -94,6 +94,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_CONTINUOUS_HEALTH_SUPERVISION_PASS' "$scratch/guest.log"
  grep -q 'BRC_LIVE_WEB_GENERATION_SWITCH_PASS' "$scratch/guest.log"
  grep -q 'BRC_SERIALIZED_LIVE_ADMISSION_PASS' "$scratch/guest.log"
+ grep -q 'BRC_MANAGED_BROKER_RESTART_PASS' "$scratch/guest.log"
  grep -q 'BRC_PRIVILEGED_BROKER_REAL_AGENT_PASS' "$scratch/guest.log"
  grep -q 'BRC_PRIVILEGED_BROKER_PEER_AND_CLEANUP_PASS' "$scratch/guest.log"
  grep -q 'BRC_BULK_100K_GENERATION_AND_CONCURRENCY_PASS' "$scratch/guest.log"

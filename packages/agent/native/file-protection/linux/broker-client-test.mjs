@@ -52,3 +52,33 @@ try{
  assert.equal(await request('remove '+generation),'RESULT 0');
  console.log('BRC_PRIVILEGED_BROKER_REAL_AGENT_PASS');
 }finally{worker.destroy();}
+
+// Reuse the real agent-side managed adapter with a separate control identity.
+const {LinuxBrokerWorker}=await import('/brc/packages/agent/dist/runtime/linux-broker-worker.js');
+const {ManagedFilePermissions}=await import('/brc/packages/agent/dist/runtime/managed-file-permissions.js');
+const store='/control-peer-policy';
+const make=()=>new ManagedFilePermissions(store,new LinuxBrokerWorker(socket,compileDraft));
+let managed=make();
+let last;
+try{
+ await managed.initialize();
+ const read=name=>managed.dispatch('read_files',{path:work,files:[{path:name}]});
+ assert.ok(!(await read('one')).isError);
+ const saved=await managed.admin({action:'add',kind:'file',path:file,rights:{read:false,write:true,create:true,delete:true}});
+ assert.equal(saved.error,undefined);
+ assert.equal((await read('one')).isError,true);assert.ok(!(await read('two')).isError);
+ last=managed.lastActivation.generation;
+ await managed.shutdown();await assert.rejects(read('two'));
+ // Reopen the saved policy with a new controller instance; no local fallback.
+ managed=make();await managed.initialize();
+ assert.notEqual(managed.lastActivation.generation,last);
+ assert.equal((await read('one')).isError,true);
+ const updated=await managed.admin({action:'restore',kind:'file',expectedRevision:saved.revision,restoreRevision:saved.previousRevision});
+ assert.equal(updated.error,undefined);
+ assert.ok(!(await read('one')).isError);
+ last=managed.lastActivation.generation;
+ await managed.shutdown();
+ await assert.rejects(read('one'));
+ assert.equal(await request('remove '+last),'RESULT 0');
+ console.log('BRC_MANAGED_BROKER_RESTART_PASS');
+}finally{await managed.shutdown();}

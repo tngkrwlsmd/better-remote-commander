@@ -49,6 +49,11 @@ export class ManagedFilePermissions<T> extends FilePermissions {
   this.transition=true;this.activeRevision=undefined;
   try{await this.quiesce();await this.activate();}finally{this.transition=false;}
  }
+ async shutdown(){
+  if(this.transition)this.unavailable();
+  this.transition=true;
+  try{await this.quiesce();}finally{this.transition=false;}
+ }
  override async admin(req:FilePermissionRequest):Promise<FilePermissionReply>{
   if(req.action==='list'||req.action==='browse')return super.admin(req);
   if(this.transition||this.inFlight)return {error:'작업 또는 정책 변경이 진행 중입니다. 완료 후 다시 시도하세요.'};
