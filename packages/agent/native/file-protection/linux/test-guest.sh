@@ -79,6 +79,7 @@ grep -q 'BRC_PINNED_POLICY_RECOVERY_COMPLETE' "$scratch/guest.log"
 grep -q 'BRC_FILE_BENCHMARK' "$scratch/guest.log"
 grep -q 'BRC_GUEST_PASS' "$scratch/guest.log"
 grep -q 'BRC_CONTROL_AUDIT_ROTATION_PASS' "$scratch/guest.log"
+grep -q 'BRC_BOUNDED_AUDIT_RETENTION_PASS segments=32 streams=2' "$scratch/guest.log"
 grep -q 'BRC_SCM_RIGHTS_RECEIVE_TESTED' "$scratch/guest.log"
 if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_GUEST_WEB_POLICY_SAVED 8' "$scratch/guest.log"

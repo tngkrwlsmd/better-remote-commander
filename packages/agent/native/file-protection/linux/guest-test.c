@@ -186,6 +186,33 @@ static int run_cli(char *const argv[]){
  int s;if(waitpid(p,&s,0)<0)die("controller cli wait");
  return WIFEXITED(s)?WEXITSTATUS(s):128+WTERMSIG(s);
 }
+/* The guest owns this temporary directory. Exercise the same rotation
+ * helper for both streams with distinct markers across the full quota. */
+static void audit_retention_tests(int dir,const char *prefix){
+ char name[32],buf[64];struct stat st;
+ for(unsigned generation=1;generation<=BRC_AUDIT_SEGMENTS+3;generation++){
+  if(audit_segment(name,prefix,0))die("journal active name");
+  int fd=audit_open(dir,name);if(fd<0)die("journal retention open");
+  int n=snprintf(buf,sizeof(buf),"fixture-%u\n",generation);
+  if(n<0||write(fd,buf,(size_t)n)!=n||fdatasync(fd)||close(fd))die("journal retention marker");
+  if(generation<=BRC_AUDIT_SEGMENTS+2&&audit_rotate(dir,prefix))die("journal retention rotate");
+ }
+ for(unsigned i=0;i<BRC_AUDIT_SEGMENTS;i++){
+  if(audit_segment(name,prefix,i)||fstatat(dir,name,&st,AT_SYMLINK_NOFOLLOW)||!audit_stat_valid(&st))die("journal retained segment");
+  int fd=openat(dir,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);if(fd<0)die("journal retained open");
+  memset(buf,0,sizeof(buf));ssize_t n=read(fd,buf,sizeof(buf)-1);close(fd);
+  char wanted[64];snprintf(wanted,sizeof(wanted),"fixture-%u\n",BRC_AUDIT_SEGMENTS+3-i);
+  if(n<=0||strcmp(buf,wanted))die("journal retained order");
+ }
+ // An unsafe old slot must be rejected before even the active segment moves.
+ if(audit_segment(name,prefix,BRC_AUDIT_SEGMENTS-1)||unlinkat(dir,name,0)||
+    symlinkat("/control/policy",dir,name))die("journal unsafe old slot");
+ expect("journal rotation refuses unsafe retained slot",audit_rotate(dir,prefix)<0&&errno==EPERM?0:-1,1);
+ if(audit_segment(name,prefix,0)||fstatat(dir,name,&st,AT_SYMLINK_NOFOLLOW)||!audit_stat_valid(&st))die("active segment preserved");
+ for(unsigned i=0;i<BRC_AUDIT_SEGMENTS;i++){
+  if(audit_segment(name,prefix,i)||unlinkat(dir,name,0))die("retention fixture cleanup");
+ }
+}
 static void audit_tests(void){
  const char *p="/control/audit-test";
  if(mkdir(p,0700))die("audit test directory");
@@ -208,6 +235,8 @@ static void audit_tests(void){
  if(unlinkat(dir,"audit.log",0)||symlinkat("/control/policy",dir,"audit.log"))die("audit link test");
  expect("audit refuses redirected log",audit_append(dir,"run","start",19,0,0)<0&&errno==EPERM?0:-1,1);
  if(unlinkat(dir,"audit.log",0)||unlinkat(dir,"audit.old",0)||unlinkat(dir,"audit.lock",0))die("audit cleanup");
+ audit_retention_tests(dir,"audit");audit_retention_tests(dir,"access");
+ printf("BRC_BOUNDED_AUDIT_RETENTION_PASS segments=%u streams=2\n",BRC_AUDIT_SEGMENTS);
  close(dir);if(rmdir(p))die("audit directory cleanup");
  printf("BRC_CONTROL_AUDIT_ROTATION_PASS\n");
 }
@@ -303,6 +332,12 @@ static void broker_tests(void){
  for(unsigned i=0;i<sizeof(files)/sizeof(*files);i++){
   snprintf(path,sizeof(path),"%s/%s",state,files[i]);
   if(unlink(path)&&errno!=ENOENT)die("broker state cleanup");
+ }
+ for(unsigned i=2;i<BRC_AUDIT_SEGMENTS;i++){
+  char name[32];if(audit_segment(name,"access",i))die("broker archive name");
+  snprintf(path,sizeof(path),"%s/%s",state,name);if(unlink(path)&&errno!=ENOENT)die("broker archive cleanup");
+  if(audit_segment(name,"audit",i))die("broker control archive name");
+  snprintf(path,sizeof(path),"%s/%s",state,name);if(unlink(path)&&errno!=ENOENT)die("broker control archive cleanup");
  }
  if(rmdir(pins)||rmdir(state)||rmdir(scope)||rmdir("/brc-broker-socket")||
     run_external("/usr/bin/rm","-rf","/fixture/live-worker")||

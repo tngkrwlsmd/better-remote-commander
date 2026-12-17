@@ -19,14 +19,14 @@ struct access_collector {
 static int access_flush(struct access_collector *c){
  if(c->failed)return audit_error(EIO);
  if(!c->count)return 0;
- if(audit_validate(c->dir,"access.old",1))return -1;
+ if(audit_validate_segments(c->dir,"access"))return -1;
  int fd=audit_open(c->dir,"access.log");if(fd<0)return -1;
  struct stat s;int rc=-1;
  size_t bytes=c->count*sizeof(c->batch[0]);
  if(fstat(fd,&s)||s.st_size%(off_t)sizeof(c->batch[0]))goto done;
  if((uint64_t)s.st_size+bytes>BRC_AUDIT_LIMIT){
   if(close(fd)){fd=-1;goto done;}fd=-1;
-  if(renameat(c->dir,"access.log",c->dir,"access.old")||fsync(c->dir))goto done;
+  if(audit_rotate(c->dir,"access"))goto done;
   fd=audit_open(c->dir,"access.log");if(fd<0)goto done;
  }
  const unsigned char *p=(const unsigned char *)c->batch;
@@ -73,7 +73,7 @@ static void access_close(struct access_collector *c){
 }
 static int access_init(struct access_collector *c,int dir,int events,int losses){
  memset(c,0,sizeof(*c));c->dir=dir;c->losses=losses;c->lock=-1;
- if(audit_validate(dir,"access.log",1)||audit_validate(dir,"access.old",1))return -1;
+ if(audit_validate_segments(dir,"access"))return -1;
  c->lock=audit_open(dir,"access.lock");
  if(c->lock<0)return -1;
  if(flock(c->lock,LOCK_EX|LOCK_NB))goto fail;
