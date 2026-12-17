@@ -38,8 +38,9 @@ hook also checks descriptors passed over Unix sockets against the receiver's
 policy; real SCM_RIGHTS tests check that protected descriptors are refused
 while ordinary descriptors remain usable. The guest additionally exercises actual
 inherited-handle vectored I/O, sendfile, splice, Linux legacy AIO and mprotect
-with paired protected and ordinary files. These tests do not certify io_uring
-or arbitrary device-specific asynchronous I/O. This verifies the complete
+with paired protected and ordinary files. The guest also tests direct and registered io_uring descriptors for read/write,
+with both default and forced asynchronous submission. SQPOLL, cross-principal
+ring delegation and arbitrary device-specific I/O are not certified. This verifies the complete
 fixture data path, not a production policy activation controller. It rejects unsupported objects, mount boundaries, changed
 identities and capacity overflows; it indexes all existing regular descendants for restricted read/write/delete rights,
 including objects that acquire another hardlink after compilation. The experimental regular-file tracker checks actual link and rename operations

@@ -18,6 +18,8 @@
 #include <sys/uio.h>
 #include <sys/sendfile.h>
 #include <linux/aio_abi.h>
+#include <linux/io_uring.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
 #include <grp.h>
@@ -445,6 +447,56 @@ static int aio_byte(int fd,int write_op){
  if(syscall(SYS_io_destroy,ctx)&&!rc){rc=-1;e=errno;}
  errno=e;return rc;
 }
+/* Submit actual io_uring requests from the managed non-root task, including
+ * forced io-wq execution and registered descriptors. No liburing dependency. */
+static int uring_byte(int fd,int writing,int fixed,int async){
+ struct io_uring_params p={0};
+ int ring=(int)syscall(SYS_io_uring_setup,2,&p);
+ if(ring<0)return -1;
+ size_t sq_size=p.sq_off.array+p.sq_entries*sizeof(uint32_t);
+ size_t cq_size=p.cq_off.cqes+p.cq_entries*sizeof(struct io_uring_cqe);
+ int shared=!!(p.features&IORING_FEAT_SINGLE_MMAP);
+ if(shared&&cq_size>sq_size)sq_size=cq_size;
+ size_t entries_size=p.sq_entries*sizeof(struct io_uring_sqe);
+ void *sq=MAP_FAILED,*cq=MAP_FAILED,*entries=MAP_FAILED;
+ int rc=-1,e=EIO;char byte='z';
+ sq=mmap(NULL,sq_size,PROT_READ|PROT_WRITE,MAP_SHARED,ring,IORING_OFF_SQ_RING);
+ if(sq==MAP_FAILED){e=errno;goto done;}
+ cq=shared?sq:mmap(NULL,cq_size,PROT_READ|PROT_WRITE,MAP_SHARED,ring,IORING_OFF_CQ_RING);
+ if(cq==MAP_FAILED){e=errno;goto done;}
+ entries=mmap(NULL,entries_size,PROT_READ|PROT_WRITE,MAP_SHARED,ring,IORING_OFF_SQES);
+ if(entries==MAP_FAILED){e=errno;goto done;}
+ if(fixed&&syscall(SYS_io_uring_register,ring,IORING_REGISTER_FILES,&fd,1)<0){e=errno;goto done;}
+ unsigned char *s=sq,*c=cq;
+ uint32_t *tail=(uint32_t*)(s+p.sq_off.tail),*array=(uint32_t*)(s+p.sq_off.array);
+ uint32_t mask=*(uint32_t*)(s+p.sq_off.ring_mask),t=__atomic_load_n(tail,__ATOMIC_RELAXED);
+ unsigned index=t&mask;
+ struct io_uring_sqe *request=&((struct io_uring_sqe*)entries)[index];
+ memset(request,0,sizeof(*request));request->opcode=writing?IORING_OP_WRITE:IORING_OP_READ;
+ request->fd=fixed?0:fd;request->flags=(fixed?IOSQE_FIXED_FILE:0)|(async?IOSQE_ASYNC:0);
+ request->addr=(uint64_t)(uintptr_t)&byte;request->len=1;request->off=0;request->user_data=0x425243;
+ array[index]=index;__atomic_store_n(tail,t+1,__ATOMIC_RELEASE);
+ long submitted=syscall(SYS_io_uring_enter,ring,1,0,0,NULL,0);
+ if(submitted!=1){e=submitted<0?errno:EIO;goto done;}
+ struct pollfd wait={.fd=ring,.events=POLLIN};
+ int n=poll(&wait,1,5000);
+ if(n!=1){e=n<0?errno:ETIMEDOUT;goto done;}
+ uint32_t *head=(uint32_t*)(c+p.cq_off.head),*complete=(uint32_t*)(c+p.cq_off.tail);
+ uint32_t h=__atomic_load_n(head,__ATOMIC_RELAXED);
+ if(h==__atomic_load_n(complete,__ATOMIC_ACQUIRE))goto done;
+ struct io_uring_cqe *result=&((struct io_uring_cqe*)(c+p.cq_off.cqes))[h&*(uint32_t*)(c+p.cq_off.ring_mask)];
+ if(result->user_data!=0x425243)goto done;
+ if(result->res==1)rc=0;else e=result->res<0?-result->res:EIO;
+ __atomic_store_n(head,h+1,__ATOMIC_RELEASE);
+done:
+ // Closing the ring first cancels any outstanding requests before local
+ // buffers go out of scope; all mappings are removed on every path.
+ close(ring);
+ if(entries!=MAP_FAILED)munmap(entries,entries_size);
+ if(cq!=MAP_FAILED&&!shared)munmap(cq,cq_size);
+ if(sq!=MAP_FAILED)munmap(sq,sq_size);
+ errno=e;return rc;
+}
 static void special_io_tests(void){
  int ordinary=open("/fixture/public/a",O_RDWR),out=open("/fixture/public/special-io",O_RDWR|O_CREAT|O_EXCL,0600),p[2];
  if(ordinary<0||out<0||pipe(p))die("special I/O fixture");
@@ -464,6 +516,14 @@ static void special_io_tests(void){
  expect("ordinary Linux AIO read allowed",aio_byte(ordinary,0),1);
  expect("protected Linux AIO write denied",aio_byte(50,1),0);
  expect("ordinary Linux AIO write allowed",aio_byte(ordinary,1),1);
+ for(int fixed=0;fixed<2;fixed++)for(int async=0;async<2;async++)for(int writing=0;writing<2;writing++){
+  char label[128];
+  snprintf(label,sizeof(label),"ordinary io_uring %s %s %s",writing?"write":"read",fixed?"fixed":"direct",async?"async":"inline");
+  expect(label,uring_byte(ordinary,writing,fixed,async),1);
+  snprintf(label,sizeof(label),"protected io_uring %s %s %s",writing?"write":"read",fixed?"fixed":"direct",async?"async":"inline");
+  expect(label,uring_byte(50,writing,fixed,async),0);
+ }
+ printf("BRC_IO_URING_TESTED\n");
  void *view=mmap(NULL,4096,PROT_NONE,MAP_PRIVATE,50,0);
  expect("protected PROT_NONE mapping has no access",view==MAP_FAILED?-1:0,1);
  if(view!=MAP_FAILED){
