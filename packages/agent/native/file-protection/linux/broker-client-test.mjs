@@ -24,6 +24,11 @@ async function request(header,payload=''){
 if(process.argv[2]==='crash'){
  assert.equal(await request('apply 8201 1','\n'),'RESULT 0');
  const w=await connection();
+ // TCG may need considerably longer to start the actual interpreter.
+ // Wait beyond the independent parent readiness deadline; do not treat a
+ // mere socket timeout as evidence that the broker crash drained a worker.
+ w.setTimeout(0);
+ const timer=setTimeout(()=>w.destroy(Error('crash fixture deadline')),90000);
  const done=new Promise(resolve=>w.once('close',resolve));
  const iter=readline.createInterface({input:w,crlfDelay:Infinity})[Symbol.asyncIterator]();
  async function next(){
@@ -32,9 +37,9 @@ if(process.argv[2]==='crash'){
  try{
   w.write('run 8201\n');assert.equal((await next()).ready,true);
   const code='import os,time\np=os.fork()\nif p==0:\n open("crash-ready","w").close()\ntime.sleep(300)';
-  w.write(JSON.stringify({id:1,name:'run_command',args:{cwd:work,program:'/usr/bin/python3',argv:['-c',code],timeout_ms:60000}})+'\n');
-  await assert.rejects(next(),/disconnected|closed|timeout/i);
- }finally{w.destroy();await done;}
+  w.write(JSON.stringify({id:1,name:'run_command',args:{cwd:work,program:'/usr/bin/python3',argv:['-c',code],timeout_ms:110000}})+'\n');
+  await assert.rejects(async()=>{const reply=await next();throw Error('Unexpected RPC completion before broker crash: '+JSON.stringify(reply).slice(0,1000));},/worker disconnected|ECONNRESET|EPIPE|Premature close/i);
+ }finally{clearTimeout(timer);w.destroy();await done;}
  process.exit(0);
 }
 assert.match(await request('execute 1'),/^ERROR /);

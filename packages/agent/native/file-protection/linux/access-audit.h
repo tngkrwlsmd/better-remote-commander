@@ -19,7 +19,7 @@ struct access_collector {
 static int access_flush(struct access_collector *c){
  if(c->failed)return audit_error(EIO);
  if(!c->count)return 0;
- if(audit_validate_segments(c->dir,"access"))return -1;
+ if(audit_validate(c->dir,"access.old",1))return -1;
  int fd=audit_open(c->dir,"access.log");if(fd<0)return -1;
  struct stat s;int rc=-1;
  size_t bytes=c->count*sizeof(c->batch[0]);

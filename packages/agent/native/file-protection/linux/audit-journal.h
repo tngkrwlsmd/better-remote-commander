@@ -87,7 +87,9 @@ static inline int audit_append(int dir,const char *op,const char *phase,uint64_t
   if(errno!=EWOULDBLOCK||++attempts>=100)goto done;
   nanosleep(&pause,NULL);
  }
- if(audit_validate_segments(dir,"audit"))goto done;
+ // Validate the active file on every append and all archives before
+ // rotation. Do not traverse 32 archive slots on each health heartbeat.
+ if(audit_validate(dir,"audit.old",1))goto done;
  struct timespec ts;if(clock_gettime(CLOCK_REALTIME,&ts))goto done;
  char line[256];
  int n=snprintf(line,sizeof(line),"%" PRId64 ".%09ld %s %s generation=%" PRIu64 " result=%d errno=%d\n",

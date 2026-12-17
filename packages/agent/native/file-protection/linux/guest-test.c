@@ -304,9 +304,17 @@ static void broker_tests(void){
   execl("/usr/bin/node","/usr/bin/node","/brc-broker-client-test.mjs","crash",NULL);_exit(99);
  }
  const char *marker="/fixture/live-worker/crash-ready";
- struct timespec delay={.tv_nsec=20000000};unsigned loops=0;
+ struct timespec delay={.tv_nsec=20000000},start,now;
+ if(clock_gettime(CLOCK_MONOTONIC,&start))die("broker crash fixture clock");
  while(access(marker,F_OK)){
-  if(++loops>500||waitpid(control,NULL,WNOHANG)==control)die("broker crash fixture readiness");
+  int early=0;pid_t waited=waitpid(control,&early,WNOHANG);
+  if(waited==control){
+   fprintf(stderr,"crash fixture control exited before descendant ready: status=%d\n",early);
+   die("broker crash fixture control early exit");
+  }
+  if(waited<0)die("crash fixture control wait");
+  if(clock_gettime(CLOCK_MONOTONIC,&now))die("broker crash fixture clock");
+  if(now.tv_sec-start.tv_sec>=45)die("broker crash fixture readiness deadline");
   nanosleep(&delay,NULL);
  }
  int scfd=open(scope,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
@@ -328,7 +336,7 @@ static void broker_tests(void){
  if(unlink(marker)||unlink("/brc-broker-socket/broker.lock"))die("broker crash fixture cleanup");
  printf("BRC_BROKER_CRASH_RESTART_PASS\n");
  if(run_cli(retire))die("broker retire");
- char path[256];const char *files[]={"lock","run.lock","audit.log","audit.lock","access.log","access.lock","access.old"};
+ char path[256];const char *files[]={"lock","run.lock","audit.log","audit.lock","audit.old","access.log","access.lock","access.old"};
  for(unsigned i=0;i<sizeof(files)/sizeof(*files);i++){
   snprintf(path,sizeof(path),"%s/%s",state,files[i]);
   if(unlink(path)&&errno!=ENOENT)die("broker state cleanup");
