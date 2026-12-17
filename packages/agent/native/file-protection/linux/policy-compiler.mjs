@@ -4,6 +4,7 @@
  * fixtures; dynamic namespace/alias tracking is still a production blocker. */
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {assertSameMount,readMountTopology} from './mount-boundaries.mjs';
 const R=1,W=2,C=4,D=8,FOLDER=16,ANCESTOR=32;
 const INODE_LIMIT=120000,NAME_LIMIT=8192;
 const fail=msg=>{throw Error('Cannot compile file policy: '+msg);};
@@ -23,6 +24,7 @@ function nameHex(name){
 export async function compileDraft(snapshot){
  if(process.platform!=='linux')fail('requires Linux');
  if(!snapshot||!Array.isArray(snapshot.rules)||snapshot.rules.length>128)fail('invalid snapshot');
+ const topology=await readMountTopology();
  const inodes=new Map(),names=new Map();
  let visited=0;
  const insert=(map,key,mask)=>{
@@ -41,6 +43,7 @@ export async function compileDraft(snapshot){
   if(!rights||!['file','folder'].includes(kind)||typeof p!=='string'||!path.isAbsolute(p)||path.resolve(p)!==p||p==='/'||['read','write','create','delete'].some(k=>typeof rights[k]!=='boolean')||(kind==='file'&&!rights.create))fail('invalid rule');
   const mask=(rights.read?0:R)|(rights.write?0:W)|(rights.create?0:C)|(rights.delete?0:D);
   if(!mask)continue;
+  assertSameMount(topology.mounts,p);
   if(await fs.realpath(p)!==p)fail('path identity changed');
   const s=await checked(p);
   if(identity(s)!==rule.identity||s.isDirectory()!==(kind==='folder'))fail('target identity changed');
@@ -83,6 +86,9 @@ export async function compileDraft(snapshot){
   }
   if(identity(await checked(p))!==rule.identity)fail('identity changed during compilation');
  }
+ // Detect same-device bind mounts and topology changes observed during compilation.
+ // This is a snapshot guard, not continuous namespace monitoring.
+ if((await readMountTopology()).raw!==topology.raw)fail('mount topology changed during compilation');
  const lines=[];
  for(const [key,mask] of [...inodes].sort())lines.push('I '+key+' '+mask);
  for(const [key,mask] of [...names].sort()){
