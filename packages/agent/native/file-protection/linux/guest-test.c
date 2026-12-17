@@ -57,6 +57,7 @@ extern int bpf_link_get_fd_by_id(uint32_t);
 #define ANCESTOR 32u
 #include "worker-launch.h"
 #include "audit-journal.h"
+#include "access-event.h"
 static int failures,tests;
 #define WORKER_UID 10001
 #define WORKER_GID 10001
@@ -245,10 +246,10 @@ static void broker_tests(void){
  if(unlink(marker)||unlink("/brc-broker-socket/broker.lock"))die("broker crash fixture cleanup");
  printf("BRC_BROKER_CRASH_RESTART_PASS\n");
  if(run_cli(retire))die("broker retire");
- char path[256];const char *files[]={"lock","run.lock","audit.log","audit.lock"};
+ char path[256];const char *files[]={"lock","run.lock","audit.log","audit.lock","access.log","access.lock","access.old"};
  for(unsigned i=0;i<sizeof(files)/sizeof(*files);i++){
   snprintf(path,sizeof(path),"%s/%s",state,files[i]);
-  if(unlink(path))die("broker state cleanup");
+  if(unlink(path)&&errno!=ENOENT)die("broker state cleanup");
  }
  if(rmdir(pins)||rmdir(state)||rmdir(scope)||rmdir("/brc-broker-socket")||
     run_external("/usr/bin/rm","-rf","/fixture/live-worker")||
@@ -384,6 +385,23 @@ static void provision_tests(void){
  expect("control audit survives engine retirement",started&&admitted&&health&&retired?0:-1,1);
  if(unlink(audit_path))die("provision audit cleanup");
  snprintf(audit_path,sizeof(audit_path),"%s/audit.lock",state);if(unlink(audit_path))die("provision audit lock cleanup");
+ // The launched worker reads one allowed and one denied synthetic file.
+ // Confirm actual kernel decisions survived engine retirement.
+ snprintf(audit_path,sizeof(audit_path),"%s/access.log",state);
+ FILE *access_log=fopen(audit_path,"rb");if(!access_log)die("access audit open");
+ struct brc_access_event event;int allowed=0,denied=0;struct stat identity;
+ if(stat("/fixture/swap/two",&identity))die("audit target identity");
+ while(fread(&event,sizeof(event),1,access_log)==1){
+  if(event.generation!=7001||event.operation!=BRC_AUDIT_OPEN||!(event.bits&R))continue;
+  if(event.ino==(uint64_t)identity.st_ino&&event.decision==-EACCES)denied=1;
+  if(event.decision==0)allowed=1;
+ }
+ if(ferror(access_log)||fclose(access_log))die("access audit read");
+ expect("actual kernel access decisions persisted",allowed&&denied?0:-1,1);
+ if(unlink(audit_path))die("access audit cleanup");
+ snprintf(audit_path,sizeof(audit_path),"%s/access.lock",state);if(unlink(audit_path))die("access lock cleanup");
+ snprintf(audit_path,sizeof(audit_path),"%s/access.old",state);if(unlink(audit_path)&&errno!=ENOENT)die("access old cleanup");
+ printf("BRC_KERNEL_ACCESS_AUDIT_PASS\n");
  if(rmdir(pins)||rmdir(state)||rmdir(scope))die("provision directory cleanup");
  printf("BRC_STANDALONE_ENGINE_LIFECYCLE_PASS\n");
 }
@@ -928,7 +946,8 @@ static int guest(void){
  }
  if(n!=15)die("unexpected hook count");
  int scopes=bpf_object__find_map_fd_by_name(obj,"scopes"),rules=bpf_object__find_map_fd_by_name(obj,"rules");
- int names=bpf_object__find_map_fd_by_name(obj,"names");if(scopes<0||rules<0||names<0)die("maps");
+ int names=bpf_object__find_map_fd_by_name(obj,"names"),events=bpf_object__find_map_fd_by_name(obj,"events"),losses=bpf_object__find_map_fd_by_name(obj,"losses");
+ if(scopes<0||rules<0||names<0||events<0||losses<0)die("maps");
  if(access("/brc-policy-plan.mjs",F_OK)==0){
   // Bind mounts can share the same st_dev as the protected root.
   const char *target="/fixture/private/bind target";
@@ -997,7 +1016,9 @@ static int guest(void){
  }
  if(bpf_obj_pin(rules,"/sys/fs/bpf/brc/rules")||
     bpf_obj_pin(names,"/sys/fs/bpf/brc/names")||
-    bpf_obj_pin(scopes,"/sys/fs/bpf/brc/scopes"))die("pin policy maps");
+    bpf_obj_pin(scopes,"/sys/fs/bpf/brc/scopes")||
+    bpf_obj_pin(events,"/sys/fs/bpf/brc/events")||
+    bpf_obj_pin(losses,"/sys/fs/bpf/brc/losses"))die("pin policy maps");
  for(int i=n-1;i>=0;i--)bpf_link__destroy(links[i]);
  bpf_object__close(obj);
  expect("policy retained after controller handles close",access_worker(scope_dir,1),1);
@@ -1025,6 +1046,7 @@ static int guest(void){
   if(unlink(pin))die("unpin LSM link");
  }
  if(unlink("/sys/fs/bpf/brc/rules")||unlink("/sys/fs/bpf/brc/names")||unlink("/sys/fs/bpf/brc/scopes")||
+    unlink("/sys/fs/bpf/brc/events")||unlink("/sys/fs/bpf/brc/losses")||
     rmdir("/sys/fs/bpf/brc"))die("cleanup pinned guest policy");
  if(umount("/sys/fs/bpf"))die("unmount guest bpffs");
  if(!WIFEXITED(s)||WEXITSTATUS(s)||failures){printf("BRC_GUEST_FAIL\n");return 1;}

@@ -107,8 +107,15 @@ records persist across retirement and reprovisioning, with one previous and one
 current 1 MiB journal. Entries include fixed operation metadata only; unsafe or
 unwritable audit storage blocks ordinary lifecycle admission, while safety drain
 and recovery remain available. The guest tests actual persistence, rotation,
-unsafe log refusal, and health-failure records. This does not yet collect every
-kernel file access or export a centralized audit stream. This is a local lifecycle primitive,
+unsafe log refusal, and health-failure records. A separate kernel ring buffer now records actual scoped BRC file-access
+decisions, including operation, rights, result, monotonic time, generation,
+cgroup and available inode/device identity. The trusted supervisor collects the
+fixed 48-byte records into root-only bounded access.log/access.old journals;
+operation zero records the cumulative ring-buffer loss count in the inode
+field. The isolated guest verifies actual allowed and denied decisions persist
+after engine retirement. No file contents, names, or command strings are
+collected. Only decisions made by these hooks are covered; ring overflow,
+rotation and interruption prevent claiming a lossless or centralized audit. This is a local lifecycle primitive,
 not a boot installer; a crash leaving incomplete pins requires inspection.
 A separate root-local Unix socket broker now accepts only a fixed control UID
 and a different worker UID. It supports a fixed set of native lifecycle calls,

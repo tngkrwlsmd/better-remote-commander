@@ -14,7 +14,8 @@
 #define BRC_AUDIT_LIMIT (1024*1024)
 static inline int audit_error(int e){errno=e;return -1;}
 static inline int audit_name(const char *name){
- return !strcmp(name,"audit.log")||!strcmp(name,"audit.old")||!strcmp(name,"audit.lock");
+ return !strcmp(name,"audit.log")||!strcmp(name,"audit.old")||!strcmp(name,"audit.lock")||
+        !strcmp(name,"access.log")||!strcmp(name,"access.old")||!strcmp(name,"access.lock");
 }
 static inline int audit_stat_valid(const struct stat *s){
  return S_ISREG(s->st_mode)&&s->st_uid==0&&s->st_nlink==1&&(s->st_mode&077)==0;
