@@ -14,6 +14,8 @@ COPY deploy/arc-gateway/package.json deploy/arc-gateway/
 RUN pnpm install --frozen-lockfile --filter brc-agent... --config.confirmModulesPurge=false
 COPY packages/shared/src packages/shared/src
 COPY packages/agent/src packages/agent/src
+COPY packages/agent/scripts/copy-protection-compiler.mjs packages/agent/scripts/
+COPY packages/agent/native/file-protection/linux/policy-compiler.mjs packages/agent/native/file-protection/linux/mount-boundaries.mjs packages/agent/native/file-protection/linux/
 RUN pnpm --filter brc-shared build && pnpm --filter brc-agent build
 RUN pnpm --filter brc-agent --prod deploy --legacy /out
 
