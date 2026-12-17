@@ -165,10 +165,17 @@ static __attribute__((noinline)) long track_one(void *map,u64 *scope,u64 *genera
  u32 *static_rule=lookup(&rules,&key);
  if(static_rule)mask&=~*static_rule;
  if(!mask)return 0;
- #pragma clang loop unroll(full)
- for(u32 bit=1;bit<=8;bit<<=1){
-  if(!(mask&bit))continue;
-  key.reserved=0x100|bit;
+ u32 bit;
+ if(mask&R){
+  bit=R;key.reserved=0x100|R;
+  if(!lookup(&rules,&key)&&update(&rules,&key,&bit,1)&&!lookup(&rules,&key))goto uncertain;
+ }
+ if(mask&W){
+  bit=W;key.reserved=0x100|W;
+  if(!lookup(&rules,&key)&&update(&rules,&key,&bit,1)&&!lookup(&rules,&key))goto uncertain;
+ }
+ if(mask&D){
+  bit=D;key.reserved=0x100|D;
   if(!lookup(&rules,&key)&&update(&rules,&key,&bit,1)&&!lookup(&rules,&key))goto uncertain;
  }
  return 0;
