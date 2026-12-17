@@ -106,7 +106,16 @@ static int restricted_worker(WCHAR **argv){
  map=h!=INVALID_HANDLE_VALUE?CreateFileMappingW(h,NULL,PAGE_READWRITE,0,0,NULL):NULL;
  view=map?MapViewOfFile(map,FILE_MAP_WRITE,0,0,0):NULL;
  BOOL flushed=FALSE;
- if(view){((char*)view)[0]='M';flushed=FlushViewOfFile(view,1)&&FlushFileBuffers(h);UnmapViewOfFile(view);}
+ if(h==INVALID_HANDLE_VALUE)fprintf(stderr,"mapped file open failed\n");
+ if(!map)fprintf(stderr,"writable section creation failed\n");
+ if(!view)fprintf(stderr,"writable section view failed error=%lu\n",GetLastError());
+ if(view){
+  ((char*)view)[0]='M';
+  BOOL vf=FlushViewOfFile(view,1);DWORD ve=vf?ERROR_SUCCESS:GetLastError();
+  BOOL ff=FlushFileBuffers(h);DWORD fe=ff?ERROR_SUCCESS:GetLastError();
+  fprintf(stderr,"mapped flush view=%d error=%lu file=%d error=%lu\n",vf,ve,ff,fe);
+  flushed=vf&&ff;UnmapViewOfFile(view);
+ }
  if(map)CloseHandle(map);if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);
  check("ordinary mapped write and flush allowed",flushed);
  BOOL in_job=FALSE;
