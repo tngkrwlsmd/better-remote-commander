@@ -2,8 +2,9 @@
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted'){throw 'Disposable hosted runner required'}
 . "$PSScriptRoot/bounded-process.ps1"
-$wsl=(Get-Command wsl.exe -CommandType Application).Source
-$curl=(Get-Command curl.exe -CommandType Application).Source
+$wsl=Join-Path $env:SystemRoot 'System32/wsl.exe'
+$curl=Join-Path $env:SystemRoot 'System32/curl.exe'
+foreach($binary in @($wsl,$curl)){if(!(Test-Path -LiteralPath $binary -PathType Leaf)){throw "Required Windows executable missing: $binary"}}
 $pwsh=(Get-Process -Id $PID).Path
 $tag=[Guid]::NewGuid().ToString('N').Substring(0,12)
 $distro="BrcWslFixture$tag"
