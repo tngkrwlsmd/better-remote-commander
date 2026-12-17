@@ -1101,7 +1101,9 @@ static int guest(void){
  // Persist the kernel references in a root-only guest bpffs. Closing every
  // controller descriptor must not detach the policy from live/restarted tasks.
  make_dir("/sys/fs/bpf");
- if(mount("bpf","/sys/fs/bpf","bpf",0,NULL)&&errno!=EBUSY)die("mount guest bpffs");
+ if(mount("bpf","/sys/fs/bpf","bpf",0,"mode=0700")&&errno!=EBUSY)die("mount guest bpffs");
+ // Only the isolated guest bpffs is changed. The trusted broker requires a private ancestor.
+ if(chmod("/sys/fs/bpf",0700))die("guest bpffs root mode");
  make_dir("/sys/fs/bpf/brc");
  if(chmod("/sys/fs/bpf/brc",0700))die("pin directory permissions");
  for(int i=0;i<n;i++){
