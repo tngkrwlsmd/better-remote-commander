@@ -7,7 +7,7 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {spawn,execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import readline from 'node:readline';
-import {PolicyTransition} from '/brc-policy-transition.mjs';
+import {PolicyTransition} from './policy-transition.mjs';
 const exec=promisify(execFile);
 process.env.BRC_HOME='/control/live/relay-home';
 process.env.BRC_PLUGINS='none';
@@ -17,7 +17,7 @@ const {WsClient}=await import('/brc/packages/agent/dist/transport/ws-client.js')
 const {listTools}=await import('/brc/packages/agent/dist/dispatcher.js');
 const {buildRelay}=await import('/brc/packages/relay/dist/app.js');
 const {configManager}=await import('/brc/packages/agent/dist/core/config-manager.js');
-const {compileDraft}=await import('/brc-policy-compiler.mjs');
+const {compileDraft}=await import('./policy-compiler.mjs');
 const state='/control/live/controller',scope='/sys/fs/cgroup/brc-live',pins='/sys/fs/bpf/brc';
 const work='/fixture/live-worker';
 await fs.mkdir('/control/live',{mode:0o700});

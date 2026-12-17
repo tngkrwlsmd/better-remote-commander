@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import readline from 'node:readline';
 import {once} from 'node:events';
-import {compileDraft} from '/brc-policy-compiler.mjs';
+import {compileDraft} from './policy-compiler.mjs';
 import {BrokerClient,BrokerPolicySession} from '/brc-broker-session.mjs';
 import {randomBytes,randomUUID} from 'node:crypto';
 assert.equal(process.getuid(),10002);

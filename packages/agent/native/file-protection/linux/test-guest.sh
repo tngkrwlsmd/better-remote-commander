@@ -58,10 +58,9 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  cp "$here/broker-session.mjs" "$root/brc-broker-session.mjs"
  cp "$here/policy-transition.mjs" "$root/policy-transition.mjs"
  cp "$here/policy-plan.mjs" "$root/brc-policy-plan.mjs"
- cp "$here/policy-compiler.mjs" "$root/brc-policy-compiler.mjs"
+ cp "$here/policy-compiler.mjs" "$root/policy-compiler.mjs"
  cp "$here/mount-boundaries.mjs" "$root/mount-boundaries.mjs"
  cp "$here/mount-boundary-guest.mjs" "$root/brc-mount-boundary-test.mjs"
- cp "$here/policy-transition.mjs" "$root/brc-policy-transition.mjs"
  mem=4096
 fi
 (cd "$root" && find . -print0 | cpio --null -o -H newc --owner=0:0 --quiet | gzip -1 > "$scratch/initramfs.gz")
@@ -85,6 +84,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_DRAFT_POLICY_COMPILED' "$scratch/guest.log"
  grep -q 'BRC_MOUNT_BOUNDARY_PASS bound' "$scratch/guest.log"
  grep -q 'BRC_MOUNT_BOUNDARY_PASS unbound' "$scratch/guest.log"
+ grep -q 'BRC_COMPILER_NAMESPACE_CHANGE_REJECTED' "$scratch/guest.log"
  grep -q 'BRC_DRAFT_POLICY_LOADED' "$scratch/guest.log"
  grep -q 'BRC_GENERATION_PLANS_COMPILED' "$scratch/guest.log"
  grep -q 'BRC_ATOMIC_GENERATION_REPLACEMENT_COMPLETE' "$scratch/guest.log"

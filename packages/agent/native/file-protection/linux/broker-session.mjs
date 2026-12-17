@@ -3,7 +3,7 @@
 import net from 'node:net';
 import {randomBytes} from 'node:crypto';
 import {PolicyTransition} from './policy-transition.mjs';
-import {compileDraft} from './brc-policy-compiler.mjs';
+import {compileDraft} from './policy-compiler.mjs';
 const generation=()=>String((randomBytes(8).readBigUInt64LE()&0x3fffffffffffffffn)|0x6000000000000000n);
 const MAX_PLAN=32*1024*1024,MAX_REPLY=1048600,MAX_REQUEST=262144;
 const timeout=120000;
@@ -34,6 +34,9 @@ export class BrokerClient{
  }
  async worker(id){
   const socket=await connect(this.socket);
+  // A healthy worker may be idle indefinitely. Bound startup and individual
+  // calls, not the interval between calls.
+  socket.setTimeout(0);
   let dead=false,ready=false,buffer='',pending=new Map(),next=0;
   let readyResolve,readyReject;
   const started=new Promise((r,j)=>{readyResolve=r;readyReject=j;});
@@ -121,8 +124,9 @@ export class BrokerPolicySession{
  async close({remove=false}={}){
   if(this.#closed)return;
   await this.#gate.change(async()=>{
-   this.#closed=true;await this.#drain();
+   await this.#drain();
    if(remove&&this.#generation)await this.client.command('remove',this.#generation);
+   this.#closed=true;
   });
  }
 }

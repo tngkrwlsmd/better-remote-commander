@@ -6,7 +6,7 @@ import {randomBytes,randomUUID} from 'node:crypto';
 process.env.BRC_HOME='/fixture-policy';
 process.env.BRC_PLUGINS='none';
 const {FilePermissions}=await import('/brc/packages/agent/dist/runtime/file-permissions.js');
-const {compileDraft}=await import('/brc-policy-compiler.mjs');
+const {compileDraft}=await import('./policy-compiler.mjs');
 const rights=over=>({read:true,write:true,create:true,delete:true,...over});
 await fs.mkdir('/fixture-policy',{mode:0o700});
 await fs.writeFile('/fixture/relocated/absent','temporary',{flag:'wx'});

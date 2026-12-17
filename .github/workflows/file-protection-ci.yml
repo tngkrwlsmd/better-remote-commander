@@ -28,8 +28,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Check public source
-        run: python3 scripts/check-public-tree.py
+      - name: Check public source and retired policy-check implementation
+        run: |
+          python3 scripts/check-public-tree.py
+          if git grep -n -E 'checkOpened|containsLinkedFile|FILE_PERMISSION_DENIED' -- packages/agent/src/runtime/file-permissions.ts; then
+            echo 'Obsolete user-space policy evaluation remains'
+            exit 1
+          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.24.0

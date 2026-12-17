@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import {readFileSync,lstatSync} from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {validFilePermissionRequest,validRights,type FilePermissionRequest,type FilePermissionReply,type FileRule,type FileRight,type FileRights,type FileKind} from 'brc-shared';
+import {validFilePermissionRequest,validRights,type FilePermissionRequest,type FilePermissionReply,type FileRule,type FileRights,type FileKind} from 'brc-shared';
 import {AgentError} from './errors.js';
 import {homeDir} from '../transport/pairing.js';
 
@@ -11,7 +11,6 @@ const absent=(e:unknown)=>(e as NodeJS.ErrnoException).code==='ENOENT';
 const restricted=(r:Stored)=>!r.rights.read||!r.rights.write||!r.rights.create||!r.rights.delete;
 const key=(p:string)=>process.platform==='win32'?p.toLowerCase():p;
 const within=(a:string,b:string)=>{const rel=path.relative(key(a),key(b));return !rel||(!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep));};
-function deny():never{throw new AgentError('FILE_PERMISSION_DENIED','The requested file operation is restricted by the device owner.');}
 function uncertain():never{throw new AgentError('FILE_PERMISSION_UNVERIFIED','This operation cannot be verified against the selected file permissions. No operation was performed.');}
 function absolute(p:string):string {
  if(!path.isAbsolute(p)||p.includes('\0')||(process.platform==='win32'&&(/^[\\\\]{2}/.test(p)||p.slice(path.parse(p).root.length).includes(':'))))throw new Error('Unsupported path');
@@ -20,33 +19,7 @@ function absolute(p:string):string {
 async function identity(p:string){
  const s=await fs.stat(p,{bigint:true});
  if(s.ino===0n)return null;
- return {id:s.dev+':'+s.ino+':'+s.birthtimeNs,kind:s.isDirectory()?'folder':s.isFile()?'file':null,links:s.nlink};
-}
-async function resolved(p:string):Promise<string>{
- try{return await fs.realpath(p);}catch(e){if(!absent(e))throw e;
- const s=await fs.lstat(p).catch(e=>{if(absent(e))return null;throw e;});
- if(s)throw Error('Unresolved link');
- const parent=path.dirname(p);if(parent===p)throw e;
- return path.join(await resolved(parent),path.basename(p));}
-}
-async function containsLinkedFile(r:Stored,id:string):Promise<boolean>{
- // Query the selected subtree only for a multi-linked candidate. Ordinary
- // single-link files never trigger this scan. An incomplete scan is unknown.
- const root=await identity(r.path).catch(()=>uncertain());
- if(root?.id!==r.identity||root.kind!=='folder')uncertain();
- if(id.split(':')[0]!==root.id.split(':')[0])return false;
- const stack=[r.path],deadline=Date.now()+2000;let count=0;
- while(stack.length){
-  const dir=stack.pop()!,stream=await fs.opendir(dir).catch(()=>uncertain());
-  for await(const e of stream){
-   if(++count>4096||Date.now()>=deadline)uncertain();
-   if(e.isSymbolicLink())continue;
-   const p=path.join(dir,e.name);
-   if(e.isDirectory())stack.push(p);
-   else if(e.isFile()&&(await identity(p).catch(()=>uncertain()))?.id===id)return true;
-  }
- }
- return false;
+ return {id:s.dev+':'+s.ino+':'+s.birthtimeNs,kind:s.isDirectory()?'folder':s.isFile()?'file':null};
 }
 export class FilePermissions {
  private rules:Stored[]=[];
@@ -153,40 +126,6 @@ export class FilePermissions {
     await this.save(next);return this.list(req.kind);
    }finally{this.changing=false;}
   }catch{return {error:'대상을 확인하거나 권한을 저장할 수 없습니다. 상태를 다시 확인하세요.'};}
- }
- async check(raw:string,rights:FileRight[],recursive=false){
-  if(!this.hasRestrictions)return;
-  if(this.bad||this.changing)uncertain();
-  const p=absolute(raw),real=await resolved(p).catch(()=>uncertain());
-  if(process.platform!=='win32'&&[p,real].some(x=>['/proc','/sys','/dev'].some(root=>within(root,x))))uncertain();
-  if([p,real].some(x=>key(x)===key(this.file)||within(this.file,x)||(recursive&&within(x,this.file))))deny();
-  // Compare both namespace and stable identity; missing or replaced rules retain path restrictions.
-  const ancestors:string[]=[];let cur=real;
-  while(true){
-   const i=await identity(cur).catch(e=>{if(absent(e))return null;return uncertain();});
-   if(i)ancestors.push(i.id);
-   const parent=path.dirname(cur);if(parent===cur)break;cur=parent;
-  }
-  for(const r of this.rules.filter(restricted)){
-   const match=[p,real].some(x=>r.kind==='folder'?within(r.path,x):key(r.path)===key(x))||
-      (r.kind==='folder'?ancestors.includes(r.identity):ancestors[0]===r.identity);
-   const parent=recursive&&[p,real].some(x=>within(x,r.path));
-   if((match||parent)&&rights.some(a=>!r.rights[a]||(a==='create'&&r.kind==='file'&&!r.rights.write)))deny();
-   // A hardlink outside a protected directory can still name one of its files.
-   // Without a complete inode index, refuse only these ambiguous multi-link accesses.
-   if(!match&&!parent&&r.kind==='folder'&&rights.some(a=>!r.rights[a])){
-    const s=await identity(real).catch(e=>{if(absent(e))return null;return uncertain();});
-    if(s?.kind==='file'&&s.links>1n&&await containsLinkedFile(r,s.id))deny();
-   }
-  }
- }
- async checkOpened(raw:string,rights:FileRight[],handle:import('node:fs/promises').FileHandle){
-  if(!this.hasRestrictions)return;
-  await this.check(raw,rights);
-  const s=await handle.stat({bigint:true}),i=await identity(raw).catch(()=>uncertain());
-  const id=s.dev+':'+s.ino+':'+s.birthtimeNs;
-  if(!s.isFile()||!i||id!==i.id)uncertain();
-  for(const r of this.rules.filter(restricted))if(r.kind==='file'&&r.identity===id&&rights.some(a=>!r.rights[a]||(a==='create'&&!r.rights.write)))deny();
  }
 
 }

@@ -217,7 +217,12 @@ tests. Do not register the callback until these are implemented and verified.
 
 There is no web-to-native enforcement bridge yet. New saved restrictions are
 drafts; old restrictive policies cannot silently become active or unenforced.
-Existing BRC commands are not translated or filtered by this feature.
+Existing BRC commands are not translated or filtered by this feature. The obsolete
+user-space path and opened-handle policy evaluator has been removed from the agent
+runtime. The policy-model tests cover persistence, identity and management;
+actual allow/deny behavior is exercised in the isolated native kernel tests.
+The compiler's real directory-mutation regression verifies that observed changes
+invalidate a candidate and that a stable retry succeeds.
 
 ## CI scope
 
