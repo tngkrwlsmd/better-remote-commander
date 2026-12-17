@@ -106,6 +106,11 @@ compilation, owner renames and replacement paths. These lookups are bounded to
 the synthetic root, not a production-wide race-safe resolver. Unsupported
 information classes, name tunneling and concurrent namespace changes remain
 outside its certified coverage.
+The fixture additionally checks non-paging read/write requests against actual
+opened objects, including synchronous and overlapped I/O on synthetic handles
+opened by the trusted launcher before admission. Newly created stream handles
+are distinguished from reopened existing files. Paging and inherited section
+objects are not claimed to be enforced by these callbacks.
 A trusted
 launcher, protected callback lifetime, async/paging attribution and a race-safe
 pre-create resolver still need to be integrated.

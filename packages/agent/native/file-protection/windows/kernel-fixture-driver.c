@@ -168,14 +168,15 @@ static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATE
  if(!NT_SUCCESS(s))return deny(data);
  int directory=0;
  ULONG mask=path_mask(&info->Name,&directory);
- if(within(&Root,&info->Name)){
+ BOOLEAN fixture=within(&Root,&info->Name);
+ if(fixture){
   s=probe_existing(objects,&info->Name,&mask,&directory);
   if(!NT_SUCCESS(s)&&s!=STATUS_OBJECT_NAME_NOT_FOUND&&s!=STATUS_OBJECT_PATH_NOT_FOUND&&s!=STATUS_NO_SUCH_FILE){
    FltReleaseFileNameInformation(info);return deny(data);
   }
  }
  FltReleaseFileNameInformation(info);
- if(!mask)return FLT_PREOP_SUCCESS_NO_CALLBACK;
+ if(!mask)return fixture?FLT_PREOP_SUCCESS_WITH_CALLBACK:FLT_PREOP_SUCCESS_NO_CALLBACK;
  PFLT_IO_PARAMETER_BLOCK io=data->Iopb;
  if(!io->Parameters.Create.SecurityContext)return deny(data);
  ULONG desired=io->Parameters.Create.SecurityContext->DesiredAccess;
@@ -186,7 +187,49 @@ static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATE
   struct brc_access missing=brc_nt_open(desired,disposition,options,directory,BRC_MISSING);
   a.source|=missing.source;a.known=a.known&&missing.known;
  }
- return (!a.known||(a.source&mask))?deny(data):FLT_PREOP_SUCCESS_NO_CALLBACK;
+ return (!a.known||(a.source&mask))?deny(data):(fixture?FLT_PREOP_SUCCESS_WITH_CALLBACK:FLT_PREOP_SUCCESS_NO_CALLBACK);
+}
+struct brc_created_handle {ULONG created;};
+static FLT_POSTOP_CALLBACK_STATUS post_create(PFLT_CALLBACK_DATA data,PCFLT_RELATED_OBJECTS objects,PVOID context,FLT_POST_OPERATION_FLAGS flags){
+ UNREFERENCED_PARAMETER(context);
+ if((flags&FLTFL_POST_OPERATION_DRAINING)||!NT_SUCCESS(data->IoStatus.Status)||data->IoStatus.Status==STATUS_REPARSE||
+    data->IoStatus.Information!=FILE_CREATED)return FLT_POSTOP_FINISHED_PROCESSING;
+ struct brc_created_handle *h=NULL;
+ NTSTATUS s=FltAllocateContext(Filter,FLT_STREAMHANDLE_CONTEXT,sizeof(*h),NonPagedPoolNx,(PFLT_CONTEXT*)&h);
+ if(NT_SUCCESS(s)){
+  h->created=1;
+  (void)FltSetStreamHandleContext(objects->Instance,objects->FileObject,FLT_SET_CONTEXT_KEEP_IF_EXISTS,h,NULL);
+  FltReleaseContext(h);
+ }
+ return FLT_POSTOP_FINISHED_PROCESSING;
+}
+/* Actual non-paging I/O. Paging and inherited section objects remain outside
+ * the scope of this isolated test component. */
+static FLT_PREOP_CALLBACK_STATUS pre_read_write(PFLT_CALLBACK_DATA data,PCFLT_RELATED_OBJECTS objects,PVOID *context){
+ UNREFERENCED_PARAMETER(context);
+ BRC_REQUEST_SCOPE scope=BrcGetRequestScope(data);
+ if(scope==BrcRequestOrdinary)return FLT_PREOP_SUCCESS_NO_CALLBACK;
+ if(FLT_IS_FASTIO_OPERATION(data))return FLT_PREOP_DISALLOW_FASTIO;
+ if(scope!=BrcRequestWorker)return deny(data);
+ PFLT_FILE_NAME_INFORMATION info=NULL;
+ NTSTATUS s=FltGetFileNameInformation(data,FLT_FILE_NAME_NORMALIZED|FLT_FILE_NAME_QUERY_DEFAULT,&info);
+ if(!NT_SUCCESS(s))return deny(data);
+ BOOLEAN fixture=within(&Root,&info->Name);
+ int dir=0;ULONG mask=path_mask(&info->Name,&dir);
+ FltReleaseFileNameInformation(info);
+ if(!fixture)return FLT_PREOP_SUCCESS_NO_CALLBACK;
+ FILE_ID_INFORMATION id={0};
+ if(!NT_SUCCESS(BrcQueryOpenedFileId(objects,&id)))return deny(data);
+ mask|=identity_mask(&id);
+ ULONG bits=data->Iopb->MajorFunction==IRP_MJ_READ?BRC_READ:BRC_WRITE;
+ if(bits==BRC_WRITE){
+  struct brc_created_handle *h=NULL;
+  if(NT_SUCCESS(FltGetStreamHandleContext(objects->Instance,objects->FileObject,(PFLT_CONTEXT*)&h))){
+   if(h->created==1)bits=BRC_CREATE;
+   FltReleaseContext(h);
+  }
+ }
+ return (mask&bits)?deny(data):FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 /* Fixture checks actual rename/link requests, including the destination.
  * No cached name is persisted across operations. This is deliberately not a
@@ -276,14 +319,20 @@ static NTSTATUS unload(FLT_FILTER_UNLOAD_FLAGS flags){
  FltUnregisterFilter(Filter);Filter=NULL;return STATUS_SUCCESS;
 }
 static const FLT_OPERATION_REGISTRATION Operations[]={
- {IRP_MJ_CREATE,0,pre_create,NULL},
+ {IRP_MJ_CREATE,0,pre_create,post_create},
+ {IRP_MJ_READ,FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO,pre_read_write,NULL},
+ {IRP_MJ_WRITE,FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO,pre_read_write,NULL},
  {IRP_MJ_SET_INFORMATION,0,pre_set_information,NULL},
  {IRP_MJ_OPERATION_END}
+};
+static const FLT_CONTEXT_REGISTRATION Contexts[]={
+ {FLT_STREAMHANDLE_CONTEXT,0,NULL,sizeof(struct brc_created_handle),0x42726353},
+ {FLT_CONTEXT_END}
 };
 static const FLT_REGISTRATION Registration={
  .Size=sizeof(FLT_REGISTRATION),.Version=FLT_REGISTRATION_VERSION,
  .Flags=FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP,
- .OperationRegistration=Operations,.FilterUnloadCallback=unload,.InstanceSetupCallback=instance_setup
+ .ContextRegistration=Contexts,.OperationRegistration=Operations,.FilterUnloadCallback=unload,.InstanceSetupCallback=instance_setup
 };
 /* Test-only stage markers in the ephemeral service key. Never log file
  * contents or alter boot policy. Distinguish loader from DriverEntry errors. */

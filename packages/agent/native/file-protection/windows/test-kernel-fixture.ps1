@@ -37,6 +37,13 @@ $name="BrcKernelFixture$tag"
 $fixture=Join-Path $env:RUNNER_TEMP "brc-kernel-fixture-$tag"
 $serviceKey="HKLM:\SYSTEM\CurrentControlSet\Services\$name"
 $cert=$null;$created=$false;$loaded=$false;$launcher=$null
+function Read-FixtureShared([string]$Path){
+ $stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+ try{
+  $reader=[IO.StreamReader]::new($stream)
+  try{return $reader.ReadToEnd()}finally{$reader.Dispose()}
+ }finally{$stream.Dispose()}
+}
 try {
  foreach($sub in @('public','private','individual','readonly','no-create','backup','read-denied')){New-Item -ItemType Directory -Path (Join-Path $fixture $sub) -Force|Out-Null}
  foreach($relative in @('public/a.txt','private/a.txt','private/later.txt','individual/keep.txt','individual/other.txt','readonly/old.txt','no-create/old.txt','backup/old.txt','read-denied/old.txt')){[IO.File]::WriteAllText((Join-Path $fixture $relative),'synthetic fixture')}
@@ -66,22 +73,16 @@ try {
  # Dedicated launcher is gated until the filter has registered it.
  $gate=Join-Path $Work "fixture-go-$tag"
  $out=Join-Path $Work "fixture-out-$tag"
- $launcherScript=Join-Path $Work "launcher-$tag.ps1"
- @'
-param([string]$Gate,[string]$Worker,[string]$Fixture,[string]$Out,[string]$AgentTest)
-$ErrorActionPreference='Stop'
-$deadline=[DateTime]::UtcNow.AddMinutes(2)
-while(!(Test-Path -LiteralPath $Gate)){
- if([DateTime]::UtcNow -ge $deadline){exit 3}
- Start-Sleep -Milliseconds 50
-}
-& $Worker $Fixture *> $Out
-if($LASTEXITCODE){exit $LASTEXITCODE}
-& node.exe $AgentTest $Fixture *>> $Out
-exit $LASTEXITCODE
-'@ | Set-Content -LiteralPath $launcherScript -Encoding utf8
- $exe=(Get-Process -Id $PID).Path
- $launcher=Start-Process -FilePath $exe -ArgumentList @('-NoProfile','-NonInteractive','-File',"`"$launcherScript`"","`"$gate`"","`"$worker`"","`"$fixture`"","`"$out`"","`"$Source/agent-test.mjs`"") -PassThru
+ $ready=Join-Path $Work "fixture-ready-$tag"
+ $err=Join-Path $Work "fixture-error-$tag"
+ $node=(Get-Command node.exe -ErrorAction Stop).Source
+ $argsList=@('--launch',('"'+$fixture+'"'),('"'+$gate+'"'),('"'+$ready+'"'),('"'+$node+'"'),('"'+$Source+'/agent-test.mjs"'))
+ $launcher=Start-Process -FilePath $worker -ArgumentList $argsList -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+ $deadline=[DateTime]::UtcNow.AddSeconds(30)
+ while(!(Test-Path -LiteralPath $ready)){
+  if($launcher.HasExited -or [DateTime]::UtcNow -ge $deadline){throw 'Native fixture launcher failed to prepare inherited handles'}
+  Start-Sleep -Milliseconds 50
+ }
  New-ItemProperty -LiteralPath $serviceKey -Name FixtureLauncherPid -PropertyType DWord -Value $launcher.Id -Force|Out-Null
  foreach($suffix in @('Instances','Parameters\Instances')){
   $instances=Join-Path $serviceKey $suffix
@@ -112,17 +113,18 @@ exit $LASTEXITCODE
  if($LASTEXITCODE){throw 'Filter instance check failed'}
  # The PowerShell launcher itself is ordinary. Only its subsequently created
  # children are scoped. These checks use the same owner and same NTFS ACLs.
- if([IO.File]::ReadAllText((Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner precondition failed'}
+ if((Read-FixtureShared (Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner precondition failed'}
  New-Item -ItemType HardLink -Path (Join-Path $fixture 'public/later-alias.txt') -Target (Join-Path $fixture 'private/later.txt')|Out-Null
  Move-Item -LiteralPath (Join-Path $fixture 'individual/keep.txt') -Destination (Join-Path $fixture 'public/owner-moved.txt')
  [IO.File]::WriteAllText((Join-Path $fixture 'individual/keep.txt'),'replacement')
  New-Item -ItemType File -Path $gate|Out-Null
- if(!$launcher.WaitForExit(60000)){throw 'Fixture launcher timed out'}
+ if(!$launcher.WaitForExit(180000)){throw 'Fixture launcher timed out'}
  $code=$launcher.ExitCode
  $result=Get-Content -LiteralPath $out
  $result
- if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 42/42'){throw 'Real kernel fixture test failed'}
- if([IO.File]::ReadAllText((Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner access or contents changed'}
+ if(Test-Path -LiteralPath $err){Get-Content -LiteralPath $err}
+ if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 50/50'){throw 'Real kernel fixture test failed'}
+ if((Read-FixtureShared (Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner access or contents changed'}
  if($result -notcontains 'BRC_WINDOWS_NATIVE_AGENT_PASS 6'){throw 'Real BRC integration failed'}
  'BRC_WINDOWS_KERNEL_OWNER_UNAFFECTED'
 }finally{
