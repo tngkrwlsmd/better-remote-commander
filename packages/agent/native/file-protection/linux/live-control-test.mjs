@@ -7,6 +7,7 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {spawn,execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import readline from 'node:readline';
+import {PolicyTransition} from '/brc-policy-transition.mjs';
 const exec=promisify(execFile);
 process.env.BRC_HOME='/control/live/relay-home';
 process.env.BRC_PLUGINS='none';
@@ -84,21 +85,34 @@ async function activate(snapshot){
   applyMs:Math.round(applied-compiled),verifyMs:Math.round(verified-applied),launchMs:Math.round(performance.now()-verified)};
 }
 class ManagedFixturePolicy extends FilePermissions{
- ready=false;
- async initialize(){await activate(this.draftSnapshot());this.ready=true;}
+ gate=new PolicyTransition();
+ async initialize(){await this.gate.change(()=>activate(this.draftSnapshot()));}
  assertWorkAvailable(){
   super.assertWorkAvailable();
-  if(!this.ready||!channel)throw new AgentError('FILE_PROTECTION_UNAVAILABLE','Protected worker not available');
+  if(!this.gate.ready||!channel)throw new AgentError('FILE_PROTECTION_UNAVAILABLE','Protected worker not available');
+ }
+ async dispatch(name,args){
+  this.assertWorkAvailable();
+  const worker=channel,id=generation;
+  return this.gate.admit(()=>control('status',id),()=>worker.call(name,args),()=>stopWorker());
  }
  async admin(req){
   const mutation=!['list','browse'].includes(req.action);
   if(!mutation)return super.admin(req);
-  const before=this.ready;
-  this.ready=false;
-  const reply=await super.admin(req);
-  if(reply.error){this.ready=before;return reply;}
-  try{this.lastActivation=await activate(this.draftSnapshot());this.ready=true;return reply;}
-  catch(e){console.error('guest policy activation failed',e);return {error:'Policy saved but kernel activation failed'};}
+  if(this.gate.changing)return {error:'Policy change already in progress'};
+  try{
+   return await this.gate.change(async()=>{
+    // Drain before persistence: a saved policy must never coexist with a
+    // remotely admitted worker using the previous generation.
+    await stopWorker();
+    try{
+     const reply=await super.admin(req);
+     // Reconcile even a rejected request with the persisted snapshot.
+     this.lastActivation=await activate(this.draftSnapshot());
+     return reply;
+    }catch(e){await stopWorker();throw e;}
+   });
+  }catch(e){console.error('guest policy activation failed',e);return {error:'Policy activation failed; worker unavailable'};}
  }
 }
 const policy=new ManagedFixturePolicy('/control/live/owner-policy');
@@ -110,11 +124,7 @@ try{
  await new Promise((r,j)=>{relay.http.once('error',j);relay.http.listen(0,'127.0.0.1',r);});
  const base='http://127.0.0.1:'+relay.http.address().port;
  const owner=relay.store.getUserByName('fixture').id,token=relay.store.issueDeviceToken(id,owner,'Live guest',process.platform);
- client=new WsClient({relayUrl:base,token,deviceId:id,name:'Live guest',agentVersion:'test',coreVersion:'test',tools:listTools(),filePermissions:policy,concurrency:1,callTool:async(name,args)=>{
-  policy.assertWorkAvailable();
-  await control('status',generation);
-  return channel.call(name,args);
- }});
+ client=new WsClient({relayUrl:base,token,deviceId:id,name:'Live guest',agentVersion:'test',coreVersion:'test',tools:listTools(),filePermissions:policy,concurrency:1,callTool:(name,args)=>policy.dispatch(name,args)});
  client.start();
  for(let i=0;i<200&&!relay.hub.get(id)?.filePermissions;i++)await new Promise(r=>setTimeout(r,50));
  assert.equal(relay.hub.get(id)?.filePermissions,true);
@@ -129,6 +139,18 @@ try{
  const allowed=async file=>{const r=await read(file);assert.ok(!r.isError);assert.match(JSON.stringify(r),new RegExp(file+'-fixture'));};
  const denied=async file=>{const r=await read(file);assert.equal(r.isError,true);assert.match(JSON.stringify(r),/EACCES|Permission denied/i);};
  await allowed('one');await allowed('two');
+ // Race a direct owner mutation against a second mutation and new admission.
+ // The active worker is drained and only the first change can be persisted.
+ const racing=policy.admin({action:'add',kind:'file',path:work+'/two',rights:{read:false,write:true,create:true,delete:true}});
+ const rejected=await policy.admin({action:'add',kind:'file',path:work+'/one',rights:{read:false,write:true,create:true,delete:true}});
+ assert.match(rejected.error,/already in progress/);
+ await assert.rejects(policy.dispatch('read_files',{path:work,files:[{path:'one'}]}),/Protected worker not available/);
+ const applied=await racing;
+ assert.equal(applied.error,undefined);assert.equal(applied.rules.length,1);
+ await allowed('one');await denied('two');
+ assert.equal((await policy.admin({action:'remove',kind:'file',id:applied.rules[0].id})).error,undefined);
+ await allowed('two');
+ console.log('BRC_SERIALIZED_LIVE_ADMISSION_PASS');
  const old=generation;
  assert.equal((await request({action:'add',path:work+'/one',read:'deny',write:'allow',delete:'allow'})).status,303);
  assert.notEqual(generation,old);

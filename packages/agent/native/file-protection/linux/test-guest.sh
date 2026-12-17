@@ -54,6 +54,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  cp "$here/worker-rpc.mjs" "$root/brc-worker-rpc.mjs"
  cp "$here/policy-plan.mjs" "$root/brc-policy-plan.mjs"
  cp "$here/policy-compiler.mjs" "$root/brc-policy-compiler.mjs"
+ cp "$here/policy-transition.mjs" "$root/brc-policy-transition.mjs"
  mem=4096
 fi
 (cd "$root" && find . -print0 | cpio --null -o -H newc --owner=0:0 --quiet | gzip -1 > "$scratch/initramfs.gz")
@@ -80,6 +81,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_EXACT_POLICY_MANIFEST_VERIFIED' "$scratch/guest.log"
  grep -q 'BRC_STANDALONE_ENGINE_LIFECYCLE_PASS' "$scratch/guest.log"
  grep -q 'BRC_LIVE_WEB_GENERATION_SWITCH_PASS' "$scratch/guest.log"
+ grep -q 'BRC_SERIALIZED_LIVE_ADMISSION_PASS' "$scratch/guest.log"
  grep -q 'BRC_BULK_100K_GENERATION_AND_CONCURRENCY_PASS' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_WORKER_LAUNCH_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_LAUNCH_DISPATCHER_PASS' "$scratch/guest.log"

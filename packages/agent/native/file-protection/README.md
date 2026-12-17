@@ -91,6 +91,12 @@ replace the persistent unprivileged BRC dispatcher, and exercise actual file
 and shell access via the relay. Its injectable policy manager is a test
 adapter, not a default production activation switch. Boot provisioning,
 namespace/service isolation and dynamic identity tracking remain required.
+The reusable transition gate rejects concurrent mutations, closes admission before
+persisting a policy, rejects stale health checks after a generation switch, and
+keeps admission closed when activation or health verification fails. Unit tests
+cover transition races; the isolated guest additionally exercises conflicting
+owner updates and real kernel-enforced worker access. This is not a deployed
+service or a complete namespace race solution.
 The recovery fixture also pins the LSM links and maps in guest-only bpffs,
 closes the controller handles, verifies protection is retained, reopens the
 maps and updates the drained scope. It cleans all pins at the end. A paired
