@@ -283,8 +283,10 @@ tests. Do not register the callback until these are implemented and verified.
 
 The disposable Windows CI runner imports a hash-pinned Ubuntu root filesystem
 as WSL2, checks the running kernel and enabled BPF LSM, and exercises actual
-scoped Linux read/write access to both DrvFS and native Linux files. It also
-checks paired unscoped access, bidirectional Windows/Linux file access and
+scoped Linux file opens and actual positional read/write operations on both
+DrvFS and native Linux files. Inherited handles opened before admission and
+hardlinks created after policy activation are checked with the same rights.
+It also checks paired unscoped access, bidirectional Windows/Linux file access and
 removal of the temporary distribution. Every host command and network/UNC
 stage has a bounded timeout; a failed prerequisite fails the workflow rather
 than substituting WSL1 or a simulation. Windows-origin scoped access to WSL
