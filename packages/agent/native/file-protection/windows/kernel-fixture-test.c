@@ -47,6 +47,22 @@ int wmain(int argc,WCHAR **argv){
  join(p,argv[1],L"individual\\other.txt");
  check("unrelated sibling read",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==0);
  check("unrelated sibling delete",DeleteFileW(p));
+ join(p,argv[1],L"readonly\\old.txt");
+ check("readonly existing read allowed",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==0);
+ check("readonly existing write denied",open_error(p,GENERIC_WRITE,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ join(p,argv[1],L"readonly\\new.txt");
+ check("readonly create allowed",open_error(p,GENERIC_WRITE,CREATE_NEW,0)==0);
+ check("readonly reopen write denied",open_error(p,GENERIC_WRITE,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ check("readonly delete allowed",DeleteFileW(p));
+ join(p,argv[1],L"no-create\\new.txt");
+ check("create-denied new file blocked",open_error(p,GENERIC_WRITE,CREATE_NEW,0)==ERROR_ACCESS_DENIED);
+ join(p,argv[1],L"no-create\\old.txt");
+ check("create-denied existing write allowed",open_error(p,GENERIC_WRITE,OPEN_EXISTING,0)==0);
+ join(p,argv[1],L"backup\\new.txt");
+ check("backup create allowed",open_error(p,GENERIC_WRITE,CREATE_NEW,0)==0);
+ join(p,argv[1],L"backup\\old.txt");
+ check("backup existing write denied",open_error(p,GENERIC_WRITE,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ check("backup existing delete denied",!DeleteFileW(p)&&GetLastError()==ERROR_ACCESS_DENIED);
  printf("BRC_WINDOWS_KERNEL_FIXTURE_%s %d/%d\n",fail?"FAIL":"PASS",count-fail,count);
  return fail?1:0;
 }

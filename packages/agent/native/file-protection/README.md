@@ -87,7 +87,9 @@ file ID query. CI compiles the component and tests the shared table in user
 mode. A separate CI-only signed fixture minifilter is built and loaded on the
 already test-signing-enabled disposable Windows runner. It checks actual
 pre-create file paths for synthetic protected objects and children of a gated
-launcher; it never runs on user devices. This test intentionally does not claim
+launcher. The fixture compiles actual authenticated web drafts into a bounded
+immutable plan and exercises independent rights and the BRC dispatcher.
+It never runs on user devices. This test intentionally does not claim
 complete object/alias resolution, paging, policy change, or production signing.
 A trusted
 launcher, protected callback lifetime, async/paging attribution and a race-safe

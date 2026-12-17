@@ -38,8 +38,11 @@ $fixture=Join-Path $env:RUNNER_TEMP "brc-kernel-fixture-$tag"
 $serviceKey="HKLM:\SYSTEM\CurrentControlSet\Services\$name"
 $cert=$null;$created=$false;$loaded=$false;$launcher=$null
 try {
- foreach($sub in @('public','private','individual')){New-Item -ItemType Directory -Path (Join-Path $fixture $sub) -Force|Out-Null}
- foreach($relative in @('public/a.txt','private/a.txt','individual/keep.txt','individual/other.txt')){[IO.File]::WriteAllText((Join-Path $fixture $relative),'synthetic fixture')}
+ foreach($sub in @('public','private','individual','readonly','no-create','backup')){New-Item -ItemType Directory -Path (Join-Path $fixture $sub) -Force|Out-Null}
+ foreach($relative in @('public/a.txt','private/a.txt','individual/keep.txt','individual/other.txt','readonly/old.txt','no-create/old.txt','backup/old.txt')){[IO.File]::WriteAllText((Join-Path $fixture $relative),'synthetic fixture')}
+ $plan=Join-Path $Work 'fixture-policy.bin'
+ & node.exe "$Source/policy-plan.mjs" $fixture $plan
+ if($LASTEXITCODE -or !(Test-Path -LiteralPath $plan)){throw 'Web policy compilation failed'}
  $ntName=& $worker --name $fixture
  if($LASTEXITCODE -or !$ntName){throw 'Resolve NT volume path failed'}
  $cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=BRC disposable CI $tag" -CertStoreLocation Cert:\LocalMachine\My -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(1)
@@ -55,12 +58,13 @@ try {
  if($LASTEXITCODE){throw 'Fixture service registration failed'}
  $created=$true
  New-ItemProperty -LiteralPath $serviceKey -Name FixtureRoot -PropertyType String -Value $ntName -Force|Out-Null
+ New-ItemProperty -LiteralPath $serviceKey -Name FixtureRules -PropertyType Binary -Value ([IO.File]::ReadAllBytes($plan)) -Force|Out-Null
  # Dedicated launcher is gated until the filter has registered it.
  $gate=Join-Path $Work "fixture-go-$tag"
  $out=Join-Path $Work "fixture-out-$tag"
  $launcherScript=Join-Path $Work "launcher-$tag.ps1"
  @'
-param([string]$Gate,[string]$Worker,[string]$Fixture,[string]$Out)
+param([string]$Gate,[string]$Worker,[string]$Fixture,[string]$Out,[string]$AgentTest)
 $ErrorActionPreference='Stop'
 $deadline=[DateTime]::UtcNow.AddMinutes(2)
 while(!(Test-Path -LiteralPath $Gate)){
@@ -68,10 +72,12 @@ while(!(Test-Path -LiteralPath $Gate)){
  Start-Sleep -Milliseconds 50
 }
 & $Worker $Fixture *> $Out
+if($LASTEXITCODE){exit $LASTEXITCODE}
+& node.exe $AgentTest $Fixture *>> $Out
 exit $LASTEXITCODE
 '@ | Set-Content -LiteralPath $launcherScript -Encoding utf8
  $exe=(Get-Process -Id $PID).Path
- $launcher=Start-Process -FilePath $exe -ArgumentList @('-NoProfile','-NonInteractive','-File',"`"$launcherScript`"","`"$gate`"","`"$worker`"","`"$fixture`"","`"$out`"") -PassThru
+ $launcher=Start-Process -FilePath $exe -ArgumentList @('-NoProfile','-NonInteractive','-File',"`"$launcherScript`"","`"$gate`"","`"$worker`"","`"$fixture`"","`"$out`"","`"$Source/agent-test.mjs`"") -PassThru
  New-ItemProperty -LiteralPath $serviceKey -Name FixtureLauncherPid -PropertyType DWord -Value $launcher.Id -Force|Out-Null
  foreach($suffix in @('Instances','Parameters\Instances')){
   $instances=Join-Path $serviceKey $suffix
@@ -108,8 +114,9 @@ exit $LASTEXITCODE
  $code=$launcher.ExitCode
  $result=Get-Content -LiteralPath $out
  $result
- if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 14/14'){throw 'Real kernel fixture test failed'}
+ if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 24/24'){throw 'Real kernel fixture test failed'}
  if([IO.File]::ReadAllText((Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner access or contents changed'}
+ if($result -notcontains 'BRC_WINDOWS_NATIVE_AGENT_PASS 6'){throw 'Real BRC integration failed'}
  'BRC_WINDOWS_KERNEL_OWNER_UNAFFECTED'
 }finally{
  if($launcher -and !$launcher.HasExited){Stop-Process -Id $launcher.Id -Force; $launcher.WaitForExit()}

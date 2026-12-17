@@ -179,6 +179,20 @@ jobs:
             if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction) }
             if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
           }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.24.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+      - name: Build BRC for Windows kernel integration
+        shell: pwsh
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
+          CI: "true"
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE) { throw 'Dependency installation failed' }
+          pnpm build
+          if ($LASTEXITCODE) { throw 'BRC build failed' }
       - name: Actual kernel fixture interception on disposable Windows runner
         shell: pwsh
         run: |
