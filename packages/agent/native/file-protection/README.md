@@ -35,6 +35,13 @@ actual kernel access tests. This is a quiescent fixture compiler, not an active
 web-to-kernel bridge. It rejects unsupported objects, mount boundaries, changed
 identities and capacity overflows; it indexes existing hard-link aliases only.
 
+The isolated supervisor now transfers only synthetic fixture data to a separate
+non-root worker identity before launch. The worker sets no-new-privileges and
+is tested for inability to regain root, access supervisor policy files, migrate
+to the root cgroup or signal its supervisor. Concurrent descendants exercise
+ordinary and denied file I/O. This does not yet implement the production
+privileged-operation broker, namespace confinement or complete worker isolation.
+
 Remaining: production policy controller and atomic dynamic policy compiler, protected worker lifecycle and
 privilege separation, atomic activation and recovery, dynamic descendant and
 alias indexing, mount/namespace and cross-filesystem semantics, inode reuse,

@@ -15,6 +15,9 @@
 #include <sys/reboot.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/prctl.h>
+#include <grp.h>
+#include <signal.h>
 #include <linux/reboot.h>
 
 struct bpf_object; struct bpf_program; struct bpf_link;
@@ -38,9 +41,32 @@ extern void bpf_object__close(struct bpf_object *);
 struct object_key {uint64_t scope;uint32_t dev,reserved;uint64_t ino;};
 struct name_key {struct object_key parent;char name[256];};
 static int failures,tests;
+#define WORKER_UID 10001
+#define WORKER_GID 10001
 static void die(const char *s){fprintf(stderr,"BRC_GUEST_ERROR %s: %s\n",s,strerror(errno));fflush(NULL);exit(2);}
 static void make_dir(const char *p){if(mkdir(p,0755)&&errno!=EEXIST)die(p);}
 static void file(const char *p,const char *data){int fd=open(p,O_CREAT|O_EXCL|O_WRONLY,0644);if(fd<0)die(p);if(write(fd,data,strlen(data))!=(ssize_t)strlen(data))die("write fixture");close(fd);}
+/* Only synthetic data is transferred to the dedicated non-root worker.
+ * The controller, policy store and cgroup hierarchy remain root-owned. */
+static void own_fixture(const char *p){
+ struct stat s;if(lstat(p,&s))die("stat fixture");
+ if(lchown(p,WORKER_UID,WORKER_GID))die("chown fixture");
+ if(!S_ISDIR(s.st_mode))return;
+ DIR *d=opendir(p);if(!d)die("open fixture");
+ struct dirent *e;
+ while((e=readdir(d))){
+  if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
+  char child[4096];int n=snprintf(child,sizeof(child),"%s/%s",p,e->d_name);
+  if(n<0||(size_t)n>=sizeof(child))die("fixture path length");
+  own_fixture(child);
+ }
+ closedir(d);
+}
+static void drop_worker_privileges(void){
+ if(setgroups(0,NULL)||setgid(WORKER_GID)||setuid(WORKER_UID))die("drop worker identity");
+ if(prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0))die("no new privileges");
+ if(getuid()!=WORKER_UID||geteuid()!=WORKER_UID||getgid()!=WORKER_GID||getegid()!=WORKER_GID)die("worker identity mismatch");
+}
 static int rd(const char *p){char c;int fd=open(p,O_RDONLY);if(fd<0)return -1;int r=read(fd,&c,1)<0?-1:0;int e=errno;close(fd);errno=e;return r;}
 static int wr(const char *p,int create){int fd=open(p,O_WRONLY|(create?(O_CREAT|O_EXCL):0),0644);if(fd<0)return -1;int r=write(fd,"x",1)==1?0:-1;int e=errno;close(fd);errno=e;return r;}
 static int list(const char *p){DIR *d=opendir(p);if(!d)return -1;errno=0;readdir(d);int e=errno;closedir(d);errno=e;return e?-1:0;}
@@ -99,6 +125,14 @@ static int run_external(const char *program,const char *arg1,const char *arg2){
 static int worker(void){
  setenv("PATH","/bin:/usr/bin",1);setenv("HOME","/fixture/public",1);setenv("LC_ALL","C",1);
 
+ expect("non-root worker identity",getuid()==WORKER_UID&&geteuid()==WORKER_UID&&getgid()==WORKER_GID&&getegid()==WORKER_GID?0:-1,1);
+ expect("no-new-privileges flag",prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0)==1?0:-1,1);
+ expect("worker cannot regain root",setuid(0),0);
+ if(geteuid()==0)return 1;
+ expect("worker cannot inspect supervisor policy",rd("/control/policy"),0);
+ expect("worker cannot change supervisor policy",wr("/control/policy",0),0);
+ expect("worker cannot move itself to root cgroup",wr("/sys/fs/cgroup/cgroup.procs",0),0);
+ expect("worker cannot signal privileged supervisor",kill(1,0),0);
  expect("public read",rd("/fixture/public/a"),1);
  expect("public write",wr("/fixture/public/a",0),1);
  expect("public create",wr("/fixture/public/new",1),1);
@@ -139,6 +173,21 @@ static int worker(void){
  if(!p){execl("/init","/init","--descendant",NULL);_exit(99);}
  int s;if(waitpid(p,&s,0)<0)die("wait descendant");
  expect("exec descendant inherits policy",WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1,1);
+ pid_t readers[2];
+ for(int i=0;i<2;i++){
+  readers[i]=fork();if(readers[i]<0)die("fork concurrent worker");
+  if(!readers[i]){
+   char own[128];snprintf(own,sizeof(own),"/fixture/public/concurrent-%d",i);
+   for(int j=0;j<100;j++){
+    if(rd("/fixture/public/a")||rd("/fixture/private/a")==0||errno!=EACCES)_exit(1);
+    if(wr(own,1)||unlink(own))_exit(2);
+   }
+   _exit(0);
+  }
+ }
+ int concurrent_ok=1;
+ for(int i=0;i<2;i++){if(waitpid(readers[i],&s,0)<0||!WIFEXITED(s)||WEXITSTATUS(s))concurrent_ok=0;}
+ expect("parallel allowed and denied file I/O",concurrent_ok?0:-1,1);
  expect("real shell pipeline and redirection",run_external("/bin/sh","-c",
    "set -eu; cat /fixture/public/a | cat > /fixture/public/copied; "
    "if cat /fixture/private/a > /fixture/public/denied; then exit 1; fi; "
@@ -177,6 +226,13 @@ static int guest(void){
  file("/fixture/backup/old","backup");file("/fixture/no-create/old","old");file("/fixture/readonly/a","r");
  file("/fixture/relocated/selected","selected");file("/fixture/read-blocked/a","restricted read");
  if(link("/fixture/individual/keep","/fixture/public/alias")||link("/fixture/private/a","/fixture/public/private-alias")||symlink("/fixture/private/a","/fixture/public/symlink"))die("links");
+ make_dir("/control");if(chmod("/control",0700))die("controller directory mode");
+ file("/control/policy","synthetic supervisor policy");
+ if(chmod("/control/policy",0600))die("controller policy mode");
+ make_dir("/etc");
+ file("/etc/passwd","root:x:0:0:root:/root:/bin/sh\nbrcworker:x:10001:10001:Test worker:/fixture/public:/bin/sh\n");
+ file("/etc/group","root:x:0:\nbrcworker:x:10001:\n");
+ own_fixture("/fixture");
  int held=open("/fixture/private/a",O_RDONLY);if(held<0||dup2(held,50)<0)die("fixture handle");if(held!=50)close(held);
  struct bpf_object *obj=bpf_object__open_file("/protection.bpf.o",NULL);
  if(!obj||libbpf_get_error(obj))die("open BPF object");
@@ -212,7 +268,7 @@ static int guest(void){
  file("/fixture/relocated/selected","replacement");
  int gate[2];if(pipe(gate))die("pipe");
  pid_t p=fork();if(p<0)die("fork worker");
- if(!p){close(gate[1]);char x;if(read(gate[0],&x,1)!=1)_exit(98);close(gate[0]);execl("/init","/init","--worker",NULL);_exit(99);}
+ if(!p){close(gate[1]);char x;if(read(gate[0],&x,1)!=1)_exit(98);close(gate[0]);drop_worker_privileges();execl("/init","/init","--worker",NULL);_exit(99);}
  close(gate[0]);int fd=open("/sys/fs/cgroup/brc-fixture/cgroup.procs",O_WRONLY);if(fd<0)die("scope procs");
  char pid[32];int len=snprintf(pid,sizeof(pid),"%d",p);if(write(fd,pid,len)!=len)die("scope assignment");close(fd);
  if(write(gate[1],"1",1)!=1)die("release worker");
@@ -220,6 +276,7 @@ static int guest(void){
  int s;if(waitpid(p,&s,0)<0)die("wait worker");
  expect("unscoped owner still reads",rd("/fixture/private/a"),1);
  expect("unscoped owner still writes",wr("/fixture/private/a",0),1);
+ expect("supervisor retains control-file access",rd("/control/policy"),1);
  for(int i=n-1;i>=0;i--)bpf_link__destroy(links[i]);
  bpf_object__close(obj);
  if(!WIFEXITED(s)||WEXITSTATUS(s)||failures){printf("BRC_GUEST_FAIL\n");return 1;}
