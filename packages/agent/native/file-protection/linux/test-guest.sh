@@ -61,6 +61,7 @@ rc=$?
 set -e
 cat "$scratch/guest.log"
 test "$rc" -eq 0
+grep -q 'BRC_GENERATION_LIFECYCLE_COMPLETE' "$scratch/guest.log"
 grep -q 'BRC_GUEST_PASS' "$scratch/guest.log"
 if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_GUEST_WEB_POLICY_SAVED 8' "$scratch/guest.log"

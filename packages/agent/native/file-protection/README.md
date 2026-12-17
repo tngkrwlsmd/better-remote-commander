@@ -44,6 +44,14 @@ to the root cgroup or signal its supervisor. Concurrent descendants exercise
 ordinary and denied file I/O. This does not yet implement the production
 privileged-operation broker, namespace confinement or complete worker isolation.
 
+The guest lifecycle test drains a cgroup with a live mapped-file holder and
+its descendant before tightening the policy, then starts a new worker. The
+new worker and a restarted worker must see the restriction. It verifies that
+no processes remain in the old generation and that unscoped access is intact.
+This intentionally interrupts active work rather than claiming to revoke live
+mapped pages. Admission serialization, full policy replacement, crash-safe
+supervision and production integration still need implementation.
+
 Remaining: production policy controller and atomic dynamic policy compiler, protected worker lifecycle and
 privilege separation, atomic activation and recovery, dynamic descendant and
 alias indexing, mount/namespace and cross-filesystem semantics, inode reuse,

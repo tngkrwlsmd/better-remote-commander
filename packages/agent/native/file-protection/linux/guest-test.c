@@ -24,6 +24,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <linux/reboot.h>
+#include "scope-lifecycle.h"
 
 struct bpf_object; struct bpf_program; struct bpf_link;
 extern struct bpf_object *bpf_object__open_file(const char *,const void *);
@@ -222,6 +223,70 @@ static int worker(void){
  printf("BRC_GUEST_TESTS %d fail=%d\n",tests,failures);
  return failures?1:0;
 }
+/* Validate revocation of an already-mapped page by draining the entire old
+ * process generation before publishing any stricter policy. There is no
+ * claim that an LSM hook can revoke memory already mapped by a live task. */
+static int mapping_worker(int ready){
+ drop_worker_privileges();
+ int fd=open("/fixture/revoke/a",O_RDONLY);if(fd<0)_exit(91);
+ volatile char *m=mmap(NULL,1,PROT_READ,MAP_PRIVATE,fd,0);
+ if(m==MAP_FAILED||m[0]!='r')_exit(92);
+ pid_t descendant=fork();if(descendant<0)_exit(93);
+ if(descendant==0){close(ready);for(;;)pause();}
+ if(write(ready,"1",1)!=1)_exit(94);
+ close(ready);
+ for(;;)pause();
+}
+static int launch_mapping_worker(int dir){
+ int gate[2],ready[2];if(pipe(gate)||pipe(ready))die("lifecycle pipe");
+ pid_t child=fork();if(child<0)die("lifecycle fork");
+ if(!child){
+  close(gate[1]);close(ready[0]);char x;
+  if(read(gate[0],&x,1)!=1)_exit(90);
+  close(gate[0]);_exit(mapping_worker(ready[1]));
+ }
+ close(gate[0]);close(ready[1]);
+ if(scope_admit(dir,child))die("lifecycle scope admit");
+ if(write(gate[1],"1",1)!=1)die("lifecycle release");
+ close(gate[1]);char x;
+ if(read(ready[0],&x,1)!=1)die("mapping worker readiness");
+ close(ready[0]);return child;
+}
+static int access_worker(int dir,int want_denied){
+ int gate[2];if(pipe(gate))die("access gate");
+ pid_t child=fork();if(child<0)die("access fork");
+ if(!child){
+  close(gate[1]);char x;if(read(gate[0],&x,1)!=1)_exit(90);
+  close(gate[0]);drop_worker_privileges();
+  int r=rd("/fixture/revoke/a");int e=errno;
+  if(rd("/fixture/public/a"))_exit(93);
+  _exit(want_denied?(r<0&&e==EACCES?0:1):(r==0?0:1));
+ }
+ close(gate[0]);if(scope_admit(dir,child))die("access admit");
+ if(write(gate[1],"1",1)!=1)die("access release");
+ close(gate[1]);int s;if(waitpid(child,&s,0)<0)die("access wait");
+ return WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1;
+}
+static void lifecycle_tests(int rules,uint64_t scope,int dir){
+ expect("generation starts empty",scope_populated(dir)==0?0:-1,1);
+ // The previous fixture worker must have exited before policy changes.
+ if(scope_populated(dir)!=0)die("previous generation still populated");
+ expect("read permitted before tightening",access_worker(dir,0),1);
+ pid_t old=launch_mapping_worker(dir);
+ expect("mapped worker generation is populated",scope_populated(dir)==1?0:-1,1);
+ if(scope_drain(dir))die("drain mapped worker and descendants");
+ int status;if(waitpid(old,&status,0)<0)die("wait revoked worker");
+ expect("old mapping holder terminated",WIFSIGNALED(status)&&WTERMSIG(status)==SIGKILL?0:-1,1);
+ expect("all descendants drained",scope_populated(dir)==0?0:-1,1);
+ // An independent, newly admitted process must observe the tighter rules.
+ rule(rules,scope,"/fixture/revoke/a",R|W|D);
+ expect("new worker sees tightened rule",access_worker(dir,1),1);
+ if(scope_populated(dir)!=0)die("generation still populated");
+ // Recovery: restart the test worker while retaining kernel policy.
+ expect("restarted worker retains tightened rule",access_worker(dir,1),1);
+ expect("unscoped owner unaffected by update",rd("/fixture/revoke/a"),1);
+ printf("BRC_GENERATION_LIFECYCLE_COMPLETE\n");
+}
 static int guest(void){
  if(getpid()!=1){fprintf(stderr,"Refusing host execution: requires isolated guest PID 1\n");return 2;}
  setvbuf(stdout,NULL,_IONBF,0);
@@ -236,11 +301,12 @@ static int guest(void){
  if(mount("none","/sys/fs/cgroup","cgroup2",0,NULL)&&errno!=EBUSY)die("mount cgroup2");
  make_dir("/sys/fs/cgroup/brc-fixture");
  struct stat cg;if(stat("/sys/fs/cgroup/brc-fixture",&cg))die("scope stat");uint64_t scope=cg.st_ino;
- make_dir("/fixture");const char *dirs[]={"public","private","individual","backup","no-create","readonly","relocated","read-blocked"};
+ make_dir("/fixture");const char *dirs[]={"public","private","individual","backup","no-create","readonly","relocated","read-blocked","revoke"};
  for(unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);i++){char p[128];snprintf(p,sizeof(p),"/fixture/%s",dirs[i]);make_dir(p);}
  file("/fixture/public/a","public");file("/fixture/private/a","private");
  file("/fixture/individual/keep","keep");file("/fixture/individual/other","other");
  file("/fixture/backup/old","backup");file("/fixture/no-create/old","old");file("/fixture/readonly/a","r");
+ file("/fixture/revoke/a","revocable");
  file("/fixture/relocated/selected","selected");file("/fixture/read-blocked/a","restricted read");
  if(link("/fixture/individual/keep","/fixture/public/alias")||link("/fixture/private/a","/fixture/public/private-alias")||symlink("/fixture/private/a","/fixture/public/symlink"))die("links");
  make_dir("/control");if(chmod("/control",0700))die("controller directory mode");
@@ -292,6 +358,11 @@ static int guest(void){
  if(write(gate[1],"1",1)!=1)die("release worker");
  close(gate[1]);
  int s;if(waitpid(p,&s,0)<0)die("wait worker");
+ if(!WIFEXITED(s)||WEXITSTATUS(s))die("initial worker failed");
+ int scope_dir=open("/sys/fs/cgroup/brc-fixture",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+ if(scope_dir<0)die("scope directory");
+ lifecycle_tests(rules,scope,scope_dir);
+ close(scope_dir);
  expect("unscoped owner still reads",rd("/fixture/private/a"),1);
  expect("unscoped owner still writes",wr("/fixture/private/a",0),1);
  expect("supervisor retains control-file access",rd("/control/policy"),1);
