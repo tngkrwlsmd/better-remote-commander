@@ -941,10 +941,13 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if(!user||!verifyPassword(String(req.body?.password??''),user.password_hash)){setupFailures.fail(key);event('access_policy_password_failed',req.ip??'',false);return renderAccess(req,res,'관리자 비밀번호가 올바르지 않습니다.',403);}
     const id=String(req.body?.client_id??''),mode=req.body?.mode,service=req.body?.service;
     if(!store.getClient(id)||!['read','full'].includes(mode)||!['brc','arc'].includes(service)||!clientServices(store.db,id,publicUrl.origin).includes(service))return renderAccess(req,res,'클라이언트 또는 접근 수준을 확인하세요.',400);
-    if(!['all','selected'].includes(req.body?.device_scope))return renderAccess(req,res,'기기 범위를 확인하세요.',400);
-    const raw=req.body?.device_ids; const ids=req.body.device_scope==='all'?null:(Array.isArray(raw)?raw.map(String):raw?[String(raw)]:[]);
+    // The visible checkboxes are the complete allowlist, even if every device is checked.
+    if(req.body?.device_scope!==undefined)return renderAccess(req,res,'페이지를 새로고침한 후 다시 저장하세요.',400);
+    const raw=req.body?.device_ids;
+    if(raw!==undefined&&typeof raw!=='string'&&(!Array.isArray(raw)||raw.some(id=>typeof id!=='string')))return renderAccess(req,res,'기기 선택을 확인하세요.',400);
+    const ids:string[]=raw===undefined?[]:Array.isArray(raw)?raw:[raw];
     const owned=new Set(policyDevices(service).map(d=>d.id));
-    if(ids!==null&&(ids.length>100||ids.some(id=>!owned.has(id))))return renderAccess(req,res,'기기 선택을 확인하세요.',400);
+    if(ids.length>100||ids.some(id=>!owned.has(id)))return renderAccess(req,res,'기기 선택을 확인하세요.',400);
     setClientServiceAccess(store.db,id,service,mode,ids);setupFailures.ok(key);event('access_policy_changed',req.ip??'',true);
     return renderAccess(req,res,'접근 정책을 저장했습니다.');
   });

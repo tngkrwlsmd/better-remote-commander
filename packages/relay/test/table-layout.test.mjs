@@ -7,6 +7,8 @@ import {connectionsPage,managedKeysPage} from '../dist/pages/credentials.js';
 import {securityEventSnapshot} from '../dist/pages/security.js';
 import {sessionsPanel} from '../dist/pages/sessions.js';
 import {CSS} from '../dist/pages/theme.js';
+import {UI_CLIENT_JS} from '../dist/features/ui-client.js';
+import {runInNewContext} from 'node:vm';
 
 const ts=Date.parse('2026-12-14T12:40:52Z');
 const stamp='2026-12-14 21:40:52';
@@ -50,3 +52,23 @@ test('shared table rules keep timestamps, identifiers and buttons intact',()=>{
  assert.doesNotMatch(CSS,/\.admin-table td\{overflow-wrap:anywhere/);
 });
 
+
+test('client cards use responsive two columns and selection buttons affect only their own form',()=>{
+ assert.match(CSS,/\.device-grid\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
+ assert.match(CSS,/@media\(max-width:900px\)\{[^\n]*\.device-grid\{grid-template-columns:1fr\}/);
+ class ElementFixture {}
+ const selected=[{checked:false},{checked:true}],other=[{checked:false}],unrelated={checked:true};
+ const form={querySelectorAll(selector){
+  assert.equal(selector,'input[type="checkbox"][name="device_ids"]:not(:disabled)');
+  return selected;
+ }};
+ const button=Object.assign(new ElementFixture(),{dataset:{deviceSelection:'all'},closest(selector){return selector==='form'?form:this;}});
+ const listeners=[];
+ const doc={addEventListener(type,fn){if(type==='click')listeners.push(fn);},querySelector(){return null;},createElement(){return {setAttribute(){}};}};
+ runInNewContext(UI_CLIENT_JS,{document:doc,Element:ElementFixture});
+ const click=()=>listeners.forEach(fn=>{if(fn.constructor.name!=='AsyncFunction')fn({target:button});});
+ // Only the selection handler receives this button; other click handlers do not match it.
+ button.closest=function(selector){if(selector==='form')return form;return selector==='button[data-device-selection]'?this:null;};
+ click();assert.ok(selected.every(x=>x.checked));assert.equal(other[0].checked,false);assert.equal(unrelated.checked,true);
+ button.dataset.deviceSelection='none';click();assert.ok(selected.every(x=>!x.checked));
+});
