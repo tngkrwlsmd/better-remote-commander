@@ -24,7 +24,7 @@ call "$vcvars" >nul
 if errorlevel 1 exit /b 1
 link.exe /nologo /kernel /driver /subsystem:native /entry:DriverEntry /machine:x64 /nodefaultlib /integritycheck /dynamicbase /nxcompat /fixed:no /release /align:4096 /filealign:512 /out:"$driver" "$Work/kernel-fixture-driver.obj" "$Work/kernel-scope.obj" "$lib/ntoskrnl.lib" "$lib/fltmgr.lib"
 if errorlevel 1 exit /b 1
-cl.exe /nologo /std:c11 /W4 /WX /O2 "$Source\kernel-fixture-test.c" /Fo:"$Work\kernel-fixture-test.obj" /Fe:"$Work\kernel-fixture-test.exe"
+cl.exe /nologo /std:c11 /W4 /WX /O2 "$Source\kernel-fixture-test.c" /Fo:"$Work\kernel-fixture-test.obj" /Fe:"$Work\kernel-fixture-test.exe" /link advapi32.lib
 exit /b %ERRORLEVEL%
 "@ | Set-Content -LiteralPath $build -Encoding ascii
 & cmd.exe /d /c $build
@@ -126,6 +126,7 @@ try {
  if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 50/50'){throw 'Real kernel fixture test failed'}
  if((Read-FixtureShared (Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner access or contents changed'}
  if($result -notcontains 'BRC_WINDOWS_NATIVE_AGENT_PASS 6'){throw 'Real BRC integration failed'}
+ if($result -notcontains 'BRC_WINDOWS_RESTRICTED_WORKER_PASS 9/9' -or $result -notcontains 'BRC_WINDOWS_RESTRICTED_JOB_DRAIN_PASS'){throw 'Restricted worker launch or drain verification failed'}
  'BRC_WINDOWS_KERNEL_OWNER_UNAFFECTED'
 }finally{
  if($launcher -and !$launcher.HasExited){Stop-Process -Id $launcher.Id -Force; $launcher.WaitForExit()}

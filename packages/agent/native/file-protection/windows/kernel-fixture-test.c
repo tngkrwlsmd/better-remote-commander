@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <wchar.h>
 #include "file-identity.h"
+#include "worker-launch.h"
 static int count,fail;
 static void check(const char *name,BOOL ok){
  count++;if(!ok)fail++;printf("%s %s\n",ok?"PASS":"FAIL",name);
@@ -59,6 +60,81 @@ static BOOL start_child(const WCHAR *program,WCHAR *cmd,DWORD *exit_code){
  }
  ok=GetExitCodeProcess(pi.hProcess,exit_code);CloseHandle(pi.hProcess);return ok;
 }
+static int restricted_worker(WCHAR **argv){
+ HANDLE token=NULL;TOKEN_ELEVATION elevation={0};DWORD bytes=0;
+ SID_IDENTIFIER_AUTHORITY nt=SECURITY_NT_AUTHORITY;PSID admins=NULL;BOOL member=TRUE;
+ if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token))return 2;
+ BOOL queried=GetTokenInformation(token,TokenElevation,&elevation,sizeof(elevation),&bytes);CloseHandle(token);
+ check("restricted worker not elevated",queried&&!elevation.TokenIsElevated);
+ if(!AllocateAndInitializeSid(&nt,2,SECURITY_BUILTIN_DOMAIN_RID,DOMAIN_ALIAS_RID_ADMINS,0,0,0,0,0,0,&admins))return 2;
+ BOOL checked=CheckTokenMembership(NULL,admins,&member);FreeSid(admins);
+ check("administrator SID not enabled",checked&&!member);
+ check("supervisor environment not inherited",GetEnvironmentVariableW(L"BRC_FIXTURE_PRIVATE_ENV",NULL,0)==0&&GetLastError()==ERROR_ENVVAR_NOT_FOUND);
+ HANDLE file=(HANDLE)(ULONG_PTR)_wcstoui64(argv[3],NULL,16);
+ HANDLE section=(HANDLE)(ULONG_PTR)_wcstoui64(argv[4],NULL,16);
+ DWORD flags=0;
+ check("privileged file handle not inherited",!GetHandleInformation(file,&flags));
+ void *view=MapViewOfFile(section,FILE_MAP_READ,0,0,0);
+ check("preexisting protected mapping not inherited",view==NULL);
+ if(view)UnmapViewOfFile(view);
+ WCHAR p[32768];join(p,argv[2],L"private\\a.txt");
+ check("restricted worker protected open denied",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ join(p,argv[2],L"public\\a.txt");
+ HANDLE h=CreateFileW(p,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,0,NULL);
+ HANDLE map=h!=INVALID_HANDLE_VALUE?CreateFileMappingW(h,NULL,PAGE_READONLY,0,0,NULL):NULL;
+ view=map?MapViewOfFile(map,FILE_MAP_READ,0,0,0):NULL;
+ check("ordinary file memory mapping allowed",view!=NULL);
+ if(view)UnmapViewOfFile(view);
+ if(map)CloseHandle(map);if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);
+ BOOL in_job=FALSE;
+ check("worker admitted to managed job",IsProcessInJob(GetCurrentProcess(),NULL,&in_job)&&in_job);
+ WCHAR self[32768],cmd[32768];DWORD len=GetModuleFileNameW(NULL,self,32768);
+ STARTUPINFOW si={0};PROCESS_INFORMATION pi={0};si.cb=sizeof(si);
+ if(!len||len>=32768||swprintf_s(cmd,32768,L"\"%ls\" --linger",self)<0)return 2;
+ BOOL child=CreateProcessW(self,cmd,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi);
+ check("ordinary descendant launched in worker job",child);
+ if(child){CloseHandle(pi.hThread);CloseHandle(pi.hProcess);}
+ printf("BRC_WINDOWS_RESTRICTED_WORKER_%s %d/%d\n",fail?"FAIL":"PASS",count-fail,count);
+ return fail?1:0;
+}
+static int restricted_fixture(const WCHAR *self,const WCHAR *root){
+ // A trusted ordinary launcher holds an inheritable file and section. Neither
+ // is placed on the worker's explicit inherited-handle list.
+ WCHAR p[32768],cmd[32768],windir[32768],env[32768];
+ SECURITY_ATTRIBUTES sa={sizeof(sa),NULL,TRUE};
+ HANDLE pads[64]={0};
+ HANDLE file=INVALID_HANDLE_VALUE,section=NULL,input=INVALID_HANDLE_VALUE;
+ int rc=2;
+ for(unsigned i=0;i<64;i++){pads[i]=CreateEventW(&sa,TRUE,FALSE,NULL);if(!pads[i])goto done;}
+ join(p,root,L"private\\a.txt");
+ file=CreateFileW(p,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,&sa,OPEN_EXISTING,0,NULL);
+ if(file==INVALID_HANDLE_VALUE)goto done;
+ section=CreateFileMappingW(file,&sa,PAGE_READONLY,0,0,NULL);
+ if(!section)goto done;
+ input=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,0,NULL);
+ if(input==INVALID_HANDLE_VALUE)goto done;
+ DWORD len=GetWindowsDirectoryW(windir,32768);
+ if(!len||len>=32768)goto done;
+ int n=swprintf_s(env,32768,L"SystemRoot=%ls",windir);
+ if(n<0||n>=32766)goto done;
+ env[n+1]=0;
+ if(!SetEnvironmentVariableW(L"BRC_FIXTURE_PRIVATE_ENV",L"synthetic"))goto done;
+ if(swprintf_s(cmd,32768,L"\"%ls\" --restricted \"%ls\" %llx %llx",self,root,
+    (unsigned long long)(ULONG_PTR)file,(unsigned long long)(ULONG_PTR)section)<0)goto done;
+ DWORD code=2;BOOL drained=FALSE;
+ if(!brc_launch_restricted(self,cmd,env,root,input,GetStdHandle(STD_OUTPUT_HANDLE),GetStdHandle(STD_ERROR_HANDLE),&code,&drained)){
+  fprintf(stderr,"restricted worker launch error=%lu\n",GetLastError());goto done;
+ }
+ if(code||!drained){fprintf(stderr,"restricted worker exit=%lu descendant_drained=%d\n",code,drained);goto done;}
+ puts("BRC_WINDOWS_RESTRICTED_JOB_DRAIN_PASS");rc=0;
+done:
+ (void)SetEnvironmentVariableW(L"BRC_FIXTURE_PRIVATE_ENV",NULL);
+ if(input!=INVALID_HANDLE_VALUE)CloseHandle(input);
+ if(section)CloseHandle(section);
+ if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);
+ for(unsigned i=0;i<64;i++)if(pads[i])CloseHandle(pads[i]);
+ return rc;
+}
 static int launch_fixture(WCHAR **argv){
  const WCHAR *root=argv[2],*gate=argv[3],*ready=argv[4],*node=argv[5],*script=argv[6];
  WCHAR self[32768],p[32768],cmd[32768];
@@ -89,12 +165,15 @@ static int launch_fixture(WCHAR **argv){
  for(unsigned i=0;i<4;i++){CloseHandle(h[i]);h[i]=INVALID_HANDLE_VALUE;}
  if(swprintf_s(cmd,32768,L"\"%ls\" \"%ls\" \"%ls\"",node,script,root)<0)goto done;
  if(!start_child(node,cmd,&exit_code)||exit_code)goto done;
+ if(restricted_fixture(self,root))goto done;
  rc=0;
 done:
  for(unsigned i=0;i<4;i++)if(h[i]!=INVALID_HANDLE_VALUE)CloseHandle(h[i]);
  return rc;
 }
 int wmain(int argc,WCHAR **argv){
+ if(argc==2&&wcscmp(argv[1],L"--linger")==0){Sleep(300000);return 0;}
+ if(argc==5&&wcscmp(argv[1],L"--restricted")==0)return restricted_worker(argv);
  if(argc==7&&wcscmp(argv[1],L"--launch")==0)return launch_fixture(argv);
  if(argc==3&&wcscmp(argv[1],L"--id")==0){
   brc_windows_identity id={0};

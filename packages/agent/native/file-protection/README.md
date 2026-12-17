@@ -127,7 +127,14 @@ The fixture additionally checks non-paging read/write requests against actual
 opened objects, including synchronous and overlapped I/O on synthetic handles
 opened by the trusted launcher before admission. Newly created stream handles
 are distinguished from reopened existing files. Paging and inherited section
-objects are not claimed to be enforced by these callbacks.
+objects are not claimed to be enforced by these callbacks. A separate native
+worker launcher creates a restricted LUA token, uses an explicit handle list
+and environment, and assigns a suspended child to a kill-on-close job before
+resuming it. The kernel fixture exercises ordinary mapped-file access, denial
+of a protected open, non-inheritance of a protected file and section handle,
+and draining a live descendant. A restricted token is not a separate account;
+external handle duplication, service delegation and paging attribution still
+require stronger production isolation.
 A trusted
 launcher, protected callback lifetime, async/paging attribution and a race-safe
 pre-create resolver still need to be integrated.
