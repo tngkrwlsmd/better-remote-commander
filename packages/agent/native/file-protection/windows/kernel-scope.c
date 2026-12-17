@@ -21,13 +21,10 @@ static VOID ProcessNotify(PEPROCESS Process,HANDLE ProcessId,PPS_CREATE_NOTIFY_I
  if(!NT_SUCCESS(CreateInfo->CreationStatus))return;
  // The creator's process is authoritative even if a different inherited
  // parent was selected with a process-creation attribute.
- PEPROCESS creator=NULL;
- NTSTATUS status=PsLookupProcessByProcessId(CreateInfo->CreatingThreadId.UniqueProcess,&creator);
- if(!NT_SUCCESS(status)){
-  // Attribution failure cannot be treated as an ordinary child.
-  CreateInfo->CreationStatus=STATUS_ACCESS_DENIED;
-  return;
- }
+ // The notification runs in the creating thread's context. Obtain its
+ // owning process, not a user-supplied parent or an APC-attached process.
+ PEPROCESS creator=IoThreadToProcess(PsGetCurrentThread());
+ if(!creator)return;
  ObReferenceObject(Process);
  KeAcquireSpinLock(&ScopeLock,&irql);
  enum brc_process_role role=brc_process_child_role(&Table,creator);
@@ -38,7 +35,7 @@ static VOID ProcessNotify(PEPROCESS Process,HANDLE ProcessId,PPS_CREATE_NOTIFY_I
  }
  KeReleaseSpinLock(&ScopeLock,irql);
  if(!added)ObDereferenceObject(Process);
- ObDereferenceObject(creator);
+
 }
 NTSTATUS BrcStartScopeTracking(void){
  PAGED_CODE();

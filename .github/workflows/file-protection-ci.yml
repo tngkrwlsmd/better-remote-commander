@@ -111,7 +111,7 @@ jobs:
             $zip = [IO.Compression.ZipFile]::OpenRead($archive)
             try {
               foreach ($entry in $zip.Entries) {
-                if ($entry.FullName -notlike 'c/Include/10.0.26100.0/*' -or !$entry.Name) { continue }
+                if (($entry.FullName -notlike 'c/Include/10.0.26100.0/*' -and $entry.FullName -notlike 'c/Lib/10.0.26100.0/km/x64/*') -or !$entry.Name) { continue }
                 $dest = [IO.Path]::GetFullPath((Join-Path $tmp $entry.FullName))
                 if (!$dest.StartsWith(([IO.Path]::GetFullPath($tmp) + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid archive path' }
                 New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null
@@ -179,6 +179,12 @@ jobs:
             if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction) }
             if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
           }
+      - name: Actual kernel fixture interception on disposable Windows runner
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP 'native-file-protection'
+          $src = Join-Path $env:GITHUB_WORKSPACE 'packages/agent/native/file-protection/windows'
+          & "$src/test-kernel-fixture.ps1" -Work $tmp -Source $src
       - name: Remove ephemeral WDK files
         if: always()
         shell: pwsh
