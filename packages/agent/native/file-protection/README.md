@@ -42,8 +42,12 @@ with paired protected and ordinary files. These tests do not certify io_uring
 or arbitrary device-specific asynchronous I/O. This verifies the complete
 fixture data path, not a production policy activation controller. It rejects unsupported objects, mount boundaries, changed
 identities and capacity overflows; it indexes all existing regular descendants for restricted read/write/delete rights,
-including objects that acquire another hardlink after compilation. New descendant
-identities created after compilation still require dynamic tracking. The compiler
+including objects that acquire another hardlink after compilation. The experimental regular-file tracker checks actual link and rename operations
+against each active generation and retains monotonic identity rights for new
+aliases. The ancestry traversal uses a bounded BPF callback to limit verifier
+state growth. Directory moves and uncertain classification suspend the affected
+generation rather than denying ordinary owner mutations. This does not certify
+concurrent replacement, pre-existing mappings, inode reuse or all dynamic changes. The compiler
 also checks the actual Linux mount table before and after compilation and rejects
 nested or ancestor mount points, including same-device bind mounts; the isolated
 guest tests a real bind mount with a space in its name and normal compilation

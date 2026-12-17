@@ -27,8 +27,23 @@ struct brc_generation {
  uint64_t id;
  struct brc_plan_inode *inodes;
  struct brc_plan_name *names;
- unsigned ni,nn,inserted_i,inserted_n;
+ unsigned ni,nn,inserted_i,inserted_n,seeded;
 };
+/* reserved=0 is the exact compiled manifest; reserved=0x100|right is
+ * an observed sticky file identity/right; reserved=2 is the preallocated generation health
+ * word. The worker fails closed when that word is missing or nonzero. */
+static inline struct object_key generation_health_key(uint64_t id){
+ return (struct object_key){.scope=id,.reserved=2};
+}
+static inline int generation_seed(int rules,uint64_t id){
+ struct object_key key=generation_health_key(id);uint32_t healthy=0;
+ return bpf_map_update_elem(rules,&key,&healthy,1);
+}
+static inline int generation_healthy(int rules,uint64_t id){
+ struct object_key key=generation_health_key(id);uint32_t flags=0;
+ if(bpf_map_lookup_elem(rules,&key,&flags)||flags){errno=ESTALE;return -1;}
+ return 0;
+}
 static void generation_free(struct brc_generation *p){
  free(p->inodes);free(p->names);memset(p,0,sizeof(*p));
 }
@@ -82,11 +97,17 @@ static int generation_remove(struct brc_generation *p,int rules,int names){
   if(bpf_map_delete_elem(rules,&p->inodes[i].key)&&errno!=ENOENT&&!first)first=errno;
  for(unsigned i=0;i<p->inserted_n;i++)
   if(bpf_map_delete_elem(names,&p->names[i].key)&&errno!=ENOENT&&!first)first=errno;
+ if(p->seeded){
+  struct object_key key=generation_health_key(p->id);
+  if(bpf_map_delete_elem(rules,&key)&&errno!=ENOENT&&!first)first=errno;
+ }
  if(first){errno=first;return -1;}
- p->inserted_i=p->inserted_n=0;return 0;
+ p->inserted_i=p->inserted_n=p->seeded=0;return 0;
 }
 static int generation_stage(struct brc_generation *p,int rules,int names){
- if(!p||!p->id||p->inserted_i||p->inserted_n){errno=EINVAL;return -1;}
+ if(!p||!p->id||p->inserted_i||p->inserted_n||p->seeded){errno=EINVAL;return -1;}
+ if(generation_seed(rules,p->id))return -1;
+ p->seeded=1;
  for(unsigned i=0;i<p->ni;i++){
   if(bpf_map_update_elem(rules,&p->inodes[i].key,&p->inodes[i].mask,1))goto failed;
   p->inserted_i++;
@@ -107,7 +128,7 @@ failed:{
  * run concurrently with this call. A failed publish keeps the previous
  * pointer and candidate cleanup remains the caller's responsibility. */
 static int generation_publish(int scopes,int dir,uint64_t expected,const struct brc_generation *p){
- if(!p||!p->id||p->id==UINT64_MAX||p->id==expected||p->inserted_i!=p->ni||p->inserted_n!=p->nn){errno=EINVAL;return -1;}
+ if(!p||!p->id||p->id==UINT64_MAX||p->id==expected||!p->seeded||p->inserted_i!=p->ni||p->inserted_n!=p->nn){errno=EINVAL;return -1;}
  struct stat st;if(fstat(dir,&st)||!S_ISDIR(st.st_mode)){errno=EINVAL;return -1;}
  uint64_t scope=st.st_ino,actual=0;
  int populated=scope_populated(dir);
