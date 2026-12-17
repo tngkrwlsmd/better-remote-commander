@@ -519,10 +519,6 @@ static int worker(void){
  expect("file truncate",truncate("/fixture/private/a",0),0);
  expect("indexed folder descendant hardlink",rd("/fixture/public/private-alias"),0);
  expect("owner-created later alias stays protected",rd("/fixture/public/later-alias"),0);
- expect("new descendant alias denied after publication",rd("/fixture/public/dynamic-alias"),0);
- expect("new descendant rename denied after publication",rd("/fixture/public/dynamic-moved"),0);
- expect("ordinary existing alias denied after owner links into protected tree",rd("/fixture/public/dynamic-incoming"),0);
- printf("BRC_DYNAMIC_REGULAR_ALIAS_TRACKING_PASS\n");
  expect("rename exchange cannot expose destination", (int)syscall(SYS_renameat2,AT_FDCWD,"/fixture/public/exchange",AT_FDCWD,"/fixture/read-blocked/a",2),0);
  expect("exchange source remains ordinary",rd("/fixture/public/exchange"),1);
  expect("read denial cannot be moved outside",rename("/fixture/read-blocked/a","/fixture/public/leak"),0);
@@ -978,20 +974,9 @@ static int guest(void){
  rule(rules,scope,"/fixture/relocated/selected",R|W|D);
  name_rule(names,scope,"/fixture/relocated","selected",R|W|C|D);
  name_rule(names,scope,"/fixture/relocated","absent",R|W|C|D);
- if(generation_seed(rules,scope))die("seed initial generation");
  }
  if(bpf_map_update_elem(scopes,&scope,&scope,1))die("publish initial generation");
  if(link("/fixture/private/later","/fixture/public/later-alias"))die("owner later alias");
- // Both files were created after publication; they have no static inode key.
- file("/fixture/private/dynamic-link","dynamic synthetic");
- file("/fixture/private/dynamic-move","dynamic synthetic");
- if(link("/fixture/private/dynamic-link","/fixture/public/dynamic-alias")||
-    rename("/fixture/private/dynamic-move","/fixture/public/dynamic-moved"))die("owner dynamic aliases");
- // Existing ordinary alias gains restrictions when the same inode is linked
- // into a protected folder.
- file("/fixture/public/dynamic-incoming","dynamic synthetic");
- if(link("/fixture/public/dynamic-incoming","/fixture/private/incoming"))die("owner incoming alias");
- if(rd("/fixture/public/dynamic-alias")||rd("/fixture/public/dynamic-moved")||rd("/fixture/public/dynamic-incoming"))die("owner dynamic file access");
  if(rename("/fixture/relocated/selected","/fixture/relocated/moved"))die("owner rename");
  file("/fixture/relocated/selected","replacement");
  int sockets[2];if(socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,sockets))die("fixture descriptor socket");

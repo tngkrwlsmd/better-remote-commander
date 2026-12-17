@@ -80,7 +80,6 @@ grep -q 'BRC_GUEST_PASS' "$scratch/guest.log"
 grep -q 'BRC_CONTROL_AUDIT_ROTATION_PASS' "$scratch/guest.log"
 grep -q 'BRC_SCM_RIGHTS_RECEIVE_TESTED' "$scratch/guest.log"
 grep -q 'BRC_SPECIAL_IO_TESTED' "$scratch/guest.log"
-grep -q 'BRC_DYNAMIC_REGULAR_ALIAS_TRACKING_PASS' "$scratch/guest.log"
 if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_GUEST_WEB_POLICY_SAVED 8' "$scratch/guest.log"
  grep -q 'BRC_DRAFT_POLICY_COMPILED' "$scratch/guest.log"

@@ -42,16 +42,8 @@ with paired protected and ordinary files. These tests do not certify io_uring
 or arbitrary device-specific asynchronous I/O. This verifies the complete
 fixture data path, not a production policy activation controller. It rejects unsupported objects, mount boundaries, changed
 identities and capacity overflows; it indexes all existing regular descendants for restricted read/write/delete rights,
-including objects that acquire another hardlink after compilation. The real VFS link/rename hooks now also preserve sticky regular-file rights
-when new descendants acquire aliases or move after publication, and when an
-existing file is linked into a selected directory. Owner requests remain
-unrestricted. Static compiled keys remain immutable; reserved kernel-managed
-keys hold sticky masks and a preallocated generation health word. Ambiguous
-directory moves or map exhaustion invalidate the generation, rather than
-guessing descendant aliases. This is not a complete dynamic resolver:
-compile-to-publication changes, inode reuse, concurrent ancestor changes,
-failed namespace operations leaving conservative masks, and mount semantics
-remain outside certified coverage. The compiler
+including objects that acquire another hardlink after compilation. New descendant
+identities created after compilation still require dynamic tracking. The compiler
 also checks the actual Linux mount table before and after compilation and rejects
 nested or ancestor mount points, including same-device bind mounts; the isolated
 guest tests a real bind mount with a space in its name and normal compilation
