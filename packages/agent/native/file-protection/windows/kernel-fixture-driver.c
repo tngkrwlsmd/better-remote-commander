@@ -86,11 +86,15 @@ static FLT_PREOP_CALLBACK_STATUS deny(PFLT_CALLBACK_DATA data){
 }
 static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATED_OBJECTS objects,PVOID *context){
  UNREFERENCED_PARAMETER(objects);UNREFERENCED_PARAMETER(context);
- if(BrcGetRequestScope(data)!=BrcRequestWorker)return FLT_PREOP_SUCCESS_NO_CALLBACK;
+ BRC_REQUEST_SCOPE scope=BrcGetRequestScope(data);
+ if(scope==BrcRequestOrdinary)return FLT_PREOP_SUCCESS_NO_CALLBACK;
+ // An unknown requestor is not equivalent to an ordinary process. Fail closed
+ // until the trusted scope tracker can classify it.
+ if(scope!=BrcRequestWorker)return deny(data);
  // Fixture only: inspect actual normalized file name in the create request.
  PFLT_FILE_NAME_INFORMATION info=NULL;
  NTSTATUS s=FltGetFileNameInformation(data,FLT_FILE_NAME_NORMALIZED|FLT_FILE_NAME_QUERY_DEFAULT,&info);
- if(!NT_SUCCESS(s))return FLT_PREOP_SUCCESS_NO_CALLBACK;
+ if(!NT_SUCCESS(s))return deny(data);
  ULONG mask=0;int directory=0;
  for(ULONG i=0;i<RuleCount;i++){
   struct native_rule *r=&Rules[i];
