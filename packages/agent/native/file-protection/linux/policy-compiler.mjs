@@ -91,3 +91,36 @@ export async function compileDraft(snapshot){
  }
  return {text:lines.join('\n')+'\n',inodes:inodes.size,names:names.size};
 }
+
+/** Trusted, quiescent namespace refresh. Caller must keep workers and all
+ * namespace writers stopped during compile + activation. This is not live
+ * event tracking. Missing prior identities require explicit resolution. */
+export async function compileRefresh(snapshot,previousSnapshot,previous){
+ if(!snapshot||!previousSnapshot||snapshot.revision!==previousSnapshot.revision||
+    JSON.stringify(snapshot.rules)!==JSON.stringify(previousSnapshot.rules))fail('refresh requires the same draft');
+ if(!previous||typeof previous.text!=='string'||previous.text.length>8*1024*1024)fail('invalid previous plan');
+ const fresh=await compileDraft(snapshot);
+ const entries=text=>{
+  const m=new Map();
+  if(!text.endsWith('\n'))fail('invalid plan');
+  for(const row of text.trim().split('\n')){
+   if(!row)continue;
+   const a=row.split(' ');
+   if(a.length!==4&&a.length!==5)fail('invalid plan record');
+   const mask=Number(a[3]);
+   if(!Number.isInteger(mask)||mask<1||mask>63)fail('invalid plan mask');
+   const key=a.slice(0,3).join(' ')+(a[0]==='N'?' '+a[4]:'');
+   if(m.has(key)||m.size>=LIMIT*2)fail('invalid plan capacity');
+   m.set(key,mask);
+  }
+  return m;
+ };
+ const old=entries(previous.text),next=entries(fresh.text);
+ if(old.size!==previous.inodes+previous.names||next.size!==fresh.inodes+fresh.names)fail('invalid plan count');
+ for(const [key,mask] of old)if(((next.get(key)||0)&mask)!==mask)fail('previous protected identity or name disappeared; resolve before resuming');
+ // Recompile a second time to detect observed namespace changes. This is
+ // a consistency check only; it cannot make an active namespace quiescent.
+ const verified=await compileDraft(snapshot);
+ if(verified.text!==fresh.text)fail('namespace changed during refresh');
+ return fresh;
+}

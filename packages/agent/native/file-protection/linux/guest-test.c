@@ -136,18 +136,22 @@ static int run_external(const char *program,const char *arg1,const char *arg2){
 /* A deliberately saturated ring must not relax protection. No host access:
  * this process is gated into the disposable guest's synthetic cgroup. */
 static void audit_worker(int dir,int loops,int unverified){
- int gate[2];if(pipe(gate))die("audit gate");
+ int *gate=mmap(NULL,sizeof(int),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+ if(gate==MAP_FAILED)die("audit gate");
+ *gate=0;
  pid_t p=fork();if(p<0)die("audit fork");
  if(!p){
-  close(gate[1]);char x;if(read(gate[0],&x,1)!=1)_exit(90);
-  close(gate[0]);drop_worker_privileges();
+  const struct timespec delay={.tv_nsec=1000000};
+  int ready=0;for(int i=0;i<5000;i++){if(__atomic_load_n(gate,__ATOMIC_ACQUIRE)){ready=1;break;}nanosleep(&delay,NULL);}
+  if(!ready)_exit(90);
+  munmap(gate,sizeof(int));drop_worker_privileges();
   for(int i=0;i<loops;i++)if(rd("/fixture/private/a")==0||errno!=EACCES)_exit(91);
   if(!unverified&&rd("/fixture/public/a"))_exit(92);
   _exit(0);
  }
- close(gate[0]);if(scope_admit(dir,p))die("audit admit");
- if(write(gate[1],"1",1)!=1)die("audit release");
- close(gate[1]);int status;if(waitpid(p,&status,0)<0||!WIFEXITED(status)||WEXITSTATUS(status))die("audit worker failed");
+ if(scope_admit(dir,p))die("audit admit");
+ __atomic_store_n(gate,1,__ATOMIC_RELEASE);munmap(gate,sizeof(int));
+ int status;if(waitpid(p,&status,0)<0||!WIFEXITED(status)||WEXITSTATUS(status))die("audit worker failed");
 }
 static void audit_snapshot(const uint64_t *counts,const struct audit_probe *probe){
  make_dir("/data");make_dir("/data/file-access-audit");
@@ -506,6 +510,39 @@ static void controller_tests(int scopes,int rules,int names){
  if(rmdir("/control/transaction")||rmdir("/sys/fs/cgroup/brc-controller"))die("controller directories cleanup");
  printf("BRC_SERIALIZED_CONTROLLER_CRASH_RECOVERY_COMPLETE\n");
 }
+static int refresh_test_worker(void){
+ int a=rd("/fixture/dynamic/old"),ae=errno;
+ int b=rd("/fixture/dynamic/renamed"),be=errno;
+ int c=rd("/fixture/public/dynamic-alias"),ce=errno;
+ return a<0&&ae==EACCES&&b<0&&be==EACCES&&c<0&&ce==EACCES&&rd("/fixture/public/a")==0?0:1;
+}
+static void refresh_tests(int scopes,int rules,int names){
+ if(access("/brc-refresh-b.plan",F_OK))return;
+ make_dir("/sys/fs/cgroup/brc-refresh");make_dir("/control/refresh");
+ if(chmod("/control/refresh",0700))die("refresh control mode");
+ int dir=open("/sys/fs/cgroup/brc-refresh",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+ int state=open("/control/refresh",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+ if(dir<0||state<0)die("refresh directory");
+ struct brc_controller c;struct brc_generation a={0},b={0};
+ uint64_t ga=0x6000000000000001ull,gb=0x6000000000000002ull;
+ if(controller_open(&c,state,dir,scopes,rules,names)||
+    generation_read("/brc-refresh-a.plan",ga,&a)||generation_read("/brc-refresh-b.plan",gb,&b))die("refresh plans");
+ if(controller_prepare(&c,&a)||controller_publish(&c,&a)||controller_recover(&c))die("refresh initial policy");
+ if(controller_prepare(&c,&b)||controller_publish(&c,&b)||controller_recover(&c))die("refresh new policy");
+ char *args[]={"/init","--refresh-test",NULL};
+ char *env[]={"PATH=/usr/bin:/bin","HOME=/fixture/public","LC_ALL=C",NULL};
+ int in=open("/dev/null",O_RDONLY|O_CLOEXEC);if(in<0)die("refresh input");
+ struct brc_worker_spec spec={"/init","/fixture/public",args,env,WORKER_UID,WORKER_GID,in,1,2};
+ pid_t child;int status;
+ if(worker_launch(&c,gb,&spec,&child)||waitpid(child,&status,0)<0||!WIFEXITED(status)||WEXITSTATUS(status))die("refresh actual worker");
+ expect("refresh leaves direct owner access unchanged",rd("/fixture/public/dynamic-alias"),1);
+ if(scope_drain(dir)||bpf_map_delete_elem(scopes,&c.scope)||controller_remove(&c,gb))die("refresh cleanup");
+ generation_free(&a);generation_free(&b);controller_close(&c);close(in);
+ if(unlinkat(state,"state",0)||unlinkat(state,"lock",0))die("refresh state cleanup");
+ close(state);close(dir);
+ if(rmdir("/control/refresh")||rmdir("/sys/fs/cgroup/brc-refresh"))die("refresh directories cleanup");
+ printf("BRC_QUIESCENT_REFRESH_KERNEL_PASS\n");
+}
 static uint64_t monotonic_ns(void){
  struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))die("monotonic clock");
  return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;
@@ -582,7 +619,7 @@ static int guest(void){
  if(mount("none","/sys/fs/cgroup","cgroup2",0,NULL)&&errno!=EBUSY)die("mount cgroup2");
  make_dir("/sys/fs/cgroup/brc-fixture");
  struct stat cg;if(stat("/sys/fs/cgroup/brc-fixture",&cg))die("scope stat");uint64_t scope=cg.st_ino;
- make_dir("/fixture");const char *dirs[]={"public","private","individual","backup","no-create","readonly","relocated","read-blocked","revoke","swap"};
+ make_dir("/fixture");const char *dirs[]={"public","private","individual","backup","no-create","readonly","relocated","read-blocked","revoke","swap","dynamic"};
  for(unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);i++){char p[128];snprintf(p,sizeof(p),"/fixture/%s",dirs[i]);make_dir(p);}
  file("/fixture/public/a","public");file("/fixture/private/a","private");
  file("/fixture/private/later","protected");file("/fixture/public/exchange","ordinary");
@@ -590,6 +627,7 @@ static int guest(void){
  file("/fixture/backup/old","backup");file("/fixture/no-create/old","old");file("/fixture/readonly/a","r");
  file("/fixture/revoke/a","revocable");
  file("/fixture/swap/one","one");file("/fixture/swap/two","two");
+ file("/fixture/dynamic/old","old");
  file("/fixture/relocated/selected","selected");file("/fixture/read-blocked/a","restricted read");
  if(link("/fixture/individual/keep","/fixture/public/alias")||link("/fixture/private/a","/fixture/public/private-alias")||symlink("/fixture/private/a","/fixture/public/symlink"))die("links");
  make_dir("/control");if(chmod("/control",0700))die("controller directory mode");
@@ -679,6 +717,7 @@ static int guest(void){
  lifecycle_tests(rules,scope,scope_dir);
  generation_tests(scopes,rules,names);
  controller_tests(scopes,rules,names);
+ refresh_tests(scopes,rules,names);
  benchmark(scope_dir);
  // Persist the kernel references in a root-only guest bpffs. Closing every
  // controller descriptor must not detach the policy from live/restarted tasks.
@@ -725,6 +764,7 @@ int main(int argc,char **argv){
  if(argc==2&&!strcmp(argv[1],"--descendant")){int r=rd("/fixture/private/a");return (r<0&&(errno==EACCES||errno==EPERM))?0:1;}
  if(argc==2&&!strcmp(argv[1],"--worker"))return worker();
  if(argc==2&&!strcmp(argv[1],"--launch-test"))return launcher_test_worker();
+ if(argc==2&&!strcmp(argv[1],"--refresh-test"))return refresh_test_worker();
  if(getpid()!=1){fprintf(stderr,"Guest only\n");return 2;}
  int r=guest();printf("BRC_GUEST_EXIT %d\n",r);sync();reboot(RB_POWER_OFF);return r;
 }

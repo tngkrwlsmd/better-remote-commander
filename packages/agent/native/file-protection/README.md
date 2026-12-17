@@ -163,3 +163,5 @@ tests the counters, real denied object identity and absence of unscoped owner
 records. A persistent production consumer and UI are not implemented.
 
 The guest additionally tests ring saturation and an unverified scope, accounts for lost decisions without relaxing enforcement, writes one bounded atomic snapshot from actual kernel records, and opens the authenticated administrator page to verify display. The snapshot is explicitly marked as a fixture; no production collector or active-protection status is inferred from it.
+
+The same-draft refresh compiler checks the previous immutable plan against a fresh compilation, rejects disappearing protected identities or names and observed namespace changes, and tests newly created and renamed descendants with hardlink aliases after a quiescent policy transition using the trusted native launcher. This is a controlled refresh; continuous owner/worker namespace tracking and inode reuse protection remain required.
