@@ -74,6 +74,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_GENERATION_PLANS_COMPILED' "$scratch/guest.log"
  grep -q 'BRC_ATOMIC_GENERATION_REPLACEMENT_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_SERIALIZED_CONTROLLER_CRASH_RECOVERY_COMPLETE' "$scratch/guest.log"
+ grep -q 'BRC_EXACT_POLICY_MANIFEST_VERIFIED' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_WORKER_LAUNCH_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_QUIESCENT_REFRESH_PLANS_COMPILED' "$scratch/guest.log"
  grep -q 'BRC_QUIESCENT_REFRESH_KERNEL_PASS' "$scratch/guest.log"

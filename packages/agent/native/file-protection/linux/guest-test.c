@@ -494,6 +494,20 @@ static void controller_tests(int scopes,int rules,int names){
  expect("recovery rejects incomplete committed generation",controller_recover(&c)<0&&errno==ESTALE?0:-1,1);
  expect("incomplete committed generation refuses admission",controller_worker(&c,g4,0)<0?0:-1,1);
  if(bpf_map_update_elem(rules,&b.inodes[0].key,&b.inodes[0].mask,1)||controller_recover(&c))die("restore fixture map");
+ // Same number of map entries is not enough: mutate a mask and replace a key.
+ uint32_t altered=b.inodes[0].mask^R;
+ if(bpf_map_update_elem(rules,&b.inodes[0].key,&altered,2))die("inject changed mask");
+ expect("same-count mask tampering refuses recovery",controller_recover(&c)<0&&errno==ESTALE?0:-1,1);
+ expect("same-count mask tampering refuses admission",controller_worker(&c,g4,0)<0?0:-1,1);
+ if(bpf_map_update_elem(rules,&b.inodes[0].key,&b.inodes[0].mask,2)||controller_recover(&c))die("restore changed mask");
+ struct object_key wrong=b.inodes[0].key;wrong.ino=UINT64_MAX-1;
+ if(bpf_map_delete_elem(rules,&b.inodes[0].key)||bpf_map_update_elem(rules,&wrong,&b.inodes[0].mask,1))die("substitute key");
+ expect("same-count key substitution refuses admission",controller_worker(&c,g4,0)<0?0:-1,1);
+ if(bpf_map_delete_elem(rules,&wrong)||bpf_map_update_elem(rules,&b.inodes[0].key,&b.inodes[0].mask,1)||controller_recover(&c))die("restore substituted key");
+ char manifest[40];if(controller_manifest_name(g4,manifest)||renameat(state,manifest,state,"manifest.valid"))die("save manifest");
+ expect("missing exact manifest refuses admission",controller_worker(&c,g4,0)<0?0:-1,1);
+ if(renameat(state,"manifest.valid",state,manifest)||controller_recover(&c))die("restore manifest");
+ printf("BRC_EXACT_POLICY_MANIFEST_VERIFIED\n");
  // Invalid durable record fails closed.
  if(renameat(state,"state",state,"state.valid"))die("save state");
  int fd=openat(state,"state",O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);

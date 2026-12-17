@@ -65,7 +65,12 @@ active generation against the intent after controller process death. CI tests
 partial staging, fully staged but unpublished policy, and published-but-not-
 committed recovery using real kernel maps. This assumes exclusive trusted map
 ownership and does not yet establish boot recovery, an always-on service or a
-privileged-operation broker.
+privileged-operation broker. The controller persists an exact ordered manifest
+of all expected inode/name keys and deny masks before staging. Recovery and
+admission compare actual kernel entries, not just counts. Missing manifests,
+changed masks and substituted keys reject admission; an admission integrity
+failure drains the managed scope. The fixture tests these fault cases against
+real BPF maps. This does not authenticate state against a compromised root.
 The reusable native worker launcher admits a gated child under the controller
 lock, closes inherited descriptors except explicit stdio, clears capabilities,
 drops to a dedicated UID/GID with no-new-privileges, and execs a trusted entry
@@ -122,7 +127,14 @@ The fixture additionally checks non-paging read/write requests against actual
 opened objects, including synchronous and overlapped I/O on synthetic handles
 opened by the trusted launcher before admission. Newly created stream handles
 are distinguished from reopened existing files. Paging and inherited section
-objects are not claimed to be enforced by these callbacks.
+objects are not claimed to be enforced by these callbacks. A separate native
+worker launcher creates a restricted LUA token, uses an explicit handle list
+and environment, and assigns a suspended child to a kill-on-close job before
+resuming it. The kernel fixture exercises ordinary mapped-file access, denial
+of a protected open, non-inheritance of a protected file and section handle,
+and draining a live descendant. A restricted token is not a separate account;
+external handle duplication, service delegation and paging attribution still
+require stronger production isolation.
 A trusted
 launcher, protected callback lifetime, async/paging attribution and a race-safe
 pre-create resolver still need to be integrated.
