@@ -48,7 +48,7 @@ extern int bpf_obj_get(const char *);
 #define D 8u
 #define FOLDER 16u
 #define ANCESTOR 32u
-#include "policy-generation.h"
+#include "policy-controller.h"
 static int failures,tests;
 #define WORKER_UID 10001
 #define WORKER_GID 10001
@@ -316,6 +316,104 @@ static void generation_tests(int scopes,int rules,int names){
  if(rmdir("/sys/fs/cgroup/brc-swap"))die("remove swap scope");
  printf("BRC_ATOMIC_GENERATION_REPLACEMENT_COMPLETE\n");
 }
+/* Real kernel maps, process death at transaction boundaries, serialized
+ * admission, and live old worker draining. All files are guest-local. */
+static int controller_worker(struct brc_controller *ctl,uint64_t gen,int first_denied){
+ int gate[2];if(pipe(gate))die("controller gate");
+ pid_t p=fork();if(p<0)die("controller fork");
+ if(!p){
+  close(gate[1]);close(ctl->lock);char x;
+  if(read(gate[0],&x,1)!=1)_exit(90);
+  close(gate[0]);drop_worker_privileges();
+  int a=rd("/fixture/swap/one"),ae=errno;
+  int b=rd("/fixture/swap/two"),be=errno;
+  _exit(first_denied?!(a<0&&ae==EACCES&&b==0):!(a==0&&b<0&&be==EACCES));
+ }
+ close(gate[0]);int admitted=controller_admit(ctl,gen,p);
+ if(!admitted&&write(gate[1],"1",1)!=1)die("controller release");
+ close(gate[1]);int s;if(waitpid(p,&s,0)<0)die("controller wait");
+ return !admitted&&WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1;
+}
+static void controller_crash(int state,int dir,int scopes,int rules,int names,uint64_t gen,int publish,int partial){
+ pid_t p=fork();if(p<0)die("controller crash fork");
+ if(!p){
+  struct brc_controller c;
+  struct brc_generation plan={0};
+  if(controller_open(&c,state,dir,scopes,rules,names)||
+     generation_read("/brc-generation-b.plan",gen,&plan))_exit(70);
+  if(partial){
+   struct brc_intent s;
+   if(controller_read(&c,&s))_exit(71);
+   s.next=gen;s.next_i=plan.ni;s.next_n=plan.nn;
+   if(controller_write(&c,&s)||bpf_map_update_elem(rules,&plan.inodes[0].key,&plan.inodes[0].mask,1))_exit(72);
+  }else{
+   if(controller_prepare(&c,&plan))_exit(73);
+   if(publish&&controller_publish(&c,&plan))_exit(74);
+  }
+  // Simulate abrupt controller exit, not a graceful rollback.
+  _exit(75);
+ }
+ int s;if(waitpid(p,&s,0)<0||!WIFEXITED(s)||WEXITSTATUS(s)!=75)die("controller crash injection");
+}
+static void controller_tests(int scopes,int rules,int names){
+ if(access("/brc-generation-a.plan",F_OK))return;
+ make_dir("/sys/fs/cgroup/brc-controller");
+ make_dir("/control/transaction");if(chmod("/control/transaction",0700))die("controller state permissions");
+ int dir=open("/sys/fs/cgroup/brc-controller",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+ int state=open("/control/transaction",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+ if(dir<0||state<0)die("controller directories");
+ struct brc_controller c,other;struct brc_generation a={0};
+ uint64_t g1=0x5000000000000001ull,g2=0x5000000000000002ull,g3=0x5000000000000003ull,g4=0x5000000000000004ull;
+ if(controller_open(&c,state,dir,scopes,rules,names))die("controller lock");
+ expect("second controller cannot acquire lock",controller_open(&other,state,dir,scopes,rules,names)<0&&errno==EWOULDBLOCK?0:-1,1);
+ expect("initial state cannot admit unprotected work",controller_worker(&c,g1,1)<0?0:-1,1);
+ if(generation_read("/brc-generation-a.plan",g1,&a)||controller_prepare(&c,&a))die("controller first prepare");
+ expect("pending transaction cannot admit worker",controller_worker(&c,g1,1)<0?0:-1,1);
+ if(controller_publish(&c,&a)||controller_recover(&c))die("controller first commit");
+ expect("committed controller policy enforced",controller_worker(&c,g1,1),1);
+ controller_close(&c);
+ controller_crash(state,dir,scopes,rules,names,g2,0,1);
+ if(controller_open(&c,state,dir,scopes,rules,names))die("controller reopen partial");
+ expect("partial stage blocks admission until recovery",controller_worker(&c,g1,1)<0?0:-1,1);
+ if(controller_recover(&c))die("recover partial stage");
+ expect("partial stage removed",controller_verify(&c,g2,0,0),1);
+ expect("previous policy survives partial stage crash",controller_worker(&c,g1,1),1);
+ controller_close(&c);
+ controller_crash(state,dir,scopes,rules,names,g3,0,0);
+ if(controller_open(&c,state,dir,scopes,rules,names)||controller_recover(&c))die("recover staged generation");
+ expect("fully staged unused candidate removed",controller_verify(&c,g3,0,0),1);
+ expect("previous policy survives staged crash",controller_worker(&c,g1,1),1);
+ // Keep a real mapped worker alive before the next update.
+ pid_t live=launch_mapping_worker(dir);controller_close(&c);
+ controller_crash(state,dir,scopes,rules,names,g4,1,0);
+ int s;if(waitpid(live,&s,0)<0||!WIFSIGNALED(s)||WTERMSIG(s)!=SIGKILL)die("controller drain mapping");
+ if(controller_open(&c,state,dir,scopes,rules,names))die("recover published generation");
+ expect("published but uncommitted state blocks admission",controller_worker(&c,g4,0)<0?0:-1,1);
+ if(controller_recover(&c))die("recover published generation");
+ expect("published policy survives controller death",controller_worker(&c,g4,0),1);
+ expect("old generation removed after recovery",controller_verify(&c,g1,0,0),1);
+ expect("recovery idempotent",controller_recover(&c),1);
+ expect("stale expected generation cannot admit",controller_worker(&c,g1,1)<0?0:-1,1);
+ // A missing committed map record must prevent recovery and admission.
+ struct brc_generation b={0};if(generation_read("/brc-generation-b.plan",g4,&b))die("load committed plan");
+ if(bpf_map_delete_elem(rules,&b.inodes[0].key))die("inject missing map entry");
+ expect("recovery rejects incomplete committed generation",controller_recover(&c)<0&&errno==ESTALE?0:-1,1);
+ if(bpf_map_update_elem(rules,&b.inodes[0].key,&b.inodes[0].mask,1)||controller_recover(&c))die("restore fixture map");
+ // Invalid durable record fails closed.
+ if(renameat(state,"state",state,"state.valid"))die("save state");
+ int fd=openat(state,"state",O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+ if(fd<0||write(fd,"bad",3)!=3||close(fd))die("corrupt state fixture");
+ expect("corrupt state refuses admission",controller_worker(&c,g4,0)<0?0:-1,1);
+ expect("corrupt state refuses recovery",controller_recover(&c)<0&&errno==EINVAL?0:-1,1);
+ if(renameat(state,"state.valid",state,"state")||controller_recover(&c))die("restore valid state");
+ expect("restored committed state retains protection",controller_worker(&c,g4,0),1);
+ if(scope_drain(dir)||bpf_map_delete_elem(scopes,&c.scope)||controller_remove(&c,g4))die("controller cleanup");
+ generation_free(&a);generation_free(&b);controller_close(&c);
+ if(unlinkat(state,"state",0)||unlinkat(state,"lock",0))die("controller state cleanup");
+ close(state);close(dir);
+ if(rmdir("/control/transaction")||rmdir("/sys/fs/cgroup/brc-controller"))die("controller directories cleanup");
+ printf("BRC_SERIALIZED_CONTROLLER_CRASH_RECOVERY_COMPLETE\n");
+}
 static uint64_t monotonic_ns(void){
  struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))die("monotonic clock");
  return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;
@@ -458,6 +556,7 @@ static int guest(void){
  if(scope_dir<0)die("scope directory");
  lifecycle_tests(rules,scope,scope_dir);
  generation_tests(scopes,rules,names);
+ controller_tests(scopes,rules,names);
  benchmark(scope_dir);
  // Persist the kernel references in a root-only guest bpffs. Closing every
  // controller descriptor must not detach the policy from live/restarted tasks.
