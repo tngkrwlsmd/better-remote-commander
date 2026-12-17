@@ -67,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="/usr/bin:$PATH"
-          BRC_TEST_AGENT_ROOT="$GITHUB_WORKSPACE" sh packages/agent/native/file-protection/linux/test-guest.sh
+          BRC_GUEST_TIMEOUT=360 BRC_TEST_AGENT_ROOT="$GITHUB_WORKSPACE" sh packages/agent/native/file-protection/linux/test-guest.sh
       - name: Clean guest dependencies
         if: always()
         shell: bash

@@ -15,6 +15,7 @@ mkdir -p "$root"
 clang -target bpf -O2 -g -Wall -Werror -c "$here/protection.bpf.c" -o "$root/protection.bpf.o"
 cc -O2 -Wall -Wextra -Werror "$here/guest-test.c" "$libbpf" -lelf -lz -o "$root/init"
 cc -O2 -Wall -Wextra -Werror "$here/controller-cli.c" "$libbpf" -lelf -lz -o "$root/brc-controller"
+cc -O2 -Wall -Wextra -Werror "$here/protection-broker.c" -o "$root/brc-broker"
 copy_libs(){
  ldd "$1" | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' |
  while IFS= read -r p; do mkdir -p "$root$(dirname "$p")"; cp -L "$p" "$root$p"; done
@@ -39,6 +40,7 @@ fi
  done
 copy_libs "$root/init"
 copy_libs "$root/brc-controller"
+copy_libs "$root/brc-broker"
 mem=768
 if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  repo=$(CDPATH= cd -- "$BRC_TEST_AGENT_ROOT" && pwd)
@@ -52,6 +54,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  cp "$here/launch-agent-test.mjs" "$root/brc-launch-agent-test.mjs"
  cp "$here/live-control-test.mjs" "$root/brc-live-control-test.mjs"
  cp "$here/worker-rpc.mjs" "$root/brc-worker-rpc.mjs"
+ cp "$here/broker-client-test.mjs" "$root/brc-broker-client-test.mjs"
  cp "$here/policy-plan.mjs" "$root/brc-policy-plan.mjs"
  cp "$here/policy-compiler.mjs" "$root/brc-policy-compiler.mjs"
  cp "$here/mount-boundaries.mjs" "$root/mount-boundaries.mjs"
@@ -89,6 +92,8 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_CONTINUOUS_HEALTH_SUPERVISION_PASS' "$scratch/guest.log"
  grep -q 'BRC_LIVE_WEB_GENERATION_SWITCH_PASS' "$scratch/guest.log"
  grep -q 'BRC_SERIALIZED_LIVE_ADMISSION_PASS' "$scratch/guest.log"
+ grep -q 'BRC_PRIVILEGED_BROKER_REAL_AGENT_PASS' "$scratch/guest.log"
+ grep -q 'BRC_PRIVILEGED_BROKER_PEER_AND_CLEANUP_PASS' "$scratch/guest.log"
  grep -q 'BRC_BULK_100K_GENERATION_AND_CONCURRENCY_PASS' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_WORKER_LAUNCH_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_LAUNCH_DISPATCHER_PASS' "$scratch/guest.log"

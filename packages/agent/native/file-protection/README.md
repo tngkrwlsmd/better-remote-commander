@@ -104,6 +104,14 @@ and recovery remain available. The guest tests actual persistence, rotation,
 unsafe log refusal, and health-failure records. This does not yet collect every
 kernel file access or export a centralized audit stream. This is a local lifecycle primitive,
 not a boot installer; a crash leaving incomplete pins requires inspection.
+A separate root-local Unix socket broker now accepts only a fixed control UID
+and a different worker UID. It supports a fixed set of native lifecycle calls,
+passes bounded policy data through sealed anonymous descriptors, and uses only
+root-selected worker binaries and entry points. No peer may request arbitrary
+privileged execution. The isolated guest runs a genuinely non-root control
+client and the original BRC dispatcher, checks denied and allowed reads,
+rejects an unauthorized peer and malformed operations, and tests shutdown and
+cleanup. This broker is not yet wired into the installed agent or boot service.
 The live guest test keeps the authenticated relay connection open while web
 add/update/remove requests compile and activate new generations, drain and
 replace the persistent unprivileged BRC dispatcher, and exercise actual file

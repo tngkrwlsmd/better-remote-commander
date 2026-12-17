@@ -20,6 +20,7 @@
 #include <grp.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/ioctl.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -152,6 +153,56 @@ static void audit_tests(void){
  if(unlinkat(dir,"audit.log",0)||unlinkat(dir,"audit.old",0)||unlinkat(dir,"audit.lock",0))die("audit cleanup");
  close(dir);if(rmdir(p))die("audit directory cleanup");
  printf("BRC_CONTROL_AUDIT_ROTATION_PASS\n");
+}
+static void broker_tests(void){
+ if(access("/brc-broker-client-test.mjs",F_OK))return;
+ const char *pins="/sys/fs/bpf/brc-broker-test",*state="/control/broker-test",*scope="/sys/fs/cgroup/brc-broker-test";
+ if(mkdir(pins,0700)||mkdir(state,0700)||mkdir(scope,0755)||mkdir("/brc-broker-socket",0711)||mkdir("/fixture/live-worker",0755))die("broker fixture directories");
+ file("/fixture/live-worker/one","one-fixture");file("/fixture/live-worker/two","two-fixture");
+ own_fixture("/fixture/live-worker");
+ char *provision[]={"/brc-controller","provision",(char*)pins,(char*)state,(char*)scope,"/protection.bpf.o",NULL};
+ char *retire[]={"/brc-controller","retire",(char*)pins,(char*)state,(char*)scope,NULL};
+ if(run_cli(provision))die("broker provision");
+ pid_t broker=fork();if(broker<0)die("broker fork");
+ if(!broker){
+  execl("/brc-broker","/brc-broker","/brc-broker-socket","/brc-controller",pins,state,scope,"10002","10001","10001","/usr/bin/node","/fixture/live-worker","/brc-worker-rpc.mjs",NULL);
+  _exit(99);
+ }
+ struct timespec delay={.tv_nsec=20000000};unsigned loops=0;
+ const char *sock="/brc-broker-socket/control.sock";
+ while(access(sock,F_OK)){
+  if(++loops>500)die("broker socket readiness");
+  if(waitpid(broker,NULL,WNOHANG)==broker)die("broker exited before ready");
+  nanosleep(&delay,NULL);
+ }
+ // A root peer is deliberately not the configured control identity.
+ // The filesystem allows root to connect, so this checks SO_PEERCRED.
+ int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+ struct sockaddr_un addr={.sun_family=AF_UNIX};strcpy(addr.sun_path,sock);
+ if(fd<0||connect(fd,(struct sockaddr*)&addr,sizeof(addr)))die("unauthorized peer connect");
+ char reply[64]={0};ssize_t bytes=read(fd,reply,sizeof(reply)-1);close(fd);
+ expect("broker rejects non-control peer by kernel credentials",bytes>0&&!strncmp(reply,"ERROR ",6)?0:-1,1);
+ pid_t control=fork();if(control<0)die("control peer fork");
+ if(!control){
+  if(setgroups(0,NULL)||setgid(10002)||setuid(10002)||prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0))_exit(98);
+  execl("/usr/bin/node","/usr/bin/node","/brc-broker-client-test.mjs",NULL);_exit(99);
+ }
+ int s;if(waitpid(control,&s,0)!=control)die("broker control wait");
+ int passed=WIFEXITED(s)&&WEXITSTATUS(s)==0;
+ if(kill(broker,SIGTERM)||waitpid(broker,&s,0)!=broker)die("broker shutdown");
+ expect("broker worker integration",passed?0:-1,1);
+ expect("broker graceful shutdown",WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1,1);
+ expect("broker socket removed",access(sock,F_OK)<0&&errno==ENOENT?0:-1,1);
+ if(!passed)die("broker control integration");
+ if(run_cli(retire))die("broker retire");
+ char path[256];const char *files[]={"lock","run.lock","audit.log","audit.lock"};
+ for(unsigned i=0;i<sizeof(files)/sizeof(*files);i++){
+  snprintf(path,sizeof(path),"%s/%s",state,files[i]);
+  if(unlink(path))die("broker state cleanup");
+ }
+ if(rmdir(pins)||rmdir(state)||rmdir(scope)||rmdir("/brc-broker-socket")||
+    run_external("/usr/bin/rm","-rf","/fixture/live-worker"))die("broker cleanup");
+ printf("BRC_PRIVILEGED_BROKER_PEER_AND_CLEANUP_PASS\n");
 }
 static void provision_tests(void){
  if(access("/brc-generation-b.plan",F_OK))return;
@@ -849,6 +900,7 @@ static int guest(void){
  if(recovered<0||recovered_names<0||recovered_scopes<0)die("recover pinned policy");
  if(scope_populated(scope_dir)!=0)die("recovery scope populated");
  provision_tests();
+ broker_tests();
  if(access("/brc-live-control-test.mjs",F_OK)==0)expect("live web policy changes through independent controller and persistent worker",run_external("/usr/bin/node","/brc-live-control-test.mjs",NULL),1);
  rule(recovered,scope,"/fixture/revoke/a",W|D);
  expect("recovered controller can apply policy after drain",access_worker(scope_dir,0),1);
