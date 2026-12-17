@@ -6,6 +6,7 @@
 #ifndef BRC_POLICY_CONTROLLER_H
 #define BRC_POLICY_CONTROLLER_H
 #include <sys/file.h>
+#include <inttypes.h>
 #include "policy-generation.h"
 extern int bpf_map_get_next_key(int,const void *,void *);
 
@@ -108,6 +109,92 @@ static int controller_verify(struct brc_controller *c,uint64_t id,uint32_t ni,ui
  if(controller_counts(c,id,&i,&n))return -1;
  return i==ni&&n==nn?0:controller_error(ESTALE);
 }
+/* Durable exact rule manifest. Counts alone cannot detect altered rights
+ * or a substituted key. The trusted state directory stores every expected
+ * key and mask, in a canonical order, before a generation is staged. */
+static int controller_manifest_name(uint64_t id,char name[40]){
+ if(!id||id==UINT64_MAX)return controller_error(EINVAL);
+ int n=snprintf(name,40,"generation-%016" PRIx64,id);
+ return n>0&&n<40?0:controller_error(EINVAL);
+}
+static int controller_full_io(int fd,void *buf,size_t len,int writing){
+ unsigned char *p=buf;
+ while(len){
+  ssize_t n=writing?write(fd,p,len):read(fd,p,len);
+  if(n<0&&errno==EINTR)continue;
+  if(n<=0)return n<0?-1:controller_error(EIO);
+  p+=n;len-=(size_t)n;
+ }
+ return 0;
+}
+static int controller_inode_order(const void *a,const void *b){
+ return memcmp(&((const struct brc_plan_inode*)a)->key,&((const struct brc_plan_inode*)b)->key,sizeof(struct object_key));
+}
+static int controller_name_order(const void *a,const void *b){
+ return memcmp(&((const struct brc_plan_name*)a)->key,&((const struct brc_plan_name*)b)->key,sizeof(struct name_key));
+}
+static int controller_manifest_write(struct brc_controller *c,struct brc_generation *p){
+ char name[40];if(controller_manifest_name(p->id,name))return -1;
+ qsort(p->inodes,p->ni,sizeof(*p->inodes),controller_inode_order);
+ qsort(p->names,p->nn,sizeof(*p->names),controller_name_order);
+ for(unsigned i=1;i<p->ni;i++)if(!controller_inode_order(&p->inodes[i-1],&p->inodes[i]))return controller_error(EEXIST);
+ for(unsigned i=1;i<p->nn;i++)if(!controller_name_order(&p->names[i-1],&p->names[i]))return controller_error(EEXIST);
+ int fd=openat(c->dir,name,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+ if(fd<0)return -1;
+ uint64_t id=p->id;
+ uint32_t sizes[2]={p->ni,p->nn};
+ int rc=controller_full_io(fd,&id,sizeof(id),1)||controller_full_io(fd,sizes,sizeof(sizes),1);
+ for(unsigned i=0;!rc&&i<p->ni;i++)
+  rc=controller_full_io(fd,&p->inodes[i].key,sizeof(p->inodes[i].key),1)||controller_full_io(fd,&p->inodes[i].mask,sizeof(uint32_t),1);
+ for(unsigned i=0;!rc&&i<p->nn;i++)
+  rc=controller_full_io(fd,&p->names[i].key,sizeof(p->names[i].key),1)||controller_full_io(fd,&p->names[i].mask,sizeof(uint32_t),1);
+ if(!rc)rc=fsync(fd);
+ int e=errno;
+ if(close(fd)&&!rc)return -1;
+ if(rc)return controller_error(e);
+ return fsync(c->dir);
+}
+static int controller_verify_manifest(struct brc_controller *c,uint64_t id,uint32_t ni,uint32_t nn){
+ if(controller_verify(c,id,ni,nn))return -1;
+ if(!id)return 0;
+ char name[40];if(controller_manifest_name(id,name))return -1;
+ int fd=openat(c->dir,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+ if(fd<0)return -1;
+ struct stat st;uint64_t recorded=0;uint32_t sizes[2]={0};
+ size_t len=sizeof(recorded)+sizeof(sizes)+(sizeof(struct object_key)+sizeof(uint32_t))*(size_t)ni+
+            (sizeof(struct name_key)+sizeof(uint32_t))*(size_t)nn;
+ if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=0||st.st_nlink!=1||(st.st_mode&077)!=0||st.st_size!=(off_t)len||
+    controller_full_io(fd,&recorded,sizeof(recorded),0)||controller_full_io(fd,sizes,sizeof(sizes),0)||
+    recorded!=id||sizes[0]!=ni||sizes[1]!=nn){close(fd);return controller_error(ESTALE);}
+ struct object_key prev_i={0};
+ struct name_key prev_n={0};
+ for(uint32_t i=0;i<ni;i++){
+  struct object_key k;uint32_t expected,actual;
+  if(controller_full_io(fd,&k,sizeof(k),0)||controller_full_io(fd,&expected,sizeof(expected),0)||
+     k.scope!=id||k.reserved||!k.ino||!expected||expected>63||
+     (i&&memcmp(&prev_i,&k,sizeof(k))>=0)||bpf_map_lookup_elem(c->rules,&k,&actual)||actual!=expected){
+   close(fd);return controller_error(ESTALE);
+  }
+  prev_i=k;
+ }
+ for(uint32_t i=0;i<nn;i++){
+  struct name_key k;uint32_t expected,actual;
+  if(controller_full_io(fd,&k,sizeof(k),0)||controller_full_io(fd,&expected,sizeof(expected),0)||
+     k.parent.scope!=id||k.parent.reserved||!k.parent.ino||!k.name[0]||!memchr(k.name,0,sizeof(k.name))||
+     !expected||expected>31||(i&&memcmp(&prev_n,&k,sizeof(k))>=0)||
+     bpf_map_lookup_elem(c->names,&k,&actual)||actual!=expected){
+   close(fd);return controller_error(ESTALE);
+  }
+  prev_n=k;
+ }
+ return close(fd);
+}
+static int controller_manifest_remove(struct brc_controller *c,uint64_t id){
+ if(!id)return 0;
+ char name[40];if(controller_manifest_name(id,name))return -1;
+ if(unlinkat(c->dir,name,0)&&errno!=ENOENT)return -1;
+ return fsync(c->dir);
+}
 /* A generation can be removed only if no cgroup currently references it. */
 static int controller_unreferenced(struct brc_controller *c,uint64_t id){
  uint64_t key=0,next=0,value=0;int have=0;unsigned n=0;
@@ -123,8 +210,9 @@ static int controller_remove(struct brc_controller *c,uint64_t id){
  uint32_t n;
  if(!id)return 0;
  if(controller_unreferenced(c,id))return -1;
- return controller_keys(c->rules,sizeof(struct object_key),id,1,&n)||
-        controller_keys(c->names,sizeof(struct name_key),id,1,&n)?-1:0;
+ if(controller_keys(c->rules,sizeof(struct object_key),id,1,&n)||
+    controller_keys(c->names,sizeof(struct name_key),id,1,&n))return -1;
+ return controller_manifest_remove(c,id);
 }
 /* Recover a controller interruption: if the pointer was not committed,
  * discard only the unused candidate; if it was committed, keep it and
@@ -135,15 +223,15 @@ static int controller_recover(struct brc_controller *c){
  if(controller_read(c,&s)||controller_active(c,&current))return -1;
  if(!s.next){
   if(current!=s.active)return controller_error(ESTALE);
-  return controller_verify(c,current,s.active_i,s.active_n);
+  return controller_verify_manifest(c,current,s.active_i,s.active_n);
  }
  if(current!=s.active&&current!=s.next)return controller_error(ESTALE);
  if(scope_drain(c->scope_dir))return -1;
  if(current==s.next){
-  if(controller_verify(c,s.next,s.next_i,s.next_n)||controller_remove(c,s.active))return -1;
+  if(controller_verify_manifest(c,s.next,s.next_i,s.next_n)||controller_remove(c,s.active))return -1;
   s.active=s.next;s.active_i=s.next_i;s.active_n=s.next_n;
  }else{
-  if(controller_verify(c,s.active,s.active_i,s.active_n)||controller_remove(c,s.next))return -1;
+  if(controller_verify_manifest(c,s.active,s.active_i,s.active_n)||controller_remove(c,s.next))return -1;
  }
  s.next=0;s.next_i=s.next_n=0;
  return controller_write(c,&s);
@@ -153,23 +241,25 @@ static int controller_prepare(struct brc_controller *c,struct brc_generation *p)
  if(!p||!p->id||p->id==UINT64_MAX||p->inserted_i||p->inserted_n)return controller_error(EINVAL);
  if(controller_read(c,&s)||controller_active(c,&current))return -1;
  if(s.next||current!=s.active||p->id==current)return controller_error(ESTALE);
- if(controller_verify(c,current,s.active_i,s.active_n)||controller_unreferenced(c,p->id)||controller_verify(c,p->id,0,0))return -1;
+ if(controller_verify_manifest(c,current,s.active_i,s.active_n)||controller_unreferenced(c,p->id)||controller_verify(c,p->id,0,0))return -1;
  s.next=p->id;s.next_i=p->ni;s.next_n=p->nn;
- if(controller_write(c,&s))return -1;
+ if(controller_write(c,&s)||controller_manifest_write(c,p))return -1;
  return generation_stage(p,c->rules,c->names);
 }
 static int controller_publish(struct brc_controller *c,const struct brc_generation *p){
  struct brc_intent s;
  if(controller_read(c,&s))return -1;
  if(!p||!s.next||p->id!=s.next||p->ni!=s.next_i||p->nn!=s.next_n)return controller_error(ESTALE);
- if(controller_verify(c,s.next,s.next_i,s.next_n)||scope_drain(c->scope_dir))return -1;
+ if(controller_verify_manifest(c,s.next,s.next_i,s.next_n)||scope_drain(c->scope_dir))return -1;
  return generation_publish(c->scopes,c->scope_dir,s.active,p);
 }
 static int controller_admit(struct brc_controller *c,uint64_t expected,pid_t child){
  struct brc_intent s;
  if(controller_read(c,&s))return -1;
  if(s.next||!s.active||s.active!=expected)return controller_error(ESTALE);
- if(controller_verify(c,s.active,s.active_i,s.active_n))return -1;
+ if(controller_verify_manifest(c,s.active,s.active_i,s.active_n)){
+  int e=errno;if(scope_drain(c->scope_dir))return -1;return controller_error(e);
+ }
  return generation_admit(c->scopes,c->scope_dir,expected,child);
 }
 #endif
