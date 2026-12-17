@@ -87,3 +87,25 @@ assert.equal(loaded.enforcement,'unavailable');
 await fs.writeFile('/brc-policy.plan',compiled.text,{flag:'wx',mode:0o600});
 await fs.unlink('/fixture/relocated/absent');
 console.log('BRC_DRAFT_POLICY_COMPILED '+compiled.inodes+' inode rules '+compiled.names+' name reservations');
+
+// Two real persisted snapshots, exercising removal and replacement of rights
+// before admission under a new immutable kernel generation.
+await fs.mkdir('/generation-policy',{mode:0o700});
+const g=new FilePermissions('/generation-policy');
+const p1='/fixture/swap/one',p2='/fixture/swap/two';
+let r=await g.admin({action:'add',kind:'file',path:p1,rights:rights({read:false})});
+assert.equal(r.error,undefined);
+const first=r.rules.find(x=>x.path===p1).id;
+r=await g.admin({action:'add',kind:'file',path:p2,rights:rights({})});
+assert.equal(r.error,undefined);
+const second=r.rules.find(x=>x.path===p2).id;
+const ga=await compileDraft(new FilePermissions('/generation-policy').draftSnapshot());
+await fs.writeFile('/brc-generation-a.plan',ga.text,{flag:'wx',mode:0o600});
+assert.equal((await g.admin({action:'update',kind:'file',id:first,rights:rights({})})).error,undefined);
+assert.equal((await g.admin({action:'update',kind:'file',id:second,rights:rights({read:false})})).error,undefined);
+const gb=await compileDraft(new FilePermissions('/generation-policy').draftSnapshot());
+assert.notEqual(ga.text,gb.text);
+await fs.writeFile('/brc-generation-b.plan',gb.text,{flag:'wx',mode:0o600});
+await fs.writeFile('/brc-generation-invalid.plan',gb.text+'malformed\n',{flag:'wx',mode:0o600});
+await fs.writeFile('/brc-generation-duplicate.plan',gb.text+gb.text.split('\n')[0]+'\n',{flag:'wx',mode:0o600});
+console.log('BRC_GENERATION_PLANS_COMPILED');

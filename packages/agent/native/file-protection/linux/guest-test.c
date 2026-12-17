@@ -48,8 +48,7 @@ extern int bpf_obj_get(const char *);
 #define D 8u
 #define FOLDER 16u
 #define ANCESTOR 32u
-struct object_key {uint64_t scope;uint32_t dev,reserved;uint64_t ino;};
-struct name_key {struct object_key parent;char name[256];};
+#include "policy-generation.h"
 static int failures,tests;
 #define WORKER_UID 10001
 #define WORKER_GID 10001
@@ -108,35 +107,10 @@ static void name_rule(int fd,uint64_t scope,const char *parent,const char *name,
 /* Read the trusted supervisor's bounded plan before releasing the worker.
  * Reject malformed/duplicate-overflow records rather than partially activating. */
 static void load_plan(int rules,int names,uint64_t scope){
- FILE *f=fopen("/brc-policy.plan","r");if(!f)die("open compiled policy");
- char line[640],hex[511];unsigned int dev,mask;unsigned long long ino;unsigned int ni=0,nn=0;
- while(fgets(line,sizeof(line),f)){
-  int n=0;
-  if(line[0]=='I'){
-   if(sscanf(line,"I %u %llu %u%n",&dev,&ino,&mask,&n)!=3||strcmp(line+n,"\n")||!mask||mask>63||!ino||++ni>8192)die("invalid inode record");
-   struct object_key k={.scope=scope,.dev=dev,.ino=ino};
-   if(bpf_map_update_elem(rules,&k,&mask,1))die("compiled inode rule");
-  }else if(line[0]=='N'){
-   if(sscanf(line,"N %u %llu %u %510s%n",&dev,&ino,&mask,hex,&n)!=4||strcmp(line+n,"\n")||!mask||mask>31||!ino||++nn>8192)die("invalid name record");
-   size_t len=strlen(hex);if(!len||(len&1)||len>510)die("invalid encoded name");
-   struct name_key k={.parent={.scope=scope,.dev=dev,.ino=ino}};
-   for(size_t i=0;i<len;i+=2){
-    unsigned int byte=0;
-    for(size_t j=i;j<i+2;j++){
-     unsigned char ch=(unsigned char)hex[j];
-     if(ch>='0'&&ch<='9')byte=(byte<<4)|(ch-'0');
-     else if(ch>='a'&&ch<='f')byte=(byte<<4)|(ch-'a'+10);
-     else die("invalid hex digit");
-    }
-    if(!byte||byte=='/')die("invalid name byte");
-    k.name[i/2]=(char)byte;
-   }
-   if(bpf_map_update_elem(names,&k,&mask,1))die("compiled name rule");
-  }else die("unknown plan record");
- }
- if(ferror(f)||!ni||!nn)die("incomplete plan");
- fclose(f);
- printf("BRC_DRAFT_POLICY_LOADED %u %u\n",ni,nn);
+ struct brc_generation p={0};
+ if(generation_read("/brc-policy.plan",scope,&p)||generation_stage(&p,rules,names))die("load complete compiled policy");
+ printf("BRC_DRAFT_POLICY_LOADED %u %u\n",p.ni,p.nn);
+ generation_free(&p); /* kernel retains successfully staged entries */
 }
 static int run_external(const char *program,const char *arg1,const char *arg2){
  pid_t p=fork();if(p<0)die("fork external");
@@ -276,6 +250,72 @@ static int access_worker(int dir,int want_denied){
  close(gate[1]);int s;if(waitpid(child,&s,0)<0)die("access wait");
  return WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1;
 }
+/* Two complete policy generations are staged with disjoint map keys. Test
+ * real kernel access, invalid plans and busy/stale publication. */
+static int swap_worker(int scopes,int dir,uint64_t gen,int first_denied){
+ int gate[2];if(pipe(gate))die("swap gate");
+ pid_t p=fork();if(p<0)die("swap fork");
+ if(!p){
+  close(gate[1]);char x;if(read(gate[0],&x,1)!=1)_exit(90);
+  close(gate[0]);drop_worker_privileges();
+  for(int i=0;i<200;i++){
+   int a=rd("/fixture/swap/one"),ae=errno;
+   int b=rd("/fixture/swap/two"),be=errno;
+   if(first_denied?!(a<0&&ae==EACCES&&b==0):!(a==0&&b<0&&be==EACCES))_exit(91);
+  }
+  _exit(0);
+ }
+ close(gate[0]);
+ if(generation_admit(scopes,dir,gen,p)){close(gate[1]);waitpid(p,NULL,0);return -1;}
+ if(write(gate[1],"1",1)!=1)die("swap release");
+ close(gate[1]);int s;if(waitpid(p,&s,0)<0)die("swap wait");
+ return WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1;
+}
+static void generation_tests(int scopes,int rules,int names){
+ if(access("/brc-generation-a.plan",F_OK))return;
+ make_dir("/sys/fs/cgroup/brc-swap");
+ int dir=open("/sys/fs/cgroup/brc-swap",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+ if(dir<0)die("swap scope open");
+ struct stat st;if(fstat(dir,&st))die("swap scope stat");
+ uint64_t scope=st.st_ino;
+ uint64_t g1=0x4000000000000001ull,g2=0x4000000000000002ull,g3=0x4000000000000003ull;
+ struct brc_generation a={0},b={0},bad={0};
+ if(generation_read("/brc-generation-a.plan",g1,&a)||
+    generation_read("/brc-generation-b.plan",g2,&b))die("generation plans");
+ expect("unpublished generation rejects admission",swap_worker(scopes,dir,g1,1)<0?0:-1,1);
+ if(generation_stage(&a,rules,names)||generation_publish(scopes,dir,0,&a))die("publish generation A");
+ expect("complete generation A has expected rights",swap_worker(scopes,dir,g1,1),1);
+ if(generation_stage(&b,rules,names))die("stage generation B");
+ expect("staging B leaves complete generation A active",swap_worker(scopes,dir,g1,1),1);
+ // A malformed plan cannot insert any keys. A duplicate valid record
+ // exercises rollback after an actual successful map insertion.
+ int invalid=generation_read("/brc-generation-invalid.plan",g3,&bad);
+ expect("malformed plan rejected before publication",invalid<0&&errno==EINVAL?0:-1,1);
+ generation_free(&bad);
+ if(generation_read("/brc-generation-duplicate.plan",g3,&bad))die("duplicate plan parse");
+ int dup=generation_stage(&bad,rules,names);
+ expect("duplicate staged record rejected",dup<0&&errno==EEXIST?0:-1,1);
+ expect("partial generation rolled back",!bad.inserted_i&&!bad.inserted_n?0:-1,1);
+ generation_free(&bad);
+ expect("failed staging preserves generation A",swap_worker(scopes,dir,g1,1),1);
+ pid_t live=launch_mapping_worker(dir);
+ int busy=generation_publish(scopes,dir,g1,&b);
+ expect("publication rejected with live mapped descendants",busy<0&&errno==EBUSY?0:-1,1);
+ if(scope_drain(dir))die("drain swap generation");
+ int s;if(waitpid(live,&s,0)<0||!WIFSIGNALED(s)||WTERMSIG(s)!=SIGKILL)die("wait swap generation");
+ expect("stale generation cannot publish",generation_publish(scopes,dir,g3,&b)<0&&errno==ESTALE?0:-1,1);
+ if(generation_publish(scopes,dir,g1,&b))die("publish generation B");
+ expect("complete generation B reverses both rights",swap_worker(scopes,dir,g2,0),1);
+ expect("old generation admission rejected",swap_worker(scopes,dir,g1,1)<0?0:-1,1);
+ if(generation_remove(&a,rules,names))die("remove old generation");
+ uint32_t value=0;
+ expect("old inode map entry removed",bpf_map_lookup_elem(rules,&a.inodes[0].key,&value)<0&&errno==ENOENT?0:-1,1);
+ expect("new generation unaffected by cleanup",swap_worker(scopes,dir,g2,0),1);
+ if(scope_populated(dir)!=0||bpf_map_delete_elem(scopes,&scope)||generation_remove(&b,rules,names))die("clean swap generation");
+ generation_free(&a);generation_free(&b);close(dir);
+ if(rmdir("/sys/fs/cgroup/brc-swap"))die("remove swap scope");
+ printf("BRC_ATOMIC_GENERATION_REPLACEMENT_COMPLETE\n");
+}
 static uint64_t monotonic_ns(void){
  struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))die("monotonic clock");
  return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;
@@ -352,13 +392,14 @@ static int guest(void){
  if(mount("none","/sys/fs/cgroup","cgroup2",0,NULL)&&errno!=EBUSY)die("mount cgroup2");
  make_dir("/sys/fs/cgroup/brc-fixture");
  struct stat cg;if(stat("/sys/fs/cgroup/brc-fixture",&cg))die("scope stat");uint64_t scope=cg.st_ino;
- make_dir("/fixture");const char *dirs[]={"public","private","individual","backup","no-create","readonly","relocated","read-blocked","revoke"};
+ make_dir("/fixture");const char *dirs[]={"public","private","individual","backup","no-create","readonly","relocated","read-blocked","revoke","swap"};
  for(unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);i++){char p[128];snprintf(p,sizeof(p),"/fixture/%s",dirs[i]);make_dir(p);}
  file("/fixture/public/a","public");file("/fixture/private/a","private");
  file("/fixture/private/later","protected");file("/fixture/public/exchange","ordinary");
  file("/fixture/individual/keep","keep");file("/fixture/individual/other","other");
  file("/fixture/backup/old","backup");file("/fixture/no-create/old","old");file("/fixture/readonly/a","r");
  file("/fixture/revoke/a","revocable");
+ file("/fixture/swap/one","one");file("/fixture/swap/two","two");
  file("/fixture/relocated/selected","selected");file("/fixture/read-blocked/a","restricted read");
  if(link("/fixture/individual/keep","/fixture/public/alias")||link("/fixture/private/a","/fixture/public/private-alias")||symlink("/fixture/private/a","/fixture/public/symlink"))die("links");
  make_dir("/control");if(chmod("/control",0700))die("controller directory mode");
@@ -382,7 +423,6 @@ static int guest(void){
  if(n!=14)die("unexpected hook count");
  int scopes=bpf_object__find_map_fd_by_name(obj,"scopes"),rules=bpf_object__find_map_fd_by_name(obj,"rules");
  int names=bpf_object__find_map_fd_by_name(obj,"names");if(scopes<0||rules<0||names<0)die("maps");
- uint32_t one=1;if(bpf_map_update_elem(scopes,&scope,&one,0))die("scope map");
  if(access("/brc-policy-plan.mjs",F_OK)==0){
   setup_loopback();
   if(run_external("/usr/bin/node","/brc-policy-plan.mjs",NULL))die("compile saved policy");
@@ -401,6 +441,7 @@ static int guest(void){
  name_rule(names,scope,"/fixture/relocated","selected",R|W|C|D);
  name_rule(names,scope,"/fixture/relocated","absent",R|W|C|D);
  }
+ if(bpf_map_update_elem(scopes,&scope,&scope,1))die("publish initial generation");
  if(link("/fixture/private/later","/fixture/public/later-alias"))die("owner later alias");
  if(rename("/fixture/relocated/selected","/fixture/relocated/moved"))die("owner rename");
  file("/fixture/relocated/selected","replacement");
@@ -416,6 +457,7 @@ static int guest(void){
  int scope_dir=open("/sys/fs/cgroup/brc-fixture",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
  if(scope_dir<0)die("scope directory");
  lifecycle_tests(rules,scope,scope_dir);
+ generation_tests(scopes,rules,names);
  benchmark(scope_dir);
  // Persist the kernel references in a root-only guest bpffs. Closing every
  // controller descriptor must not detach the policy from live/restarted tasks.

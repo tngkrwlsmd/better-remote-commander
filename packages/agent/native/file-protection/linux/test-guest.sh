@@ -69,6 +69,8 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_GUEST_WEB_POLICY_SAVED 8' "$scratch/guest.log"
  grep -q 'BRC_DRAFT_POLICY_COMPILED' "$scratch/guest.log"
  grep -q 'BRC_DRAFT_POLICY_LOADED' "$scratch/guest.log"
+ grep -q 'BRC_GENERATION_PLANS_COMPILED' "$scratch/guest.log"
+ grep -q 'BRC_ATOMIC_GENERATION_REPLACEMENT_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_AGENT_PASS 13' "$scratch/guest.log"
 fi
 grep -q 'BRC_GUEST_EXIT 0' "$scratch/guest.log"

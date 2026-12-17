@@ -32,7 +32,7 @@ struct path {struct dentry *dentry;} CORE;
 struct file {struct path f_path;u32 f_mode;} CORE;
 struct vm_area_struct {struct file *vm_file;unsigned long vm_flags;} CORE;
 struct object_key {u64 scope;u32 dev;u32 reserved;u64 ino;};
-struct {UINT(type,1);UINT(max_entries,32);TYPE(key,u64);TYPE(value,u32);} scopes SEC(".maps");
+struct {UINT(type,1);UINT(max_entries,32);TYPE(key,u64);TYPE(value,u64);} scopes SEC(".maps");
 struct {UINT(type,1);UINT(max_entries,8192);TYPE(key,struct object_key);TYPE(value,u32);} rules SEC(".maps");
 struct name_key {struct object_key parent;char name[256];};
 struct {UINT(type,1);UINT(max_entries,8192);TYPE(key,struct name_key);TYPE(value,u32);} names SEC(".maps");
@@ -43,7 +43,8 @@ static long (*read_kernel_str)(void *,u32,const void *)=(void *)115;
 #define GET(dst,p,member) read_kernel(&(dst),sizeof(dst),__builtin_preserve_access_index(&(p)->member))
 
 static AI u64 scope_id(void){
- u64 id=current_scope();return lookup(&scopes,&id)?id:0;
+ u64 id=current_scope();u64 *generation=lookup(&scopes,&id);
+ return generation?(*generation?*generation:~0ull):0;
 }
 static AI int object_flags(u64 scope,struct inode *inode,u32 *flags){
  struct object_key key={.scope=scope};struct super_block *sb=0;
@@ -64,6 +65,7 @@ static __attribute__((noinline)) int name_flags(u64 scope,struct dentry *d,struc
  * Cross-mount ancestry, alias indexing and namespace mutations need further work. */
 static AI int check(u64 scope,struct dentry *d,u32 bits,int mutation,int missing_ok){
  if(!scope||!bits)return 0;
+ if(scope==~0ull)return -EACCES;
  for(int i=0;i<64;i++){
   struct inode *inode=0;struct dentry *parent=0;u32 flags=0;
   if(!d||GET(inode,d,d_inode)||GET(parent,d,d_parent)||!parent)return -EACCES;

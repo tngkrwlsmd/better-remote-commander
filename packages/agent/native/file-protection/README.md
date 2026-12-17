@@ -54,8 +54,12 @@ its descendant before tightening the policy, then starts a new worker. The
 new worker and a restarted worker must see the restriction. It verifies that
 no processes remain in the old generation and that unscoped access is intact.
 This intentionally interrupts active work rather than claiming to revoke live
-mapped pages. Admission serialization, full policy replacement, crash-safe
-supervision and production integration still need implementation.
+mapped pages. The guest additionally stages two full persisted policy snapshots under distinct
+kernel map generations, tests failed staging rollback, rejects publication
+while mapped workers remain alive, drains the cgroup, and commits the new
+generation with one map update. Stale admission and publication are rejected,
+and the old generation is removed. Production admission serialization,
+crash-safe supervision and integration still need implementation.
 The recovery fixture also pins the LSM links and maps in guest-only bpffs,
 closes the controller handles, verifies protection is retained, reopens the
 maps and updates the drained scope. It cleans all pins at the end. A paired
