@@ -47,6 +47,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  done
  node_bin=$(command -v node); cp -L "$node_bin" "$root/usr/bin/node"; copy_libs "$node_bin"
  cp "$here/agent-test.mjs" "$root/brc-test.mjs"
+ cp "$here/launch-agent-test.mjs" "$root/brc-launch-agent-test.mjs"
  cp "$here/policy-plan.mjs" "$root/brc-policy-plan.mjs"
  cp "$here/policy-compiler.mjs" "$root/brc-policy-compiler.mjs"
  mem=4096
@@ -72,6 +73,8 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_GENERATION_PLANS_COMPILED' "$scratch/guest.log"
  grep -q 'BRC_ATOMIC_GENERATION_REPLACEMENT_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_SERIALIZED_CONTROLLER_CRASH_RECOVERY_COMPLETE' "$scratch/guest.log"
+ grep -q 'BRC_NATIVE_WORKER_LAUNCH_COMPLETE' "$scratch/guest.log"
+ grep -q 'BRC_NATIVE_LAUNCH_DISPATCHER_PASS' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_AGENT_PASS 13' "$scratch/guest.log"
 fi
 grep -q 'BRC_GUEST_EXIT 0' "$scratch/guest.log"

@@ -48,7 +48,7 @@ extern int bpf_obj_get(const char *);
 #define D 8u
 #define FOLDER 16u
 #define ANCESTOR 32u
-#include "policy-controller.h"
+#include "worker-launch.h"
 static int failures,tests;
 #define WORKER_UID 10001
 #define WORKER_GID 10001
@@ -355,6 +355,44 @@ static void controller_crash(int state,int dir,int scopes,int rules,int names,ui
  }
  int s;if(waitpid(p,&s,0)<0||!WIFEXITED(s)||WEXITSTATUS(s)!=75)die("controller crash injection");
 }
+static int launcher_test_worker(void){
+ uid_t r,e,s;gid_t gr,ge,gs;
+ if(getresuid(&r,&e,&s)||getresgid(&gr,&ge,&gs)||r!=WORKER_UID||e!=WORKER_UID||s!=WORKER_UID||
+    gr!=WORKER_GID||ge!=WORKER_GID||gs!=WORKER_GID||getgroups(0,NULL)!=0||
+    prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0)!=1)return 1;
+ for(int fd=3;fd<1024;fd++){if(fcntl(fd,F_GETFD)>=0||errno!=EBADF)return 2;}
+ if(getenv("BRC_SUPERVISOR_FIXTURE_SECRET"))return 3;
+ if(setuid(0)==0||geteuid()==0)return 4;
+ if(rd("/control/policy")==0)return 5;
+ int a=rd("/fixture/swap/one"),b=rd("/fixture/swap/two"),be=errno;
+ return a==0&&b<0&&be==EACCES?0:6;
+}
+static void launcher_tests(struct brc_controller *c,uint64_t generation){
+ char *args[]={"/init","--launch-test",NULL};
+ char *env[]={"PATH=/usr/bin:/bin","HOME=/fixture/public","LC_ALL=C",NULL};
+ int in=open("/dev/null",O_RDONLY|O_CLOEXEC);
+ int secret=open("/control/policy",O_RDONLY);if(in<0||secret<0)die("launcher test descriptors");
+ if(setenv("BRC_SUPERVISOR_FIXTURE_SECRET","synthetic",1))die("launcher env");
+ struct brc_worker_spec spec={"/init","/fixture/public",args,env,WORKER_UID,WORKER_GID,in,1,2};
+ pid_t p;int s;
+ expect("launcher rejects stale generation",worker_launch(c,generation-1,&spec,&p)<0&&errno==ESTALE?0:-1,1);
+ spec.uid=0;
+ expect("launcher refuses privileged worker",worker_launch(c,generation,&spec,&p)<0&&errno==EINVAL?0:-1,1);
+ spec.uid=WORKER_UID;spec.executable="/missing-brc-worker";
+ expect("launcher reports exec failure",worker_launch(c,generation,&spec,&p)<0&&errno==ENOENT?0:-1,1);
+ spec.executable="/init";
+ if(worker_launch(c,generation,&spec,&p))die("launch isolated worker");
+ if(waitpid(p,&s,0)<0)die("launch wait");
+ expect("native launcher closes secret descriptors and environment and enforces scope",WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1,1);
+ // Start the unmodified BRC dispatcher in a separate admitted worker.
+ char *node[]={"/usr/bin/node","/brc-launch-agent-test.mjs",NULL};
+ spec.executable=node[0];spec.argv=node;
+ if(worker_launch(c,generation,&spec,&p))die("launch BRC dispatcher");
+ if(waitpid(p,&s,0)<0)die("wait BRC dispatcher");
+ expect("original BRC dispatcher through native supervisor",WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1,1);
+ close(secret);close(in);unsetenv("BRC_SUPERVISOR_FIXTURE_SECRET");
+ printf("BRC_NATIVE_WORKER_LAUNCH_COMPLETE\n");
+}
 static void controller_tests(int scopes,int rules,int names){
  if(access("/brc-generation-a.plan",F_OK))return;
  make_dir("/sys/fs/cgroup/brc-controller");
@@ -408,6 +446,7 @@ static void controller_tests(int scopes,int rules,int names){
  expect("corrupt state refuses recovery",controller_recover(&c)<0&&errno==EINVAL?0:-1,1);
  if(renameat(state,"state.valid",state,"state")||controller_recover(&c))die("restore valid state");
  expect("restored committed state retains protection",controller_worker(&c,g4,0),1);
+ launcher_tests(&c,g4);
  if(scope_drain(dir)||bpf_map_delete_elem(scopes,&c.scope)||controller_remove(&c,g4))die("controller cleanup");
  generation_free(&a);generation_free(&b);controller_close(&c);
  if(unlinkat(state,"state",0)||unlinkat(state,"lock",0))die("controller state cleanup");
@@ -603,6 +642,7 @@ static int guest(void){
 int main(int argc,char **argv){
  if(argc==2&&!strcmp(argv[1],"--descendant")){int r=rd("/fixture/private/a");return (r<0&&(errno==EACCES||errno==EPERM))?0:1;}
  if(argc==2&&!strcmp(argv[1],"--worker"))return worker();
+ if(argc==2&&!strcmp(argv[1],"--launch-test"))return launcher_test_worker();
  if(getpid()!=1){fprintf(stderr,"Guest only\n");return 2;}
  int r=guest();printf("BRC_GUEST_EXIT %d\n",r);sync();reboot(RB_POWER_OFF);return r;
 }

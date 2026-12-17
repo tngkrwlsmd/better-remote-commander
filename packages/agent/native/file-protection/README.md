@@ -66,6 +66,12 @@ partial staging, fully staged but unpublished policy, and published-but-not-
 committed recovery using real kernel maps. This assumes exclusive trusted map
 ownership and does not yet establish boot recovery, an always-on service or a
 privileged-operation broker.
+The reusable native worker launcher admits a gated child under the controller
+lock, closes inherited descriptors except explicit stdio, clears capabilities,
+drops to a dedicated UID/GID with no-new-privileges, and execs a trusted entry
+point with an explicit environment. The guest tests it with the real BRC
+dispatcher and background jobs. The caller must supply an immutable executable
+and trusted configuration; this is not yet a deployed worker service.
 The recovery fixture also pins the LSM links and maps in guest-only bpffs,
 closes the controller handles, verifies protection is retained, reopens the
 maps and updates the drained scope. It cleans all pins at the end. A paired
