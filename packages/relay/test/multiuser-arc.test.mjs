@@ -192,6 +192,44 @@ test('private operator ingress, BRC and ARC account ownership, one-use registrat
     relay.store.db.prepare('UPDATE api_keys SET expires_at=? WHERE key_hash=?').run(Date.now()-1,hash(keyB));
     assert.equal((await call(keyB,'arc_list_devices')).status,401);
     assert.match(await(await get(pub+'/auth/apikeys',cb)).text(),/만료/);
+    // Personal history deletion must never trust a client-supplied owner or affect other users.
+    const personalDel='/auth/apikeys/delete';
+    const ownRevoked1=relay.store.createApiKey(b.id,'OWN_REVOKED_1','brc');
+    const ownRevoked2=relay.store.createApiKey(b.id,'OWN_REVOKED_2','arc');
+    relay.store.revokeApiKey(b.id,ownRevoked1.prefix,'brc');
+    relay.store.revokeApiKey(b.id,ownRevoked2.prefix,'arc');
+    const personalHtml=await(await get(pub+'/auth/apikeys',cb)).text();
+    assert.match(personalHtml,/href="\/auth\/apikeys\/delete\?all=yes"/);
+    assert.match(personalHtml,/기록 삭제/);assert.doesNotMatch(personalHtml,/href="\/admin\/apikeys\/delete/);
+    const personalFields={csrf:fb,service:'brc',prefix:ownRevoked1.prefix,confirm:'yes'};
+    const personalQuery=new URLSearchParams({service:'brc',prefix:ownRevoked1.prefix});
+    const personalConfirm=await get(pub+personalDel+'?'+personalQuery,cb);
+    assert.equal(personalConfirm.status,200);
+    const personalConfirmHtml=await personalConfirm.text();
+    assert.match(personalConfirmHtml,/action="\/auth\/apikeys\/delete"/);assert.doesNotMatch(personalConfirmHtml,/name="user_id"/);
+    assert.match(personalConfirmHtml,/name="csrf"/);
+    assert.equal((await get(pub+personalDel+'?'+personalQuery,ca)).status,404);
+    assert.equal((await form(pub+personalDel,{...personalFields,csrf:fa},ca,publicUrl)).status,404);
+    assert.equal((await form(pub+personalDel,{...personalFields,user_id:a.id},cb,publicUrl)).status,400);
+    assert.equal((await form(pub+personalDel,{...personalFields,csrf:''},cb,publicUrl)).status,403);
+    assert.equal((await form(pub+personalDel,{...personalFields,confirm:''},cb,publicUrl)).status,400);
+    assert.equal((await form(pub+personalDel,personalFields,cb,'https://other.example')).status,403);
+    assert.equal((await form(pub+personalDel,{...personalFields,service:'arc',prefix:keyB.slice(0,18)},cb,publicUrl)).status,404);
+    assert.equal((await form(pub+personalDel,personalFields,cb,publicUrl)).status,303);
+    assert.equal(relay.store.db.prepare('SELECT 1 FROM api_keys WHERE prefix=?').get(ownRevoked1.prefix),undefined);
+    assert.equal((await get(pub+personalDel+'?all=yes',cb)).status,200);
+    // Keep the original admin bulk-delete fixture to test the two scopes independently.
+    const otherRevoked=relay.store.createApiKey(a.id,'OTHER_REVOKED','arc');
+    relay.store.revokeApiKey(a.id,otherRevoked.prefix,'arc');
+    assert.equal((await form(pub+personalDel,{csrf:fb,all:'yes',user_id:a.id,confirm:'yes'},cb,publicUrl)).status,400);
+    assert.equal((await form(pub+personalDel,{csrf:fb,all:'yes',confirm:'yes'},cb,publicUrl)).status,303);
+    assert.equal(relay.store.db.prepare('SELECT 1 FROM api_keys WHERE prefix=?').get(ownRevoked2.prefix),undefined);
+    assert.equal(relay.store.db.prepare('SELECT 1 FROM api_keys WHERE key_hash=?').get(hash(unlimitedArc)),undefined);
+    assert.ok(relay.store.db.prepare('SELECT 1 FROM api_keys WHERE prefix=?').get(otherRevoked.prefix));
+    assert.ok(relay.store.db.prepare('SELECT 1 FROM api_keys WHERE key_hash=?').get(hash(unlimitedBrc)));
+    assert.ok(relay.store.db.prepare('SELECT 1 FROM api_keys WHERE key_hash=?').get(hash(keyB)));
+    assert.ok(relay.store.getApiKey(brcKey));
+    assert.doesNotMatch(await(await get(pub+'/auth/apikeys',cb)).text(),/폐기 기록 전체 삭제/);
     const del='/admin/apikeys/delete';
     const deleteFields={csrf:fa,user_id:a.id,service:'brc',prefix:unlimitedBrc.slice(0,18),confirm:'yes'};
     const deleteQuery=new URLSearchParams({user_id:a.id,service:'brc',prefix:deleteFields.prefix});
@@ -215,7 +253,7 @@ test('private operator ingress, BRC and ARC account ownership, one-use registrat
      assert.equal((await call(key,'arc_list_devices')).status,401);
     }
     assert.ok(relay.store.getApiKey(brcKey));assert.ok(relay.store.db.prepare('SELECT 1 FROM api_keys WHERE key_hash=?').get(hash(keyB)));
-    assert.equal(relay.store.db.prepare("SELECT COUNT(*) n FROM security_events WHERE event='api_key_history_deleted'").get().n,2);
+    assert.equal(relay.store.db.prepare("SELECT COUNT(*) n FROM security_events WHERE event='api_key_history_deleted'").get().n,4);
     assert.ok(relay.store.db.prepare("SELECT COUNT(*) n FROM security_events WHERE event LIKE 'api_key_revoked_%'").get().n>=3);
     // Distinct owner and resource OAuth grants, including the same client.
     relay.store.insertClient({client_id:'fixture',client_secret:null,metadata:JSON.stringify({client_name:'SHARED_CLIENT'}),created_at:Date.now()});

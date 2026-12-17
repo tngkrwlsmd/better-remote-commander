@@ -1030,31 +1030,41 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.get('/admin/apikeys',operatorOnly,(_req,res)=>res.set('Cache-Control','no-store').type('html').send(managedKeysPage(store.managedApiKeys(),cfg.publicUrl,true)));
   app.post('/admin/apikeys/revoke',operatorOnly,requireCsrf,limit('apikey_admin_revoke',20,100),revokeKey(true));
 
-  // Admin-only deletion of revoked API key records; revocation remains mandatory.
-  const revokedKeySelection=(input:{all?:unknown;user_id?:unknown;service?:unknown;prefix?:unknown})=>{
-    if(input.all==='yes'&&input.user_id===undefined&&input.service===undefined&&input.prefix===undefined)return {where:'revoked=1',args:[] as string[],all:true};
-    if(input.all!==undefined||typeof input.user_id!=='string'||!input.user_id||typeof input.prefix!=='string'||!input.prefix||input.prefix.length>80||(input.service!=='brc'&&input.service!=='arc'))return null;
-    return {where:'revoked=1 AND user_id=? AND service=? AND prefix=?',args:[input.user_id,input.service,input.prefix],all:false};
+  // Both views share the same deletion logic; personal scope is derived from the session.
+  const revokedKeySelection=(input:{all?:unknown;user_id?:unknown;service?:unknown;prefix?:unknown},owner?:string)=>{
+    if(owner!==undefined&&input.user_id!==undefined)return null;
+    if(input.all==='yes'&&input.user_id===undefined&&input.service===undefined&&input.prefix===undefined)
+      return owner===undefined?{where:'revoked=1',args:[] as string[],all:true}:{where:'revoked=1 AND user_id=?',args:[owner],all:true};
+    const userId=owner??input.user_id;
+    if(input.all!==undefined||typeof userId!=='string'||!userId||typeof input.prefix!=='string'||!input.prefix||input.prefix.length>80||(input.service!=='brc'&&input.service!=='arc'))return null;
+    return {where:'revoked=1 AND user_id=? AND service=? AND prefix=?',args:[userId,input.service,input.prefix],all:false};
   };
-  const keyDeleteResult=(res:Response,status:number,notice:string)=>res.status(status).type('html').send(pages.layout('API 키 기록 삭제','<h1>API 키 기록 삭제</h1><p role="status">'+pages.esc(notice)+'</p><a class="btn secondary" href="/admin/apikeys">돌아가기</a>','narrow'));
-  app.get('/admin/apikeys/delete',operatorOnly,(req,res)=>{
-    const selection=revokedKeySelection(req.query);
-    if(!selection)return keyDeleteResult(res,400,'삭제할 기록을 확인하세요.');
-    const n=Number(store.db.prepare('SELECT COUNT(*) n FROM api_keys WHERE '+selection.where).get(...selection.args)?.n??0);
-    if(!n)return keyDeleteResult(res,404,'삭제할 폐기 기록이 없습니다.');
-    const hidden=(name:string,value:string)=>'<input type="hidden" name="'+pages.esc(name)+'" value="'+pages.esc(value)+'">';
-    const fields=selection.all?hidden('all','yes'):hidden('user_id',selection.args[0])+hidden('service',selection.args[1])+hidden('prefix',selection.args[2]);
-    return res.type('html').send(pages.layout('API 키 기록 삭제','<h1>API 키 기록 삭제</h1><div class="panel"><p>폐기된 API 키 기록 '+n+'개를 삭제하시겠습니까? 활성 키 및 보안 감사 기록은 유지됩니다.</p><form method="post" action="/admin/apikeys/delete">'+fields+'<div class="row"><button class="secondary danger" type="submit" name="confirm" value="yes">기록 삭제</button><a class="btn secondary" href="/admin/apikeys">돌아가기</a></div></form></div>','narrow'));
-  });
-  app.post('/admin/apikeys/delete',operatorOnly,requireCsrf,limit('apikey_history_delete',30,120,false,'/admin/apikeys'),(req,res)=>{
-    if(crossSite(req))return res.sendStatus(403);
-    const selection=revokedKeySelection(req.body??{});
-    if(!selection||req.body?.confirm!=='yes')return keyDeleteResult(res,400,'삭제 확인이 필요합니다.');
-    const n=Number(store.db.prepare('DELETE FROM api_keys WHERE '+selection.where).run(...selection.args).changes);
-    if(!n)return keyDeleteResult(res,404,'삭제할 폐기 기록이 없습니다.');
-    event('api_key_history_deleted',req.ip??'',true,currentUser(req)!);
-    return res.redirect(303,'/admin/apikeys');
-  });
+  for(const adminMode of [false,true]){
+    const back=adminMode?'/admin/apikeys':'/auth/apikeys',route=back+'/delete',guard=adminMode?operatorOnly:requireLogin;
+    const keyDeleteResult=(res:Response,status:number,notice:string)=>res.status(status).type('html').send(pages.layout('API 키 기록 삭제','<h1>API 키 기록 삭제</h1><p role="status">'+pages.esc(notice)+'</p><a class="btn secondary" href="'+back+'">돌아가기</a>','narrow'));
+    app.get(route,guard,(req,res)=>{
+      const owner=adminMode?undefined:currentUser(req);
+      if(!adminMode&&!owner)return res.sendStatus(403);
+      const selection=revokedKeySelection(req.query,owner);
+      if(!selection)return keyDeleteResult(res,400,'삭제할 기록을 확인하세요.');
+      const n=Number(store.db.prepare('SELECT COUNT(*) n FROM api_keys WHERE '+selection.where).get(...selection.args)?.n??0);
+      if(!n)return keyDeleteResult(res,404,'삭제할 폐기 기록이 없습니다.');
+      const hidden=(name:string,value:string)=>'<input type="hidden" name="'+pages.esc(name)+'" value="'+pages.esc(value)+'">';
+      const fields=selection.all?hidden('all','yes'):(adminMode?hidden('user_id',selection.args[0]):'')+hidden('service',selection.args[1])+hidden('prefix',selection.args[2]);
+      return res.type('html').send(pages.layout('API 키 기록 삭제','<h1>API 키 기록 삭제</h1><div class="panel"><p>폐기된 API 키 기록 '+n+'개를 삭제하시겠습니까? 활성 키 및 보안 감사 기록은 유지됩니다.</p><form method="post" action="'+route+'">'+fields+'<div class="row"><button class="secondary danger" type="submit" name="confirm" value="yes">기록 삭제</button><a class="btn secondary" href="'+back+'">돌아가기</a></div></form></div>','narrow'));
+    });
+    app.post(route,guard,requireCsrf,limit(adminMode?'apikey_history_delete':'apikey_personal_history_delete',30,120,false,back),(req,res)=>{
+      if(crossSite(req))return res.sendStatus(403);
+      const owner=adminMode?undefined:currentUser(req);
+      if(!adminMode&&!owner)return res.sendStatus(403);
+      const selection=revokedKeySelection(req.body??{},owner);
+      if(!selection||req.body?.confirm!=='yes')return keyDeleteResult(res,400,'삭제 확인이 필요합니다.');
+      const n=Number(store.db.prepare('DELETE FROM api_keys WHERE '+selection.where).run(...selection.args).changes);
+      if(!n)return keyDeleteResult(res,404,'삭제할 폐기 기록이 없습니다.');
+      event('api_key_history_deleted',req.ip??'',true,currentUser(req)!);
+      return res.redirect(303,back);
+    });
+  }
 
   /* ---------- agent WebSocket (device token) ---------- */
   const http = createServer(app);
