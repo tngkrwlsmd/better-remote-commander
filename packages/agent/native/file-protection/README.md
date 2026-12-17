@@ -59,6 +59,10 @@ case-sensitive host, clang-cl requires a case-insensitive VFS overlay for the
 SDK headers. The adapter is only a COFF object, not an installable driver.
 The freestanding event-test executable tests classifications and decisions
 in Windows user mode; it does not intercept real filesystem requests.
+The native NTFS identity helper uses a volume serial and 128-bit file ID from
+an actual open handle. CI checks real hardlinks, renames with a retained handle,
+replacement at the original name, and directory junctions. The helper is
+user-mode only and is not yet connected to the minifilter resolver.
 
 Remaining: trusted process attribution, race-safe identity and target-name
 resolution, minifilter registration and lifetime management, paging and

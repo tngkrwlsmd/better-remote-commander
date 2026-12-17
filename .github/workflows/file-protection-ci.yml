@@ -119,6 +119,42 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $output -notcontains 'BRC_WINDOWS_EVENT_PASS 24/24') { throw 'Event test failed' }
           $output
           'Windows kernel interception is not implemented or tested by this job.' | Out-File -Append $env:GITHUB_STEP_SUMMARY
+      - name: Real NTFS file identity and junction tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP 'native-file-protection'
+          $src = Join-Path $env:GITHUB_WORKSPACE 'packages/agent/native/file-protection/windows'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs -or $LASTEXITCODE -ne 0) { throw 'Visual C++ tools unavailable' }
+          $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+          if (!(Test-Path -LiteralPath $vcvars)) { throw 'vcvars64 unavailable' }
+          $build = Join-Path $tmp 'build-identity.cmd'
+          @"
+          @echo off
+          call "$vcvars" >nul
+          if errorlevel 1 exit /b 1
+          cl.exe /nologo /std:c11 /W4 /WX /O2 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "$src\file-identity-test.c" /Fo:"$tmp\file-identity-test.obj" /Fe:"$tmp\file-identity-test.exe" /link kernel32.lib
+          exit /b %ERRORLEVEL%
+          "@ | Set-Content -LiteralPath $build -Encoding ascii
+          & cmd.exe /d /c $build
+          if ($LASTEXITCODE -ne 0) { throw 'Windows native identity test build failed' }
+          $fixture = Join-Path $tmp 'identity-fixture'
+          $folder = Join-Path $fixture 'folder'
+          New-Item -ItemType Directory -Path $folder -Force | Out-Null
+          [IO.File]::WriteAllText((Join-Path $folder 'inside.txt'),'synthetic fixture')
+          $junction = Join-Path $fixture 'junction'
+          New-Item -ItemType Junction -Path $junction -Target $folder | Out-Null
+          try {
+            $output = & "$tmp/file-identity-test.exe" $fixture
+            if ($LASTEXITCODE -ne 0 -or $output -notcontains 'BRC_WINDOWS_IDENTITY_PASS 11/11') { $output; throw 'Native file identity verification failed' }
+            $output
+          } finally {
+            # Remove the junction itself, not its target.
+            if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction) }
+            if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
+          }
       - name: Remove ephemeral WDK files
         if: always()
         shell: pwsh
