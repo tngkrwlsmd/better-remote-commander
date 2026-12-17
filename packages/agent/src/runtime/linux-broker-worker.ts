@@ -92,6 +92,7 @@ export class LinuxBrokerWorker implements ProtectedWorker<{generation:string;ino
  }
  async activate(snapshot:DraftSnapshot){
   if(this.socket)throw Error('Previous protected worker still connected');
+  await this.control('recover');
   const plan=await this.compile(snapshot);
   const id=String((randomBytes(8).readBigUInt64LE()&0x3fffffffffffffffn)|0x6000000000000000n);
   await this.control('apply',id,plan.text);

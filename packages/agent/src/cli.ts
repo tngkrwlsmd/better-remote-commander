@@ -30,7 +30,8 @@ import { synchronizeSavedRemoval,hasPendingRemoval } from './transport/unregiste
 import { callTool, listTools } from './dispatcher.js';
 import { closeCommandSessions } from './tools/command-session.js';
 import { VERSION as CORE_VERSION } from './core/version.js';
-import { setCurrentClient } from './context.js';
+import { getCallContext,setCurrentClient } from './context.js';
+import {startManagedProtection} from './runtime/managed-protection-startup.js';
 import { activity } from './runtime/activity.js';
 import { listenForTerminalShortcuts } from './terminal-shortcuts.js';
 import { createTerminalPrompts, resolveStartupConnection, shouldPromptForConnection, type ConnectionOptions } from './terminal-setup.js';
@@ -77,6 +78,18 @@ if (flag('help')) {
     'Diagnostics are live-only: no tool history or activity log is written to disk.',
   ].join('\n'));
   process.exit(0);
+}
+
+// Only a trusted local service may select the managed mode. No fallback to
+// an unrestricted agent if configuration or protection startup fails.
+const managedSocket=process.env.BRC_MANAGED_PROTECTION_SOCKET;
+if(managedSocket!==undefined){
+  if(!managedSocket||process.platform!=='linux'||!process.getuid||process.getuid()===0||!flag('non-interactive')||process.argv.slice(2).some(a=>/^--(?:setup|auto-connect|allow-dir|logout|forget-relay|install-service|uninstall-service|list-plugins|add-plugin|remove-plugin|enable-plugin|disable-plugin|update-plugins)(?:=|$)/.test(a))){
+    console.error('Invalid managed protection startup configuration');process.exit(2);
+  }
+  // Until plugin lifecycle is moved inside the isolated worker, remote plugin
+  // administration and automatic installs on the control account are disabled.
+  process.env.BRC_PLUGINS='none';process.env.BRC_PLUGIN_REMOTE_ADMIN='0';
 }
 
 if (flag('logout') || flag('forget-relay')) {
@@ -200,6 +213,8 @@ const foregroundControls = !connection.nonInteractive && (connection.interactive
 const settingsHint = controlHint(!!process.stdin.isTTY);
 let activeCredentials: DeviceCredentials = creds;
 let client: WsClient;
+let managedPolicy:Awaited<ReturnType<typeof startManagedProtection>>|undefined;
+let managedStartup:ReturnType<typeof startManagedProtection>|undefined;
 let shortcuts: ReturnType<typeof listenForTerminalShortcuts> | undefined;
 let livePrompts: ReturnType<typeof createTerminalPrompts> | undefined;
 let settingsOpen = false;
@@ -225,7 +240,10 @@ function start(c: DeviceCredentials): void {
   activeCredentials = c;
   const next: WsClient = new WsClient({
     relayUrl: c.relayUrl, token: c.deviceToken, deviceId: c.deviceId, name: c.name,
-    agentVersion: AGENT_VERSION, coreVersion: CORE_VERSION, tools, callTool, log,
+    agentVersion: AGENT_VERSION, coreVersion: CORE_VERSION, tools, log,
+    filePermissions:managedPolicy,
+    callTool:managedPolicy?(name,args)=>managedPolicy!.dispatch(name,args,getCallContext()?.signal):callTool,
+    onStopped:managedPolicy?()=>shutdown('Protected agent stopped'):undefined,
     onConnected: () => { if (!pluginSetupStarted) setImmediate(startPluginSetup); },
     onUnauthorized: async (code) => {
       if (shuttingDown || client !== next) return true;
@@ -303,20 +321,29 @@ function shutdown(reason: string): void {
   import('./runtime/resource-limits.js').then(({ stopResourceMaintenance }) => stopResourceMaintenance()).catch(() => {});
   import('./runtime/worker-coordination.js').then(({ workerCoordinator }) => workerCoordinator.clear()).catch(() => {});
   // Persist debounced background config writes (usage stats) and stop plugin processes, bounded wait.
-  const exit = () => process.exit(0);
-  const timer = setTimeout(exit, 2500);
+  let code=0;
+  const exit = () => process.exit(code);
+  // In managed mode do not report successful shutdown before native drain.
+  // The broker has its own bounded control deadline; a hard deadline exits
+  // nonzero and leaves independent broker supervision responsible for drain.
+  const timer = setTimeout(()=>{if(managedSocket!==undefined)code=2;exit();},managedSocket!==undefined?150000:2500);
   Promise.allSettled([
     import('./core/config-manager.js').then(({ configManager }) => configManager.flush()),
     import('./plugins/host.js').then(({ stopAllPlugins }) => stopAllPlugins()),
     closeCommandSessions(),
     activity.close(),
+    (async()=>{if(managedStartup)await managedStartup;await managedPolicy?.shutdown();})().catch(()=>{code=2;}),
   ]).finally(() => { clearTimeout(timer); setTimeout(exit, 50); });
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-start(creds);
-if (foregroundControls) {
+if(managedSocket!==undefined){
+  try{managedStartup=startManagedProtection(managedSocket);managedPolicy=await managedStartup;}
+  catch{console.error('Managed file protection initialization failed; agent did not connect');await activity.close();process.exit(2);}
+}
+if(!shuttingDown)start(creds);
+if (foregroundControls&&!shuttingDown) {
   console.log(settingsHint);
   armShortcuts();
 }

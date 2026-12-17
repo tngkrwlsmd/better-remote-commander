@@ -53,6 +53,75 @@ try{
  console.log('BRC_PRIVILEGED_BROKER_REAL_AGENT_PASS');
 }finally{worker.destroy();}
 
+// Boot the actual packaged CLI under the unprivileged control UID.
+const {spawn}=await import('node:child_process');
+const {randomBytes,randomUUID}=await import('node:crypto');
+const cliHome='/control-peer-policy/cli';
+await fs.mkdir(cliHome,{mode:0o700});
+process.env.BRC_HOME='/control-peer-policy/relay';
+process.env.HOME='/control-peer-policy';
+process.env.BRC_PLUGINS='none';
+const {buildRelay}=await import('/brc/packages/relay/dist/app.js');
+const cliPassword=randomBytes(24).toString('hex'),cliId=randomUUID();
+const relay=buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3299',trustProxy:false,dbFile:':memory:',sessionSecret:randomBytes(32).toString('hex'),adminUser:'fixture',adminPassword:cliPassword,relayVersion:'test'},()=>{});
+let cli;
+async function stopCli(){
+ if(!cli)return;
+ const old=cli;cli=undefined;
+ if(old.child.exitCode===null&&old.child.signalCode===null)old.child.kill('SIGTERM');
+ let timer;
+ try{
+  const result=await Promise.race([old.closed,new Promise((_,reject)=>{timer=setTimeout(()=>{old.child.kill('SIGKILL');reject(Error('CLI shutdown timeout'));},30000);})]);
+  assert.equal(result.code,0,old.output.slice(-2000));
+ }finally{clearTimeout(timer);}
+}
+try{
+ await new Promise((r,j)=>{relay.http.once('error',j);relay.http.listen(0,'127.0.0.1',r);});
+ const base='http://127.0.0.1:'+relay.http.address().port;
+ const owner=relay.store.getUserByName('fixture').id,token=relay.store.issueDeviceToken(cliId,owner,'CLI guest',process.platform);
+ function launch(endpoint){
+  const child=spawn(process.execPath,['/brc/packages/agent/dist/cli.js','--non-interactive','--no-plugins'],{env:{...process.env,HOME:cliHome,BRC_HOME:cliHome,BRC_RELAY:base,BRC_TOKEN:token,BRC_DEVICE_ID:cliId,BRC_NAME:'CLI guest',BRC_MANAGED_PROTECTION_SOCKET:endpoint},stdio:['ignore','pipe','pipe']});
+  const record={child,output:'',closed:null};
+  for(const stream of [child.stdout,child.stderr])stream.on('data',b=>{record.output=(record.output+b).slice(-4096);});
+  record.closed=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',(code,signal)=>resolve({code,signal}));});
+  return record;
+ }
+ const until=async(predicate,record)=>{
+  for(let i=0;i<400;i++){if(predicate())return;if(record.child.exitCode!==null)throw Error('CLI exited: '+record.output.slice(-2000));await new Promise(r=>setTimeout(r,50));}
+  throw Error('CLI readiness timeout: '+record.output.slice(-2000));
+ };
+ const broken=launch('/brc-broker-socket/missing.sock');
+ const brokenResult=await broken.closed;
+ assert.equal(brokenResult.code,2);assert.ok(!relay.hub.get(cliId));
+ cli=launch(socket);await until(()=>relay.hub.get(cliId)?.filePermissions,cli);
+ const post=(p,b,cookie='')=>fetch(base+p,{method:'POST',headers:{cookie,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams(b),redirect:'manual'});
+ const login=await post('/auth/login',{username:'fixture',password:cliPassword,returnTo:'/brc'});
+ assert.equal(login.status,302);
+ const cookie=login.headers.get('set-cookie').split(';')[0];
+ const {csrf}=await (await fetch(base+'/api/session/status',{headers:{cookie}})).json();
+ const request=over=>post('/brc/file-permissions',{device_id:cliId,csrf,kind:'file',action:'list',...over},cookie);
+ const read=name=>relay.hub.call(cliId,'read_files',{path:work,files:[{path:name}]});
+ const run=command=>relay.hub.call(cliId,'run_command',{cwd:work,command,raw:true});
+ assert.ok(!(await read('one')).isError);
+ assert.equal((await request({action:'add',path:file,read:'deny',write:'allow',delete:'allow'})).status,303);
+ assert.equal((await read('one')).isError,true);assert.ok(!(await read('two')).isError);
+ assert.notEqual((await run('cat one')).structuredContent.exitCode,0);
+ await stopCli();
+ for(let i=0;i<200&&relay.hub.get(cliId);i++)await new Promise(r=>setTimeout(r,50));
+ assert.ok(!relay.hub.get(cliId));
+ cli=launch(socket);await until(()=>relay.hub.get(cliId)?.filePermissions,cli);
+ assert.equal((await read('one')).isError,true);assert.ok(!(await read('two')).isError);
+ const list=await (await request({format:'json'})).json();
+ assert.equal(list.rules.length,1);
+ assert.equal((await request({action:'remove',id:list.rules[0].id})).status,303);
+ assert.ok(!(await read('one')).isError);
+ await stopCli();
+ console.log('BRC_PACKAGED_MANAGED_CLI_RESTART_PASS');
+}finally{
+ await stopCli();
+ relay.http.closeAllConnections();await relay.close();
+}
+
 // Reuse the real agent-side managed adapter with a separate control identity.
 const {LinuxBrokerWorker}=await import('/brc/packages/agent/dist/runtime/linux-broker-worker.js');
 const {ManagedFilePermissions}=await import('/brc/packages/agent/dist/runtime/managed-file-permissions.js');

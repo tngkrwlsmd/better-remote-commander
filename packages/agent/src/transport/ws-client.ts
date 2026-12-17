@@ -35,6 +35,8 @@ export interface WsClientOptions {
   onUnauthorized?: (code:number) => Promise<boolean>;
   /** Called after each successful connect (hello sent). */
   onConnected?: () => void;
+  /** Local protection supervisor must be notified on fatal/explicit stop. */
+  onStopped?: () => void;
   /** Trusted local supervisor may supply its own policy store. Not a remote option. */
   filePermissions?: FilePermissions;
   /** Max tool calls executing at once (default 4, env BRC_MAX_CONCURRENCY, hard cap 16). */
@@ -109,6 +111,7 @@ export class WsClient {
     const ws = this.ws;
     this.ws = null;
     ws?.close(1000, 'agent stopped');
+    this.opts.onStopped?.();
   }
 
   private connect(): void {

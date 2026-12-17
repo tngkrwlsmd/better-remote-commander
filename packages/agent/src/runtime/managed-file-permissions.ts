@@ -15,6 +15,17 @@ export interface ProtectedWorker<T> {
  * Normal, unprovisioned agents continue to use the draft-only store. */
 export class ManagedFilePermissions<T> extends FilePermissions {
  private transition=false;
+ private closing=false;
+ private transitionDone?:Promise<void>;
+ private endTransition?:()=>void;
+ private shutdownTask?:Promise<void>;
+ private begin(){
+  this.transition=true;
+  this.transitionDone=new Promise(resolve=>{this.endTransition=resolve;});
+ }
+ private end(){
+  this.transition=false;this.endTransition?.();this.endTransition=undefined;this.transitionDone=undefined;
+ }
  private inFlight=0;
  private activeRevision:number|undefined;
  private stopping?:Promise<void>;
@@ -25,7 +36,7 @@ export class ManagedFilePermissions<T> extends FilePermissions {
  }
  override assertWorkAvailable(){
   super.assertWorkAvailable();
-  if(this.transition||this.activeRevision===undefined||this.draftSnapshot().revision!==this.activeRevision)this.unavailable();
+  if(this.closing||this.transition||this.activeRevision===undefined||this.draftSnapshot().revision!==this.activeRevision)this.unavailable();
  }
  private async quiesce(){
   this.activeRevision=undefined;this.lastActivation=undefined;
@@ -36,34 +47,39 @@ export class ManagedFilePermissions<T> extends FilePermissions {
  }
  private async activate(){
   super.assertWorkAvailable();
+  if(this.closing)this.unavailable();
   const snapshot=this.draftSnapshot();
   try{
    const activation=await this.worker.activate(snapshot);
    await this.worker.verify();
-   if(this.draftSnapshot().revision!==snapshot.revision)this.unavailable();
+   if(this.closing||this.draftSnapshot().revision!==snapshot.revision)this.unavailable();
    this.lastActivation=activation;this.activeRevision=snapshot.revision;
   }catch(e){await this.quiesce();throw e;}
  }
  async initialize(){
-  if(this.transition||this.inFlight)this.unavailable();
-  this.transition=true;this.activeRevision=undefined;
-  try{await this.quiesce();await this.activate();}finally{this.transition=false;}
+  if(this.closing||this.transition||this.inFlight)this.unavailable();
+  this.begin();this.activeRevision=undefined;
+  try{await this.quiesce();await this.activate();}finally{this.end();}
  }
- async shutdown(){
-  if(this.transition)this.unavailable();
-  this.transition=true;
-  try{await this.quiesce();}finally{this.transition=false;}
+ shutdown():Promise<void>{
+  this.closing=true;this.activeRevision=undefined;
+  if(!this.shutdownTask)this.shutdownTask=(async()=>{
+   await this.transitionDone;
+   await this.quiesce();
+  })();
+  return this.shutdownTask;
  }
  override async admin(req:FilePermissionRequest):Promise<FilePermissionReply>{
   if(req.action==='list'||req.action==='browse')return super.admin(req);
-  if(this.transition||this.inFlight)return {error:'작업 또는 정책 변경이 진행 중입니다. 완료 후 다시 시도하세요.'};
-  this.transition=true;
+  if(this.closing||this.transition||this.inFlight)return {error:'작업 또는 정책 변경이 진행 중입니다. 완료 후 다시 시도하세요.'};
+  this.begin();
   const old=this.activeRevision;
   this.activeRevision=undefined;
   try{
    // A completed RPC may have left background descendants or mapped handles.
    // Drain them before saving a revision, not merely before publishing it.
    await this.quiesce();
+   if(this.closing)this.unavailable();
    const reply=await super.admin(req);
    if(reply.error){
     // Never resume the old worker. Re-launch the unchanged verified draft
@@ -74,17 +90,22 @@ export class ManagedFilePermissions<T> extends FilePermissions {
    await this.activate();
    return reply;
   }catch{return {error:'보호 정책을 활성화하거나 확인할 수 없습니다. 원격 작업을 중지했습니다.'};}
-  finally{this.transition=false;}
+  finally{this.end();}
  }
- async dispatch(name:string,args:Record<string,unknown>):Promise<unknown>{
-  this.assertWorkAvailable();
+ async dispatch(name:string,args:Record<string,unknown>,signal?:AbortSignal):Promise<unknown>{
+  this.assertWorkAvailable();signal?.throwIfAborted();
   this.inFlight++;
+  // Cancellation must stop the actual worker scope, including descendants.
+  // Never dispatch locally when cancellation or verification fails.
+  const abort=()=>{void this.quiesce().catch(()=>{});};
+  signal?.addEventListener('abort',abort,{once:true});
   try{
    await this.worker.verify();
    // No policy mutation can interleave with verification and dispatch.
-   this.assertWorkAvailable();
-   return await this.worker.call(name,args);
+   this.assertWorkAvailable();signal?.throwIfAborted();
+   const result=await this.worker.call(name,args);
+   signal?.throwIfAborted();return result;
   }catch(e){await this.quiesce();throw e;}
-  finally{this.inFlight--;}
+  finally{signal?.removeEventListener('abort',abort);this.inFlight--;}
  }
 }

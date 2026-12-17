@@ -12,7 +12,7 @@
                   "dist"
               ],
     "scripts":  {
-                    "build":  "tsc -p tsconfig.json",
+                    "build":  "tsc -p tsconfig.json && node scripts/copy-protection-compiler.mjs",
                     "start":  "node dist/cli.js",
                     "dev":  "tsc -p tsconfig.json --watch"
                 },
