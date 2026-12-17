@@ -39,9 +39,12 @@ $serviceKey="HKLM:\SYSTEM\CurrentControlSet\Services\$name"
 $cert=$null;$created=$false;$loaded=$false;$launcher=$null
 try {
  foreach($sub in @('public','private','individual','readonly','no-create','backup','read-denied')){New-Item -ItemType Directory -Path (Join-Path $fixture $sub) -Force|Out-Null}
- foreach($relative in @('public/a.txt','private/a.txt','individual/keep.txt','individual/other.txt','readonly/old.txt','no-create/old.txt','backup/old.txt','read-denied/old.txt')){[IO.File]::WriteAllText((Join-Path $fixture $relative),'synthetic fixture')}
+ foreach($relative in @('public/a.txt','private/a.txt','private/later.txt','individual/keep.txt','individual/other.txt','readonly/old.txt','no-create/old.txt','backup/old.txt','read-denied/old.txt')){[IO.File]::WriteAllText((Join-Path $fixture $relative),'synthetic fixture')}
+ New-Item -ItemType HardLink -Path (Join-Path $fixture 'public/private-alias.txt') -Target (Join-Path $fixture 'private/a.txt')|Out-Null
+ New-Item -ItemType HardLink -Path (Join-Path $fixture 'public/keep-alias.txt') -Target (Join-Path $fixture 'individual/keep.txt')|Out-Null
  $plan=Join-Path $Work 'fixture-policy.bin'
- & node.exe "$Source/policy-plan.mjs" $fixture $plan
+ $objectPlan=Join-Path $Work 'fixture-objects.bin'
+ & node.exe "$Source/policy-plan.mjs" $fixture $plan $worker $objectPlan
  if($LASTEXITCODE -or !(Test-Path -LiteralPath $plan)){throw 'Web policy compilation failed'}
  $ntName=& $worker --name $fixture
  if($LASTEXITCODE -or !$ntName){throw 'Resolve NT volume path failed'}
@@ -59,6 +62,7 @@ try {
  $created=$true
  New-ItemProperty -LiteralPath $serviceKey -Name FixtureRoot -PropertyType String -Value $ntName -Force|Out-Null
  New-ItemProperty -LiteralPath $serviceKey -Name FixtureRules -PropertyType Binary -Value ([IO.File]::ReadAllBytes($plan)) -Force|Out-Null
+ New-ItemProperty -LiteralPath $serviceKey -Name FixtureObjectRules -PropertyType Binary -Value ([IO.File]::ReadAllBytes($objectPlan)) -Force|Out-Null
  # Dedicated launcher is gated until the filter has registered it.
  $gate=Join-Path $Work "fixture-go-$tag"
  $out=Join-Path $Work "fixture-out-$tag"
@@ -109,12 +113,15 @@ exit $LASTEXITCODE
  # The PowerShell launcher itself is ordinary. Only its subsequently created
  # children are scoped. These checks use the same owner and same NTFS ACLs.
  if([IO.File]::ReadAllText((Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner precondition failed'}
+ New-Item -ItemType HardLink -Path (Join-Path $fixture 'public/later-alias.txt') -Target (Join-Path $fixture 'private/later.txt')|Out-Null
+ Move-Item -LiteralPath (Join-Path $fixture 'individual/keep.txt') -Destination (Join-Path $fixture 'public/owner-moved.txt')
+ [IO.File]::WriteAllText((Join-Path $fixture 'individual/keep.txt'),'replacement')
  New-Item -ItemType File -Path $gate|Out-Null
  if(!$launcher.WaitForExit(60000)){throw 'Fixture launcher timed out'}
  $code=$launcher.ExitCode
  $result=Get-Content -LiteralPath $out
  $result
- if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 34/34'){throw 'Real kernel fixture test failed'}
+ if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 42/42'){throw 'Real kernel fixture test failed'}
  if([IO.File]::ReadAllText((Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner access or contents changed'}
  if($result -notcontains 'BRC_WINDOWS_NATIVE_AGENT_PASS 6'){throw 'Real BRC integration failed'}
  'BRC_WINDOWS_KERNEL_OWNER_UNAFFECTED'

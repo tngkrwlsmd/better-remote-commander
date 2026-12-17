@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
+import {execFileSync} from 'node:child_process';
 const root=await fs.realpath(process.argv[2]);
 assert.equal(process.env.GITHUB_ACTIONS,'true');
 assert.equal(process.platform,'win32');
@@ -42,6 +43,7 @@ try{
  const snapshot=new FilePermissions(process.env.BRC_HOME).draftSnapshot();
  assert.equal(snapshot.rules.length,rules.length);
  const buf=Buffer.alloc(4+528*snapshot.rules.length);buf.writeUInt32LE(snapshot.rules.length);
+ const objects=new Map();
  for(const [i,r] of snapshot.rules.entries()){
   const real=await fs.realpath(r.path),st=await fs.stat(real,{bigint:true});
   assert.equal(real,r.path);assert.equal(st.dev+':'+st.ino+':'+st.birthtimeNs,r.identity);
@@ -52,7 +54,27 @@ try{
   const encoded=Buffer.from('\\'+rel,'utf16le');assert.ok(mask&&encoded.length<520);
   const offset=4+528*i;
   buf.writeUInt32LE(mask,offset);buf.writeUInt32LE(r.kind==='folder'?1:0,offset+4);encoded.copy(buf,offset+8);
+  const stack=[real];
+  while(stack.length){
+   const p=stack.pop(),entry=await fs.lstat(p);
+   assert.ok(!entry.isSymbolicLink()&&(entry.isDirectory()||entry.isFile()));
+   const key=execFileSync(process.argv[4],['--id',p],{encoding:'utf8',timeout:5000}).trim();
+   assert.match(key,/^[a-f0-9]{16} [a-f0-9]{32}$/);
+   const bits=entry.isDirectory()?mask:mask&11;
+   if(bits)objects.set(key,(objects.get(key)||0)|bits);
+   assert.ok(objects.size<=512);
+   if(entry.isDirectory())for(const name of await fs.readdir(p))stack.push(path.join(p,name));
+  }
  }
+ const identity=Buffer.alloc(4+32*objects.size);identity.writeUInt32LE(objects.size);
+ let index=0;
+ for(const [key,mask] of objects){
+  const [volume,id]=key.split(' '),offset=4+32*index++;
+  identity.writeBigUInt64LE(BigInt('0x'+volume),offset);Buffer.from(id,'hex').copy(identity,offset+8);
+  identity.writeUInt32LE(mask,offset+24);
+ }
+ await fs.writeFile(process.argv[5],identity,{flag:'wx'});
  await fs.writeFile(process.argv[3],buf,{flag:'wx'});
+ console.log('BRC_WINDOWS_OBJECT_RULES_COMPILED '+objects.size);
  console.log('BRC_WINDOWS_WEB_POLICY_SAVED '+snapshot.rules.length);
 }finally{client?.stop();setFilePermissions(undefined);relay.http.closeAllConnections();await relay.close();await configManager.close();}

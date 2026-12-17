@@ -12,6 +12,12 @@ struct raw_rule {ULONG mask,folder;WCHAR relative[260];};
 struct native_rule {ULONG mask,folder;UNICODE_STRING path;WCHAR buffer[1284];};
 static struct native_rule Rules[MAX_RULES];
 static ULONG RuleCount;
+#define MAX_OBJECTS 512
+struct raw_object_rule {ULONGLONG volume;UCHAR id[16];ULONG mask,reserved;};
+static struct raw_object_rule Objects[MAX_OBJECTS];
+static ULONG ObjectCount;
+static UCHAR ObjectData[4+MAX_OBJECTS*sizeof(struct raw_object_rule)+64];
+C_ASSERT(sizeof(struct raw_object_rule)==32);
 static UCHAR RuleData[4+MAX_RULES*sizeof(struct raw_rule)+64];
 C_ASSERT(sizeof(struct raw_rule)==528);
 
@@ -68,6 +74,20 @@ static NTSTATUS read_config(PUNICODE_STRING registry,ULONG *pid){
   s=RtlAppendUnicodeToString(&Rules[i].path,r.relative);if(!NT_SUCCESS(s))goto done;
  }
  RuleCount=count;
+ RtlInitUnicodeString(&name,L"FixtureObjectRules");
+ s=ZwQueryValueKey(key,&name,KeyValuePartialInformation,ObjectData,sizeof(ObjectData),&returned);
+ if(!NT_SUCCESS(s))goto done;
+ PKEY_VALUE_PARTIAL_INFORMATION oi=(PKEY_VALUE_PARTIAL_INFORMATION)ObjectData;
+ if(oi->Type!=REG_BINARY||oi->DataLength<4){s=STATUS_INVALID_PARAMETER;goto done;}
+ RtlCopyMemory(&count,oi->Data,4);
+ if(!count||count>MAX_OBJECTS||oi->DataLength!=4+count*sizeof(struct raw_object_rule)){s=STATUS_INVALID_PARAMETER;goto done;}
+ for(ULONG i=0;i<count;i++){
+  struct raw_object_rule *r=&Objects[i];
+  RtlCopyMemory(r,oi->Data+4+i*sizeof(*r),sizeof(*r));
+  BOOLEAN nonzero=FALSE;for(ULONG j=0;j<16;j++)if(r->id[j])nonzero=TRUE;
+  if(!nonzero||!r->mask||r->mask>BRC_ALL||r->reserved){s=STATUS_INVALID_PARAMETER;goto done;}
+ }
+ ObjectCount=count;
  RtlInitUnicodeString(&name,L"FixtureLauncherPid");
  s=ZwQueryValueKey(key,&name,KeyValuePartialInformation,storage,sizeof(storage),&returned);
  if(!NT_SUCCESS(s))goto done;
@@ -97,6 +117,38 @@ static ULONG path_mask(PUNICODE_STRING name,int *directory){
  }
  return mask;
 }
+static ULONG identity_mask(const FILE_ID_INFORMATION *identity){
+ ULONG mask=0;
+ for(ULONG i=0;i<ObjectCount;i++){
+  if(Objects[i].volume==identity->VolumeSerialNumber&&
+     RtlCompareMemory(Objects[i].id,identity->FileId.Identifier,16)==16)mask|=Objects[i].mask;
+ }
+ return mask;
+}
+/* Synthetic NTFS fixture only. Open the existing target for attributes
+ * below this filter, without creating/truncating or changing ACLs.
+ * This is evidence at lookup time, NOT an atomic pre-create binding:
+ * production must still solve concurrent rename/reparse/replace races. */
+static NTSTATUS probe_existing(PCFLT_RELATED_OBJECTS objects,PUNICODE_STRING name,ULONG *mask,int *directory){
+ if(KeGetCurrentIrql()!=PASSIVE_LEVEL||KeAreAllApcsDisabled()||IoGetTopLevelIrp()!=NULL)return STATUS_INVALID_DEVICE_STATE;
+ OBJECT_ATTRIBUTES oa;IO_STATUS_BLOCK ios={0};HANDLE h=NULL;PFILE_OBJECT file=NULL;
+ InitializeObjectAttributes(&oa,name,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
+ NTSTATUS s=FltCreateFileEx(Filter,objects->Instance,&h,&file,FILE_READ_ATTRIBUTES|SYNCHRONIZE,&oa,&ios,
+  NULL,0,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_OPEN,
+  FILE_SYNCHRONOUS_IO_NONALERT,NULL,0,0);
+ if(!NT_SUCCESS(s))return s;
+ FILE_ID_INFORMATION id={0};FILE_STANDARD_INFORMATION standard={0};ULONG returned=0;
+ s=FltQueryInformationFile(objects->Instance,file,&id,sizeof(id),FileIdInformation,&returned);
+ if(NT_SUCCESS(s)&&returned!=sizeof(id))s=STATUS_INFO_LENGTH_MISMATCH;
+ if(NT_SUCCESS(s)){
+  BOOLEAN nonzero=FALSE;for(ULONG j=0;j<16;j++)if(id.FileId.Identifier[j])nonzero=TRUE;
+  if(!nonzero)s=STATUS_DATA_ERROR;
+ }
+ if(NT_SUCCESS(s))s=FltQueryInformationFile(objects->Instance,file,&standard,sizeof(standard),FileStandardInformation,&returned);
+ if(NT_SUCCESS(s)&&returned!=sizeof(standard))s=STATUS_INFO_LENGTH_MISMATCH;
+ if(NT_SUCCESS(s)){*mask|=identity_mask(&id);*directory=standard.Directory?1:0;}
+ FltClose(h);ObDereferenceObject(file);return s;
+}
 static BOOLEAN contains_rule(PUNICODE_STRING name){
  for(ULONG i=0;i<RuleCount;i++){
   if(name->Length<Rules[i].path.Length&&within(name,&Rules[i].path))return TRUE;
@@ -116,6 +168,12 @@ static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATE
  if(!NT_SUCCESS(s))return deny(data);
  int directory=0;
  ULONG mask=path_mask(&info->Name,&directory);
+ if(within(&Root,&info->Name)){
+  s=probe_existing(objects,&info->Name,&mask,&directory);
+  if(!NT_SUCCESS(s)&&s!=STATUS_OBJECT_NAME_NOT_FOUND&&s!=STATUS_OBJECT_PATH_NOT_FOUND&&s!=STATUS_NO_SUCH_FILE){
+   FltReleaseFileNameInformation(info);return deny(data);
+  }
+ }
  FltReleaseFileNameInformation(info);
  if(!mask)return FLT_PREOP_SUCCESS_NO_CALLBACK;
  PFLT_IO_PARAMETER_BLOCK io=data->Iopb;
@@ -166,7 +224,13 @@ static FLT_PREOP_CALLBACK_STATUS pre_set_information(PFLT_CALLBACK_DATA data,PCF
  NTSTATUS s=FltGetFileNameInformation(data,FLT_FILE_NAME_NORMALIZED|FLT_FILE_NAME_QUERY_DEFAULT,&src);
  if(!NT_SUCCESS(s))return deny(data);
  int dir=0;
- BOOLEAN blocked=(path_mask(&src->Name,&dir)&bits)!=0;
+ ULONG source_mask=path_mask(&src->Name,&dir);
+ if(within(&Root,&src->Name)){
+  FILE_ID_INFORMATION id={0};
+  if(!NT_SUCCESS(BrcQueryOpenedFileId(objects,&id))){FltReleaseFileNameInformation(src);return deny(data);}
+  source_mask|=identity_mask(&id);
+ }
+ BOOLEAN blocked=(source_mask&bits)!=0;
  if(mutation&&contains_rule(&src->Name))blocked=TRUE;
  FltReleaseFileNameInformation(src);
  if(blocked)return deny(data);
@@ -187,7 +251,14 @@ static FLT_PREOP_CALLBACK_STATUS pre_set_information(PFLT_CALLBACK_DATA data,PCF
       FLT_FILE_NAME_NORMALIZED|FLT_FILE_NAME_QUERY_DEFAULT,&dst);
   if(!NT_SUCCESS(s))return deny(data);
   ULONG rights=replace?(BRC_CREATE|BRC_WRITE|BRC_DELETE):BRC_CREATE;
-  blocked=(path_mask(&dst->Name,&dir)&rights)!=0;
+  ULONG destination_mask=path_mask(&dst->Name,&dir);
+  if(within(&Root,&dst->Name)){
+   s=probe_existing(objects,&dst->Name,&destination_mask,&dir);
+   if(!NT_SUCCESS(s)&&s!=STATUS_OBJECT_NAME_NOT_FOUND&&s!=STATUS_OBJECT_PATH_NOT_FOUND&&s!=STATUS_NO_SUCH_FILE){
+    FltReleaseFileNameInformation(dst);return deny(data);
+   }
+  }
+  blocked=(destination_mask&rights)!=0;
   if(replace&&contains_rule(&dst->Name))blocked=TRUE;
   FltReleaseFileNameInformation(dst);
   if(blocked)return deny(data);

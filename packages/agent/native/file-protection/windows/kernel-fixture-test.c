@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <wchar.h>
+#include "file-identity.h"
 static int count,fail;
 static void check(const char *name,BOOL ok){
  count++;if(!ok)fail++;printf("%s %s\n",ok?"PASS":"FAIL",name);
@@ -16,6 +17,14 @@ static DWORD open_error(const WCHAR *p,DWORD access,DWORD disposition,DWORD flag
  CloseHandle(h);return ERROR_SUCCESS;
 }
 int wmain(int argc,WCHAR **argv){
+ if(argc==3&&wcscmp(argv[1],L"--id")==0){
+  brc_windows_identity id={0};
+  brc_windows_identity repeat={0};
+  if(!brc_identity_from_path(argv[2],&id)||!brc_identity_from_path(argv[2],&repeat)||!brc_same_identity(&id,&repeat))return 2;
+  printf("%016llx ",(unsigned long long)id.volume_serial);
+  for(unsigned i=0;i<16;i++)printf("%02x",(unsigned int)id.file_id[i]);
+  printf("\n");return 0;
+ }
  if(argc==3&&wcscmp(argv[1],L"--name")==0){
   HANDLE h=CreateFileW(argv[2],FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,NULL);
   if(h==INVALID_HANDLE_VALUE)return 2;
@@ -81,6 +90,20 @@ int wmain(int argc,WCHAR **argv){
  join(q,argv[1],L"public\\read-leak.txt");
  check("read-denied source rename denied",!MoveFileExW(p,q,MOVEFILE_WRITE_THROUGH)&&GetLastError()==ERROR_ACCESS_DENIED);
  check("read-denied source delete allowed",DeleteFileW(p));
+ join(p,argv[1],L"public\\private-alias.txt");
+ check("preexisting descendant hardlink read denied by identity",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ check("preexisting descendant hardlink truncate denied",open_error(p,GENERIC_WRITE,TRUNCATE_EXISTING,0)==ERROR_ACCESS_DENIED);
+ join(p,argv[1],L"public\\keep-alias.txt");
+ check("individual hardlink delete denied by identity",!DeleteFileW(p)&&GetLastError()==ERROR_ACCESS_DENIED);
+ join(p,argv[1],L"public\\later-alias.txt");
+ check("owner-created later hardlink read denied by identity",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ join(p,argv[1],L"public\\owner-moved.txt");
+ check("owner-renamed object read denied by identity",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ check("owner-renamed object write denied by identity",open_error(p,GENERIC_WRITE,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ join(q,argv[1],L"public\\owner-moved-again.txt");
+ check("owner-renamed object cannot be moved by worker",!MoveFileExW(p,q,MOVEFILE_WRITE_THROUGH)&&GetLastError()==ERROR_ACCESS_DENIED);
+ join(p,argv[1],L"individual\\keep.txt");
+ check("replacement at registered path remains protected",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
  printf("BRC_WINDOWS_KERNEL_FIXTURE_%s %d/%d\n",fail?"FAIL":"PASS",count-fail,count);
  return fail?1:0;
 }

@@ -98,8 +98,14 @@ It never runs on user devices. This test intentionally does not claim
 complete object/alias resolution, paging, policy change, or production signing.
 The fixture also checks actual set-information requests for rename, link,
 delete and selected metadata operations, including destination rights and
-protected descendants. Unsupported information classes, name tunneling and
-concurrent namespace changes remain outside its certified coverage.
+protected descendants. The isolated fixture now also compiles actual 128-bit NTFS IDs and volume serials
+for existing selected files and descendants, queries existing objects with a
+non-destructive attribute open below the filter, and checks opened object IDs
+for selected metadata operations. It exercises hardlinks, aliases made after
+compilation, owner renames and replacement paths. These lookups are bounded to
+the synthetic root, not a production-wide race-safe resolver. Unsupported
+information classes, name tunneling and concurrent namespace changes remain
+outside its certified coverage.
 A trusted
 launcher, protected callback lifetime, async/paging attribution and a race-safe
 pre-create resolver still need to be integrated.
