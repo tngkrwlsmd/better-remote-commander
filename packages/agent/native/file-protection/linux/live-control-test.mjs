@@ -178,9 +178,10 @@ sys.exit(0 if ok else 1)`;
  async function ioTest(mode){
   const r=await policy.dispatch('run_command',{cwd:work,program:'/usr/bin/python3',argv:['-c',io,bulk,mode],timeout_ms:60000});
   assert.equal(r.structuredContent?.exitCode,0,JSON.stringify(r).slice(0,2000));
-  const output=r.content.filter(c=>c.type==='text').map(c=>c.text).join('\n');
-  const line=output.split('\n').find(l=>l.startsWith('BRC_BULK_IO'));
-  assert.ok(line);console.log(line);
+  const output=r.structuredContent.stdout;
+  assert.equal(typeof output,'string');assert.equal(r.structuredContent.outputTruncated,false);
+  const line=output.split('\n').find(l=>l.startsWith('BRC_BULK_IO '+mode+' workers=8 operations=16000 elapsed_ns='));
+  assert.ok(line,JSON.stringify(r.structuredContent).slice(0,1000));console.log(line);
  }
  await ioTest('allow');
  const initial=await policy.admin({action:'add',kind:'folder',path:bulk,rights:{read:false,write:true,create:true,delete:true}});
