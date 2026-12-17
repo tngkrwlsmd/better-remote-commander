@@ -66,22 +66,16 @@ try {
  # Dedicated launcher is gated until the filter has registered it.
  $gate=Join-Path $Work "fixture-go-$tag"
  $out=Join-Path $Work "fixture-out-$tag"
- $launcherScript=Join-Path $Work "launcher-$tag.ps1"
- @'
-param([string]$Gate,[string]$Worker,[string]$Fixture,[string]$Out,[string]$AgentTest)
-$ErrorActionPreference='Stop'
-$deadline=[DateTime]::UtcNow.AddMinutes(2)
-while(!(Test-Path -LiteralPath $Gate)){
- if([DateTime]::UtcNow -ge $deadline){exit 3}
- Start-Sleep -Milliseconds 50
-}
-& $Worker $Fixture *> $Out
-if($LASTEXITCODE){exit $LASTEXITCODE}
-& node.exe $AgentTest $Fixture *>> $Out
-exit $LASTEXITCODE
-'@ | Set-Content -LiteralPath $launcherScript -Encoding utf8
- $exe=(Get-Process -Id $PID).Path
- $launcher=Start-Process -FilePath $exe -ArgumentList @('-NoProfile','-NonInteractive','-File',"`"$launcherScript`"","`"$gate`"","`"$worker`"","`"$fixture`"","`"$out`"","`"$Source/agent-test.mjs`"") -PassThru
+ $ready=Join-Path $Work "fixture-ready-$tag"
+ $err=Join-Path $Work "fixture-error-$tag"
+ $node=(Get-Command node.exe -ErrorAction Stop).Source
+ $argsList=@('--launch',('"'+$fixture+'"'),('"'+$gate+'"'),('"'+$ready+'"'),('"'+$node+'"'),('"'+$Source+'/agent-test.mjs"'))
+ $launcher=Start-Process -FilePath $worker -ArgumentList $argsList -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+ $deadline=[DateTime]::UtcNow.AddSeconds(30)
+ while(!(Test-Path -LiteralPath $ready)){
+  if($launcher.HasExited -or [DateTime]::UtcNow -ge $deadline){throw 'Native fixture launcher failed to prepare inherited handles'}
+  Start-Sleep -Milliseconds 50
+ }
  New-ItemProperty -LiteralPath $serviceKey -Name FixtureLauncherPid -PropertyType DWord -Value $launcher.Id -Force|Out-Null
  foreach($suffix in @('Instances','Parameters\Instances')){
   $instances=Join-Path $serviceKey $suffix
@@ -117,11 +111,12 @@ exit $LASTEXITCODE
  Move-Item -LiteralPath (Join-Path $fixture 'individual/keep.txt') -Destination (Join-Path $fixture 'public/owner-moved.txt')
  [IO.File]::WriteAllText((Join-Path $fixture 'individual/keep.txt'),'replacement')
  New-Item -ItemType File -Path $gate|Out-Null
- if(!$launcher.WaitForExit(60000)){throw 'Fixture launcher timed out'}
+ if(!$launcher.WaitForExit(180000)){throw 'Fixture launcher timed out'}
  $code=$launcher.ExitCode
  $result=Get-Content -LiteralPath $out
  $result
- if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 42/42'){throw 'Real kernel fixture test failed'}
+ if(Test-Path -LiteralPath $err){Get-Content -LiteralPath $err}
+ if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 50/50'){throw 'Real kernel fixture test failed'}
  if([IO.File]::ReadAllText((Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner access or contents changed'}
  if($result -notcontains 'BRC_WINDOWS_NATIVE_AGENT_PASS 6'){throw 'Real BRC integration failed'}
  'BRC_WINDOWS_KERNEL_OWNER_UNAFFECTED'

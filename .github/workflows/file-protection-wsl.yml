@@ -3,8 +3,10 @@ on:
   push:
     branches: ['dev/file-protection-ci']
     paths:
-      - 'packages/agent/native/file-protection/wsl/**'
-      - 'packages/agent/native/file-protection/linux/protection.bpf.c'
+      - 'packages/agent/native/file-protection/**'
+      - 'packages/agent/src/**'
+      - 'packages/relay/src/**'
+      - 'packages/shared/src/**'
       - '.github/workflows/file-protection-wsl.yml'
   workflow_dispatch:
 permissions:
