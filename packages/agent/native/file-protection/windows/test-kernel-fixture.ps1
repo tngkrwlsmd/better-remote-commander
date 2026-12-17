@@ -13,8 +13,6 @@ foreach($f in @('ntoskrnl.lib','fltmgr.lib')){if(!(Test-Path (Join-Path $lib $f)
 $env:PATH=(Join-Path $env:ProgramFiles 'LLVM/bin')+';'+$env:PATH
 & clang-cl.exe /nologo /c /GS- /Zl /kernel /D_AMD64_ /DAMD64 /DNTDDI_VERSION=0x0A000000 /D_WIN32_WINNT=0x0A00 "/I$inc/km" "/I$inc/shared" "/I$inc/km/crt" "/I$inc/ucrt" "$Source/kernel-fixture-driver.c" "/Fo$Work/kernel-fixture-driver.obj"
 if($LASTEXITCODE){throw 'Driver compilation failed'}
-& lld-link.exe /driver /subsystem:native /entry:DriverEntry /machine:x64 /nodefaultlib /integritycheck "/out:$driver" "$Work/kernel-fixture-driver.obj" "$Work/kernel-scope.obj" "$lib/ntoskrnl.lib" "$lib/fltmgr.lib"
-if($LASTEXITCODE){throw 'Driver link failed'}
 $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if(!$vs -or $LASTEXITCODE){throw 'Visual C++ unavailable'}
@@ -24,11 +22,15 @@ $build=Join-Path $Work 'build-kernel-test.cmd'
 @echo off
 call "$vcvars" >nul
 if errorlevel 1 exit /b 1
+link.exe /nologo /kernel /driver /subsystem:native /entry:DriverEntry /machine:x64 /nodefaultlib /integritycheck /dynamicbase /nxcompat /fixed:no /release /align:4096 /filealign:512 /out:"$driver" "$Work/kernel-fixture-driver.obj" "$Work/kernel-scope.obj" "$lib/ntoskrnl.lib" "$lib/fltmgr.lib"
+if errorlevel 1 exit /b 1
 cl.exe /nologo /std:c11 /W4 /WX /O2 "$Source\kernel-fixture-test.c" /Fo:"$Work\kernel-fixture-test.obj" /Fe:"$Work\kernel-fixture-test.exe"
 exit /b %ERRORLEVEL%
 "@ | Set-Content -LiteralPath $build -Encoding ascii
 & cmd.exe /d /c $build
-if($LASTEXITCODE){throw 'Kernel fixture worker compile failed'}
+if($LASTEXITCODE){throw 'Microsoft kernel link or worker compile failed'}
+& llvm-readobj.exe --file-headers --sections --coff-basereloc $driver
+if($LASTEXITCODE){throw 'Driver PE inspection failed'}
 $worker=Join-Path $Work 'kernel-fixture-test.exe'
 $tag=[Guid]::NewGuid().ToString('N').Substring(0,12)
 $name="BrcKernelFixture$tag"
@@ -80,8 +82,21 @@ exit $LASTEXITCODE
   New-ItemProperty -LiteralPath $instance -Name Altitude -PropertyType String -Value '370123.73' -Force|Out-Null
   New-ItemProperty -LiteralPath $instance -Name Flags -PropertyType DWord -Value 0 -Force|Out-Null
  }
+ $loadStart=Get-Date
  & fltmc.exe load $name
- if($LASTEXITCODE){throw 'Actual fixture minifilter load failed'}
+ $loadCode=$LASTEXITCODE
+ if($loadCode){
+  $record=Get-ItemProperty -LiteralPath $serviceKey
+  if($null -ne $record.FixtureDriverStage){
+   "BRC_DRIVER_ENTRY_STAGE=$($record.FixtureDriverStage) STATUS=0x$('{0:X8}' -f [uint32]$record.FixtureDriverStatus)"
+  }else{'BRC_DRIVER_ENTRY_NOT_OBSERVED'}
+  foreach($log in @('System','Microsoft-Windows-CodeIntegrity/Operational')){
+   Get-WinEvent -FilterHashtable @{LogName=$log;StartTime=$loadStart.AddSeconds(-2)} -ErrorAction SilentlyContinue |
+    Where-Object {$_.Message -match [regex]::Escape($name) -or $_.Message -match 'brc-kernel-fixture'} |
+    Select-Object -First 8 Id,ProviderName,Message | Format-List
+  }
+  throw "Actual fixture minifilter load failed: $loadCode"
+ }
  $loaded=$true
  & fltmc.exe instances -f $name
  if($LASTEXITCODE){throw 'Filter instance check failed'}

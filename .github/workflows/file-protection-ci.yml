@@ -71,7 +71,7 @@ jobs:
         shell: bash
         run: rm -rf -- "$RUNNER_TEMP/native-file-protection"
   windows-events:
-    name: Windows WDK build and native event tests (not kernel enforcement)
+    name: Windows WDK, identity, and isolated kernel fixture
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -137,7 +137,7 @@ jobs:
           $output = & "$tmp/event-test.exe"
           if ($LASTEXITCODE -ne 0 -or $output -notcontains 'BRC_WINDOWS_EVENT_PASS 24/24') { throw 'Event test failed' }
           $output
-          'Windows kernel interception is not implemented or tested by this job.' | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          'The event and identity subtests alone do not prove kernel interception.' | Out-File -Append $env:GITHUB_STEP_SUMMARY
       - name: Real NTFS file identity and junction tests
         shell: pwsh
         run: |

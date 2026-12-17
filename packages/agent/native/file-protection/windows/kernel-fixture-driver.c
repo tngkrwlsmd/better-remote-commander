@@ -85,18 +85,30 @@ static const FLT_REGISTRATION Registration={
  .Flags=FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP,
  .OperationRegistration=Operations,.FilterUnloadCallback=unload,.InstanceSetupCallback=instance_setup
 };
+/* Test-only stage markers in the ephemeral service key. Never log file
+ * contents or alter boot policy. Distinguish loader from DriverEntry errors. */
+static VOID stage(PUNICODE_STRING registry,ULONG step,NTSTATUS status){
+ OBJECT_ATTRIBUTES oa;HANDLE key=NULL;
+ InitializeObjectAttributes(&oa,registry,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
+ if(!NT_SUCCESS(ZwOpenKey(&key,KEY_SET_VALUE,&oa)))return;
+ UNICODE_STRING a,b;RtlInitUnicodeString(&a,L"FixtureDriverStage");RtlInitUnicodeString(&b,L"FixtureDriverStatus");
+ (void)ZwSetValueKey(key,&a,0,REG_DWORD,&step,sizeof(step));
+ (void)ZwSetValueKey(key,&b,0,REG_DWORD,&status,sizeof(status));
+ ZwClose(key);
+}
 DRIVER_INITIALIZE DriverEntry;
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver,PUNICODE_STRING registry){
- ULONG pid=0;NTSTATUS s=read_config(registry,&pid);if(!NT_SUCCESS(s))return s;
+ stage(registry,1,STATUS_SUCCESS);
+ ULONG pid=0;NTSTATUS s=read_config(registry,&pid);stage(registry,2,s);if(!NT_SUCCESS(s))return s;
  PEPROCESS launcher=NULL;
- s=PsLookupProcessByProcessId(ULongToHandle(pid),&launcher);if(!NT_SUCCESS(s))return s;
- s=BrcStartScopeTracking();
+ s=PsLookupProcessByProcessId(ULongToHandle(pid),&launcher);stage(registry,3,s);if(!NT_SUCCESS(s))return s;
+ s=BrcStartScopeTracking();stage(registry,4,s);
  if(!NT_SUCCESS(s)){ObDereferenceObject(launcher);return s;}
- s=BrcEnrollTrustedLauncher(launcher);ObDereferenceObject(launcher);
+ s=BrcEnrollTrustedLauncher(launcher);ObDereferenceObject(launcher);stage(registry,5,s);
  if(!NT_SUCCESS(s)){(void)BrcStopScopeTracking();return s;}
- s=FltRegisterFilter(driver,&Registration,&Filter);
+ s=FltRegisterFilter(driver,&Registration,&Filter);stage(registry,6,s);
  if(!NT_SUCCESS(s)){(void)BrcStopScopeTracking();return s;}
- s=FltStartFiltering(Filter);
+ s=FltStartFiltering(Filter);stage(registry,7,s);
  if(!NT_SUCCESS(s)){FltUnregisterFilter(Filter);Filter=NULL;(void)BrcStopScopeTracking();}
  return s;
 }
