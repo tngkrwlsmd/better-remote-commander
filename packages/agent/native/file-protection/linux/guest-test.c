@@ -242,6 +242,28 @@ static void provision_tests(void){
  if(rmdir(pins)||rmdir(state)||rmdir(scope))die("provision directory cleanup");
  printf("BRC_STANDALONE_ENGINE_LIFECYCLE_PASS\n");
 }
+static int send_fixture_fd(int sock,const char *path){
+ int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return -1;
+ char payload='f';struct iovec iov={.iov_base=&payload,.iov_len=1};
+ union {struct cmsghdr alignment;char bytes[CMSG_SPACE(sizeof(int))];} control={0};
+ struct msghdr msg={.msg_iov=&iov,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control.bytes)};
+ struct cmsghdr *c=CMSG_FIRSTHDR(&msg);c->cmsg_level=SOL_SOCKET;c->cmsg_type=SCM_RIGHTS;c->cmsg_len=CMSG_LEN(sizeof(int));
+ memcpy(CMSG_DATA(c),&fd,sizeof(fd));ssize_t n=sendmsg(sock,&msg,0);int e=errno;close(fd);
+ if(n!=1){errno=n<0?e:EIO;return -1;}return 0;
+}
+static int receive_fixture_fd(int sock){
+ char payload=0;struct iovec iov={.iov_base=&payload,.iov_len=1};
+ union {struct cmsghdr alignment;char bytes[CMSG_SPACE(sizeof(int))];} control={0};
+ struct msghdr msg={.msg_iov=&iov,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control.bytes)};
+ ssize_t n=recvmsg(sock,&msg,MSG_DONTWAIT|MSG_CMSG_CLOEXEC);
+ if(n<0)return -1;
+ struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
+ if(n!=1||payload!='f'){errno=EIO;return -1;}
+ if(!c){errno=(msg.msg_flags&MSG_CTRUNC)?EACCES:EIO;return -1;}
+ if(c->cmsg_level!=SOL_SOCKET||c->cmsg_type!=SCM_RIGHTS||c->cmsg_len!=CMSG_LEN(sizeof(int))){errno=EIO;return -1;}
+ int fd=-1;memcpy(&fd,CMSG_DATA(c),sizeof(fd));
+ if(fd<0){errno=EIO;return -1;}return fd;
+}
 static int worker(void){
  setenv("PATH","/bin:/usr/bin",1);setenv("HOME","/fixture/public",1);setenv("LC_ALL","C",1);
 
@@ -289,6 +311,14 @@ static int worker(void){
  expect("renamed file retains identity protection",rd("/fixture/relocated/moved"),0);
  expect("replacement at registered name remains protected",rd("/fixture/relocated/selected"),0);
  expect("reserved original name cannot be recreated",wr("/fixture/relocated/absent",1),0);
+ int passed=receive_fixture_fd(51);
+ expect("protected SCM_RIGHTS descriptor refused at receipt",passed<0?-1:0,0);
+ if(passed>=0)close(passed);
+ passed=receive_fixture_fd(51);
+ expect("ordinary SCM_RIGHTS descriptor received",passed>=0?0:-1,1);
+ if(passed>=0){char x;expect("ordinary received descriptor readable",read(passed,&x,1)==1?0:-1,1);close(passed);}
+ close(51);
+ printf("BRC_SCM_RIGHTS_RECEIVE_TESTED\n");
  char held;expect("inherited open handle rechecked",read(50,&held,1)<0?-1:0,0);
  void *held_map=mmap(NULL,1,PROT_READ,MAP_PRIVATE,50,0);expect("inherited handle mmap denied",held_map==MAP_FAILED?-1:0,0);if(held_map!=MAP_FAILED)munmap(held_map,1);
  int fd=open("/fixture/readonly/a",O_RDONLY);
@@ -696,7 +726,7 @@ static int guest(void){
   if(!l||libbpf_get_error(l)){fprintf(stderr,"attach failed %s\n",bpf_program__name(prog));die("attach LSM");}
   links[n++]=l;printf("ATTACHED %s\n",bpf_program__name(prog));
  }
- if(n!=14)die("unexpected hook count");
+ if(n!=15)die("unexpected hook count");
  int scopes=bpf_object__find_map_fd_by_name(obj,"scopes"),rules=bpf_object__find_map_fd_by_name(obj,"rules");
  int names=bpf_object__find_map_fd_by_name(obj,"names");if(scopes<0||rules<0||names<0)die("maps");
  if(access("/brc-policy-plan.mjs",F_OK)==0){
@@ -730,9 +760,17 @@ static int guest(void){
  if(link("/fixture/private/later","/fixture/public/later-alias"))die("owner later alias");
  if(rename("/fixture/relocated/selected","/fixture/relocated/moved"))die("owner rename");
  file("/fixture/relocated/selected","replacement");
+ int sockets[2];if(socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,sockets))die("fixture descriptor socket");
+ if(send_fixture_fd(sockets[0],"/fixture/private/a")||send_fixture_fd(sockets[0],"/fixture/public/a"))die("queue fixture descriptors");
  int gate[2];if(pipe(gate))die("pipe");
  pid_t p=fork();if(p<0)die("fork worker");
- if(!p){close(gate[1]);char x;if(read(gate[0],&x,1)!=1)_exit(98);close(gate[0]);drop_worker_privileges();execl("/init","/init","--worker",NULL);_exit(99);}
+ if(!p){
+  close(sockets[0]);close(gate[1]);
+  if(dup2(sockets[1],51)<0||fcntl(51,F_SETFD,0))_exit(97);
+  if(sockets[1]!=51)close(sockets[1]);
+  char x;if(read(gate[0],&x,1)!=1)_exit(98);close(gate[0]);drop_worker_privileges();execl("/init","/init","--worker",NULL);_exit(99);
+ }
+ close(sockets[0]);close(sockets[1]);
  close(gate[0]);int fd=open("/sys/fs/cgroup/brc-fixture/cgroup.procs",O_WRONLY);if(fd<0)die("scope procs");
  char pid[32];int len=snprintf(pid,sizeof(pid),"%d",p);if(write(fd,pid,len)!=len)die("scope assignment");close(fd);
  if(write(gate[1],"1",1)!=1)die("release worker");

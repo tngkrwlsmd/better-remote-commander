@@ -158,9 +158,9 @@ static int launch_fixture(WCHAR **argv){
   if(GetTickCount64()>=deadline)goto done;
   Sleep(50);
  }
- if(swprintf_s(cmd,32768,L"\"%ls\" \"%ls\" --inherited %llx %llx %llx %llx",self,root,
+ if(swprintf_s(cmd,32768,L"\"%ls\" \"%ls\" --inherited %llx %llx %llx %llx %lu",self,root,
   (unsigned long long)(ULONG_PTR)h[0],(unsigned long long)(ULONG_PTR)h[1],
-  (unsigned long long)(ULONG_PTR)h[2],(unsigned long long)(ULONG_PTR)h[3])<0)goto done;
+  (unsigned long long)(ULONG_PTR)h[2],(unsigned long long)(ULONG_PTR)h[3],GetCurrentProcessId())<0)goto done;
  if(!start_child(self,cmd,&exit_code)||exit_code)goto done;
  for(unsigned i=0;i<4;i++){CloseHandle(h[i]);h[i]=INVALID_HANDLE_VALUE;}
  if(swprintf_s(cmd,32768,L"\"%ls\" \"%ls\" \"%ls\"",node,script,root)<0)goto done;
@@ -190,7 +190,7 @@ int wmain(int argc,WCHAR **argv){
   if(!n||n>=32768)return 2;
   wprintf(L"%ls\n",buf);return 0;
  }
- if(argc!=2&&(argc!=7||wcscmp(argv[2],L"--inherited")))return 2;
+ if(argc!=2&&(argc!=8||wcscmp(argv[2],L"--inherited")))return 2;
  WCHAR p[32768],q[32768];
  join(p,argv[1],L"public\\a.txt");
  check("ordinary read",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==0);
@@ -262,9 +262,20 @@ int wmain(int argc,WCHAR **argv){
  check("owner-renamed object cannot be moved by worker",!MoveFileExW(p,q,MOVEFILE_WRITE_THROUGH)&&GetLastError()==ERROR_ACCESS_DENIED);
  join(p,argv[1],L"individual\\keep.txt");
  check("replacement at registered path remains protected",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
- if(argc==7){
+ if(argc==8){
   HANDLE h[4];
   for(unsigned i=0;i<4;i++)h[i]=(HANDLE)(ULONG_PTR)_wcstoui64(argv[i+3],NULL,16);
+  DWORD launcher_pid=wcstoul(argv[7],NULL,10);
+  HANDLE launcher=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_DUP_HANDLE,FALSE,launcher_pid);
+  check("worker can query launcher identity",launcher&&GetProcessId(launcher)==launcher_pid);
+  HANDLE copy=NULL;
+  BOOL duplicate=launcher&&DuplicateHandle(launcher,h[0],GetCurrentProcess(),&copy,0,FALSE,DUPLICATE_SAME_ACCESS);
+  DWORD duplicate_error=GetLastError();
+  check("worker cannot duplicate launcher file handle",launcher&&!duplicate&&duplicate_error==ERROR_ACCESS_DENIED);
+  if(copy)CloseHandle(copy);if(launcher)CloseHandle(launcher);
+  copy=NULL;
+  check("worker can duplicate its own ordinary file handle",DuplicateHandle(GetCurrentProcess(),h[1],GetCurrentProcess(),&copy,0,FALSE,DUPLICATE_SAME_ACCESS));
+  if(copy)CloseHandle(copy);
   check("inherited protected synchronous read denied",handle_io(h[0],FALSE,FALSE)==ERROR_ACCESS_DENIED);
   check("inherited protected synchronous write denied",handle_io(h[0],TRUE,FALSE)==ERROR_ACCESS_DENIED);
   check("inherited ordinary synchronous read allowed",handle_io(h[1],FALSE,FALSE)==0);

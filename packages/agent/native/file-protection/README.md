@@ -33,7 +33,10 @@ The guest now runs a real, isolated relay and agent on guest-only loopback,
 authenticates an owner, browses synthetic files, creates draft rules using the
 actual web routes over HTTP and WebSocket, disconnects the agent, then reloads
 and compiles the persisted policy into bounded inode and parent/name map entries.
-The actual kernel and BRC tool tests use those rules. This verifies the complete
+The actual kernel and BRC tool tests use those rules. The Linux file-receive
+hook also checks descriptors passed over Unix sockets against the receiver's
+policy; real SCM_RIGHTS tests check that protected descriptors are refused
+while ordinary descriptors remain usable. This verifies the complete
 fixture data path, not a production policy activation controller. It rejects unsupported objects, mount boundaries, changed
 identities and capacity overflows; it indexes all existing regular descendants for restricted read/write/delete rights,
 including objects that acquire another hardlink after compilation. New descendant
@@ -172,7 +175,12 @@ worker launcher creates a restricted LUA token, uses an explicit handle list
 and environment, and assigns a suspended child to a kill-on-close job before
 resuming it. The kernel fixture exercises ordinary mapped-file access, denial
 of a protected open, non-inheritance of a protected file and section handle,
-and draining a live descendant. A restricted token is not a separate account;
+and draining a live descendant. Object Manager callbacks now remove documented mutating process/thread
+handle rights when a scoped worker targets the enrolled trusted launcher,
+including attempts to acquire duplicate-handle rights. The kernel fixture
+checks ordinary query/self-duplication and denial of launcher-handle
+duplication. These callbacks do not restrict all ordinary processes or
+remove undocumented rights. A restricted token is not a separate account;
 external handle duplication, service delegation and paging attribution still
 require stronger production isolation.
 A trusted

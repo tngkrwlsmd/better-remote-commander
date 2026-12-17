@@ -27,7 +27,7 @@ extern int bpf_link__pin(struct bpf_link *,const char *);
 extern int bpf_obj_pin(int,const char *);
 extern int bpf_link__destroy(struct bpf_link *);
 extern void bpf_object__close(struct bpf_object *);
-#define BRC_LINK_COUNT 14
+#define BRC_LINK_COUNT 15
 
 static int root_dir(const char *p,long fs_type,int private){
  if(!p||p[0]!='/')return controller_error(EINVAL);
@@ -57,7 +57,7 @@ static int map_check(int fd,const char *name,uint32_t key,uint32_t value,uint32_
 /* A missing link or a link attached to unrelated programs/maps is not healthy.
  * Root-only provisioning of the pinned program image is still a prerequisite. */
 static int links_check(const char *pins,const uint32_t ids[3],int held_links[BRC_LINK_COUNT]){
- const char *names[]={"brc_file_open","brc_file_permission","brc_file_truncate","brc_inode_create","brc_inode_mkdir",
+ const char *names[]={"brc_file_open","brc_file_receive","brc_file_permission","brc_file_truncate","brc_inode_create","brc_inode_mkdir",
   "brc_inode_mknod","brc_inode_symlink","brc_inode_unlink","brc_inode_rmdir","brc_inode_rename",
   "brc_inode_link","brc_inode_setattr","brc_mmap_file","brc_file_mprotect"};
  unsigned seen=0;
