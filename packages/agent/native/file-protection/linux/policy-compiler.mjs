@@ -104,7 +104,7 @@ export async function compileRefresh(snapshot,previousSnapshot,previous){
  if(!previous||typeof previous.text!=='string'||previous.text.length>8*1024*1024)fail('invalid previous plan');
  const fresh=await compileDraft(snapshot);
  const entries=text=>{
-  const m=new Map();
+  const m=new Map();let ni=0,nn=0;
   if(!text.endsWith('\n'))fail('invalid plan');
   for(const row of text.trim().split('\n')){
    if(!row)continue;
@@ -113,7 +113,8 @@ export async function compileRefresh(snapshot,previousSnapshot,previous){
    const mask=Number(a[3]);
    if(!Number.isInteger(mask)||mask<1||mask>63)fail('invalid plan mask');
    const key=a.slice(0,3).join(' ')+(a[0]==='N'?' '+a[4]:'');
-   if(m.has(key)||m.size>=LIMIT*2)fail('invalid plan capacity');
+   if(a[0]==='I')ni++;else nn++;
+   if(m.has(key)||ni>INODE_LIMIT||nn>NAME_LIMIT)fail('invalid plan capacity');
    m.set(key,mask);
   }
   return m;
