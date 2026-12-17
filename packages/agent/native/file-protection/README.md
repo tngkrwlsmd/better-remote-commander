@@ -29,7 +29,13 @@ After building the development workspace, optionally set
 shell/direct execution, file tools, Git and background jobs inside that same
 diskless, networkless guest. The script stages only development runtime files.
 
-Remaining: real policy compiler/controller, protected worker lifecycle and
+The guest now compiles the persisted FilePermissions draft into bounded inode and
+parent/name map entries, reloads the saved rules, and exercises those rules in
+actual kernel access tests. This is a quiescent fixture compiler, not an active
+web-to-kernel bridge. It rejects unsupported objects, mount boundaries, changed
+identities and capacity overflows; it indexes existing hard-link aliases only.
+
+Remaining: production policy controller and atomic dynamic policy compiler, protected worker lifecycle and
 privilege separation, atomic activation and recovery, dynamic descendant and
 alias indexing, mount/namespace and cross-filesystem semantics, inode reuse,
 concurrent replacement, already-mapped pages, special I/O paths, service

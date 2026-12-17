@@ -76,6 +76,11 @@ export class FilePermissions {
    });
   }catch(e){if(!absent(e))this.bad=true;}
  }
+ /** Internal development snapshot; not proof of kernel activation. */
+ draftSnapshot(){
+  if(this.bad||this.changing)uncertain();
+  return {revision:this.generation,rules:this.rules.map(r=>({...r,rights:{...r.rights}}))};
+ }
  get hasRestrictions(){return this.bad||this.changing||this.rules.some(restricted);}
  private async save(next:Stored[]){
   const tmp=this.file+'.'+randomUUID()+'.tmp';

@@ -57,6 +57,39 @@ static void name_rule(int fd,uint64_t scope,const char *parent,const char *name,
  strcpy(k.name,name);
  if(bpf_map_update_elem(fd,&k,&mask,0))die("map name rule");
 }
+/* Read the trusted supervisor's bounded plan before releasing the worker.
+ * Reject malformed/duplicate-overflow records rather than partially activating. */
+static void load_plan(int rules,int names,uint64_t scope){
+ FILE *f=fopen("/brc-policy.plan","r");if(!f)die("open compiled policy");
+ char line[640],hex[511];unsigned int dev,mask;unsigned long long ino;unsigned int ni=0,nn=0;
+ while(fgets(line,sizeof(line),f)){
+  int n=0;
+  if(line[0]=='I'){
+   if(sscanf(line,"I %u %llu %u%n",&dev,&ino,&mask,&n)!=3||strcmp(line+n,"\n")||!mask||mask>63||!ino||++ni>8192)die("invalid inode record");
+   struct object_key k={.scope=scope,.dev=dev,.ino=ino};
+   if(bpf_map_update_elem(rules,&k,&mask,1))die("compiled inode rule");
+  }else if(line[0]=='N'){
+   if(sscanf(line,"N %u %llu %u %510s%n",&dev,&ino,&mask,hex,&n)!=4||strcmp(line+n,"\n")||!mask||mask>31||!ino||++nn>8192)die("invalid name record");
+   size_t len=strlen(hex);if(!len||(len&1)||len>510)die("invalid encoded name");
+   struct name_key k={.parent={.scope=scope,.dev=dev,.ino=ino}};
+   for(size_t i=0;i<len;i+=2){
+    unsigned int byte=0;
+    for(size_t j=i;j<i+2;j++){
+     unsigned char ch=(unsigned char)hex[j];
+     if(ch>='0'&&ch<='9')byte=(byte<<4)|(ch-'0');
+     else if(ch>='a'&&ch<='f')byte=(byte<<4)|(ch-'a'+10);
+     else die("invalid hex digit");
+    }
+    if(!byte||byte=='/')die("invalid name byte");
+    k.name[i/2]=(char)byte;
+   }
+   if(bpf_map_update_elem(names,&k,&mask,1))die("compiled name rule");
+  }else die("unknown plan record");
+ }
+ if(ferror(f)||!ni||!nn)die("incomplete plan");
+ fclose(f);
+ printf("BRC_DRAFT_POLICY_LOADED %u %u\n",ni,nn);
+}
 static int run_external(const char *program,const char *arg1,const char *arg2){
  pid_t p=fork();if(p<0)die("fork external");
  if(!p){execl(program,program,arg1,arg2,NULL);_exit(99);}
@@ -159,6 +192,10 @@ static int guest(void){
  int scopes=bpf_object__find_map_fd_by_name(obj,"scopes"),rules=bpf_object__find_map_fd_by_name(obj,"rules");
  int names=bpf_object__find_map_fd_by_name(obj,"names");if(scopes<0||rules<0||names<0)die("maps");
  uint32_t one=1;if(bpf_map_update_elem(scopes,&scope,&one,0))die("scope map");
+ if(access("/brc-policy-plan.mjs",F_OK)==0){
+  if(run_external("/usr/bin/node","/brc-policy-plan.mjs",NULL))die("compile saved policy");
+  load_plan(rules,names,scope);
+ }else{
  rule(rules,scope,"/fixture/private",R|W|C|D|FOLDER);
  rule(rules,scope,"/fixture/individual/keep",R|W|D);
  rule(rules,scope,"/fixture/individual",ANCESTOR);
@@ -170,6 +207,7 @@ static int guest(void){
  rule(rules,scope,"/fixture/relocated/selected",R|W|D);
  name_rule(names,scope,"/fixture/relocated","selected",R|W|C|D);
  name_rule(names,scope,"/fixture/relocated","absent",R|W|C|D);
+ }
  if(rename("/fixture/relocated/selected","/fixture/relocated/moved"))die("owner rename");
  file("/fixture/relocated/selected","replacement");
  int gate[2];if(pipe(gate))die("pipe");

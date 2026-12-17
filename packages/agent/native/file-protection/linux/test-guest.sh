@@ -47,6 +47,8 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  done
  node_bin=$(command -v node); cp -L "$node_bin" "$root/usr/bin/node"; copy_libs "$node_bin"
  cp "$here/agent-test.mjs" "$root/brc-test.mjs"
+ cp "$here/policy-plan.mjs" "$root/brc-policy-plan.mjs"
+ cp "$here/policy-compiler.mjs" "$root/brc-policy-compiler.mjs"
  mem=4096
 fi
 (cd "$root" && find . -print0 | cpio --null -o -H newc --quiet | gzip -1 > "$scratch/initramfs.gz")
@@ -60,5 +62,9 @@ set -e
 cat "$scratch/guest.log"
 test "$rc" -eq 0
 grep -q 'BRC_GUEST_PASS' "$scratch/guest.log"
-if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then grep -q 'BRC_NATIVE_AGENT_PASS 13' "$scratch/guest.log"; fi
+if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
+ grep -q 'BRC_DRAFT_POLICY_COMPILED' "$scratch/guest.log"
+ grep -q 'BRC_DRAFT_POLICY_LOADED' "$scratch/guest.log"
+ grep -q 'BRC_NATIVE_AGENT_PASS 13' "$scratch/guest.log"
+fi
 grep -q 'BRC_GUEST_EXIT 0' "$scratch/guest.log"
