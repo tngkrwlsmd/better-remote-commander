@@ -14,9 +14,8 @@ import { homeDir } from '../transport/pairing.js';
 interface NativeSession {
  readonly ready:boolean;
  initialize(snapshot:()=>unknown):Promise<unknown>;
- change<T>(save:()=>Promise<T>,snapshot:()=>unknown):Promise<T>;
+ change<T>(save:()=>Promise<T>,snapshot:()=>unknown,onBusy:()=>T):Promise<T>;
  verify():Promise<void>;
- busy():Promise<boolean>;
  dispatch(name:string,args:Record<string,unknown>,context?:unknown,signal?:AbortSignal):Promise<unknown>;
  close(options?:{remove?:boolean}):Promise<void>;
 }
@@ -84,8 +83,8 @@ class ManagedPermissions extends FilePermissions {
   }
   if(!this.session)return {error:'보호 서비스에 연결할 수 없습니다.'};
   try{
-   if(this.session.ready&&await this.session.busy())return {error:'실행 중인 작업과 명령 세션을 종료한 후 권한을 변경하세요.'};
-   const reply=await this.session.change(()=>super.admin(req),()=>this.draftSnapshot());
+   const reply=await this.session.change(()=>super.admin(req),()=>this.draftSnapshot(),
+    ()=>({error:'실행 중인 작업과 명령 세션을 종료한 후 권한을 변경하세요.'}));
    if(reply.error)return reply;
    // Report the activated generation, not the in-progress saved draft.
    return this.admin({action:'list',kind:req.kind});

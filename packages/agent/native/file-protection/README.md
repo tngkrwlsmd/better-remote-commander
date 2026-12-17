@@ -302,17 +302,20 @@ entry is the packaged dist/native-protection-worker.js, selected by the trusted
 native broker, with its own UID and home. The control process holds an advisory
 kernel lock until drain, persists version 3 (native-required) before connecting,
 and never dispatches a tool locally if the native worker is unavailable.
-Ordinary CLI startup and policy mutation are refused with that saved state,
+Ordinary CLI startup, ordinary service registration and policy mutation are refused
+with that saved state,
 including when the rule list is empty. The live UI distinguishes an activated
 native generation from drafts. Direct relay plugin administration is refused
 rather than running outside the protected worker. Relay cancellation and
-deadline context are passed into the worker; known active jobs and command
-sessions block ordinary owner policy changes. The isolated guest exercises the
+deadline context are passed into the worker; foreground calls, known active jobs, and command sessions block ordinary owner
+policy changes atomically with admission. The isolated guest exercises the
 actual CLI, duplicate-control refusal, policy application, cancellation,
 graceful stop, ordinary-start refusal, and restart with committed restrictions.
 This is an explicit development activation path, not default deployment:
 the root broker and account/filesystem permissions must still be provisioned
-and verified, and operating service installation, rollback and failure modes
+and verified. Use an exclusive control account with no earlier ordinary Agent or
+outstanding remote processes; activating a new CLI does not revoke an older
+already-running unrelated process. Service installation, rollback and failure modes
 outside the isolated test remain uncertified. Native-required policy data must
 not be downgraded or deleted to start a legacy Agent.
 
@@ -329,8 +332,9 @@ invalidate a candidate and that a stable retry succeeds.
 
 The native prototype workflow must pass independently of the existing full BRC
 CI. Its Linux job loads LSM hooks only in a diskless guest and checks the real
-BRC dispatcher. Its Windows job builds the WDK callback and runs the native
-classification tests only. A successful run does not establish production
+BRC dispatcher. Its Windows job builds the WDK callback, loads a signed fixture on a disposable
+Windows runner, and checks actual selected filesystem requests. The separate WSL2
+job checks actual DrvFS and Linux-native access from scoped Linux processes. A successful run does not establish production
 readiness: the web-to-native controller, privileged worker isolation, complete
 Windows driver, WSL shared-file enforcement, concurrent policy activation,
 recovery and performance tests remain required.

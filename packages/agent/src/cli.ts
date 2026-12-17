@@ -102,6 +102,10 @@ if (process.argv.some((a) => /^--(list-plugins|add-plugin|remove-plugin|enable-p
   const code = await runPluginCommand(process.argv.slice(2), debug);
   if (code !== null) process.exit(code);
 }
+const {FilePermissions}=await import('./runtime/file-permissions.js');
+if(!nativeOption&&!flag('uninstall-service')&&new FilePermissions().requiresNative){
+  console.error('Native protection is required by the saved policy. Refusing an unprotected Agent start or service registration.'); process.exit(2);
+}
 if (flag('install-service') || flag('uninstall-service')) {
   const { installService, uninstallService } = await import('./service.js');
   try {
@@ -129,10 +133,6 @@ if (allowDirs.length) {
   console.log(`allowedDirectories set to: ${allowDirs.join(', ')}`);
 }
 
-const {FilePermissions}=await import('./runtime/file-permissions.js');
-if(!nativeOption&&new FilePermissions().requiresNative){
-  console.error('Native protection is required by the saved policy. Refusing an unprotected Agent start.'); process.exit(2);
-}
 const ambientEnv = (explicitFlag: string) => !(flag('auto-connect') && !flag('non-interactive') && !process.argv.includes(explicitFlag));
 const connection: ConnectionOptions = {
   interactive: !!process.stdin.isTTY && !!process.stdout.isTTY,

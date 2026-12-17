@@ -106,6 +106,7 @@ export class BrokerPolicySession{
  #gate=new PolicyTransition();
  #channel;
  #generation;
+ #calls=0;
  #closed=false;
  #closing=false;
  #closePromise;
@@ -131,9 +132,22 @@ export class BrokerPolicySession{
    try{await this.#activate(snapshot());}catch(e){await this.#drain();throw e;}
   });
  }
- async change(save,snapshot){
+ async change(save,snapshot,onBusy){
   if(this.#closed||this.#closing)throw Error('Session closed');
+  const available=this.ready;
   return this.#gate.change(async()=>{
+   // Admission is already closed here. In-flight calls that have not
+   // passed health verification cannot enter this generation, and calls
+   // that have entered it are counted until their worker replies arrive.
+   if(available&&onBusy){
+    if(this.#calls)return onBusy();
+    try{
+     await this.client.command('status',this.#generation);
+     const state=await this.#channel.call('',{},undefined,undefined,true);
+     if(typeof state?.busy!=='boolean')throw Error('Invalid protected worker state');
+     if(state.busy)return onBusy();
+    }catch(e){await this.#drain();throw e;}
+   }
    await this.#drain();
    try{const result=await save();await this.#activate(snapshot());return result;}
    catch(e){await this.#drain();throw e;}
@@ -144,21 +158,16 @@ export class BrokerPolicySession{
   const id=this.#generation;
   await this.#gate.admit(()=>this.client.command('status',id),()=>{if(!this.ready)throw Error('Protected worker unavailable');},()=>this.#drain());
  }
- async busy(){
-  if(!this.ready)throw Error('Protected worker unavailable');
-  const channel=this.#channel,id=this.#generation;
-  const result=await this.#gate.admit(()=>this.client.command('status',id),()=>channel.call('',{},undefined,undefined,true),()=>this.#drain());
-  if(typeof result?.busy!=='boolean')throw Error('Invalid protected worker state');
-  return result.busy;
- }
  async dispatch(name,args,context,signal){
   if(!this.ready)throw Error('Protected worker unavailable');
   signal?.throwIfAborted();
   const channel=this.#channel,id=this.#generation;
-  return this.#gate.admit(()=>this.client.command('status',id),()=>{
+  return this.#gate.admit(()=>this.client.command('status',id),async()=>{
    if(!this.ready)throw Error('Protected worker unavailable');
    signal?.throwIfAborted();
-   return channel.call(name,args,context,signal);
+   this.#calls++;
+   try{return await channel.call(name,args,context,signal);}
+   finally{this.#calls--;}
   },()=>this.#drain());
  }
  async close({remove=false}={}){

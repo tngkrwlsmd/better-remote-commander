@@ -180,8 +180,8 @@ try{
  const cliHome='/brc-broker-control/cli-home';
  const cliArgs=['/brc/packages/agent/dist/cli.js','--relay',base,'--device-id',cliId,'--name','Native CLI guest','--non-interactive','--no-browser','--no-plugins'];
  const env={PATH:'/usr/bin:/bin',HOME:'/brc-broker-control',BRC_HOME:cliHome,BRC_TOKEN:cliToken,BRC_PLUGINS:'none'};
- const launch=(native=true)=>{
-  const child=spawn(process.execPath,[...cliArgs,...(native?['--native-file-protection-socket',socket]:[])],{env,stdio:['ignore','pipe','pipe']});
+ const launch=(native=true,extra=[])=>{
+  const child=spawn(process.execPath,[...cliArgs,...(native?['--native-file-protection-socket',socket]:[]),...extra],{env,stdio:['ignore','pipe','pipe']});
   let logs='';
   for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{logs=(logs+chunk).slice(-40000);});
   const ended=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',(code,signal)=>resolve({code,signal}));});
@@ -222,11 +222,15 @@ try{
   assert.equal(marker.version,3);assert.equal(marker.enforcement,'native-required');
   // A cancelled relay call must not keep executing in the other process.
   const abort=new AbortController();
-  const command=relay.hub.call(cliId,'run_command',{cwd:work,program:'/usr/bin/python3',argv:['-c','import time;open("cancel-started","w").close();time.sleep(6);open("cancel-finished","w").close()'],timeout_ms:15000},{signal:abort.signal,timeoutMs:20000});
+  const command=relay.hub.call(cliId,'run_command',{cwd:work,program:'/usr/bin/python3',argv:['-c','import time;open("cancel-started","w").close();time.sleep(10);open("cancel-finished","w").close()'],timeout_ms:15000},{signal:abort.signal,timeoutMs:20000});
   const rejected=assert.rejects(command,/CALL_CANCELLED/);
   await until(async()=>{try{await fs.access(work+'/cancel-started');return true;}catch{return false;}},'Protected command did not start',10000);
+  // Policy updates must not race the currently executing child.
+  const busy=await cliRequest({action:'remove',id:active.rules[0].id});
+  assert.equal(busy.status,409);
+  assert.match(await busy.text(),/실행 중인 작업/);
   abort.abort();await rejected;
-  await new Promise(r=>setTimeout(r,6500));
+  await new Promise(r=>setTimeout(r,10500));
   await assert.rejects(fs.access(work+'/cancel-finished'),{code:'ENOENT'});
   await cliRead('two',false);
   console.log('BRC_NATIVE_CLI_CANCEL_PROPAGATED_PASS');
@@ -235,6 +239,9 @@ try{
   const blocked=launch(false);
   assert.equal((await blocked.ended).code,2,blocked.details());
   assert.equal(relay.hub.get(cliId),undefined);
+  const service=launch(false,['--install-service']);
+  assert.equal((await service.ended).code,2,service.details());
+  assert.match(service.details(),/Refusing an unprotected Agent start or service registration/);
   a=launch();
   await until(()=>relay.hub.get(cliId)?.filePermissions,'Native CLI restart missing');
   await cliRead('one',true);await cliRead('two',false);
