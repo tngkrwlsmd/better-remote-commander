@@ -38,7 +38,19 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
   ...android
  ];
  const sessions=new Map(), busy=new Set();
- const clean=()=>{for(const [key,s] of sessions)if(!s.active&&clock()-s.touched>=ttl)sessions.delete(key);};
+ const idle=s=>!s.active&&!s.inFlight;
+ const clean=()=>{for(const [key,s] of sessions)if(idle(s)&&clock()-s.touched>=ttl)sessions.delete(key);};
+ // Keep limits bounded even when a client initializes for every tool call and
+ // never sends DELETE. Only reclaim its own least recently used idle sessions.
+ const makeRoom=auth=>{
+  const owned=[...sessions].filter(([,v])=>v.userId===auth.userId);
+  if(sessions.size<maxSessions&&owned.length<perUser)return true;
+  const candidate=owned.filter(([,v])=>v.clientId===auth.clientId&&idle(v))
+   .sort(([,a],[,b])=>a.touched-b.touched)[0];
+  if(!candidate)return false;
+  sessions.delete(candidate[0]);
+  return sessions.size<maxSessions&&owned.length-1<perUser;
+ };
  const json=(res,status,body,headers={})=>{if(res.destroyed)return;res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store',...headers});res.end(JSON.stringify(body));};
  const empty=(res,status)=>{if(!res.destroyed){res.writeHead(status,{'cache-control':'no-store'});res.end();}};
  const error=(res,id,code,message)=>json(res,200,rpcError(id,code,message));
@@ -55,9 +67,10 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
   const sid=req.headers['mcp-session-id'];
   let s=sid===undefined?undefined:sessions.get(sid);
   if(sid!==undefined&&(!s||s.userId!==auth.userId||s.clientId!==auth.clientId))return json(res,404,{error:'session_not_found'});
-  if(s)s.touched=clock();
+  if(s){s.touched=clock();s.inFlight++;}
+  try{
   if(req.method==='DELETE'){
-   if(s?.active)return json(res,409,{error:'session_busy'});
+   if(s&&(s.active||s.inFlight>1))return json(res,409,{error:'session_busy'});
    if(sid)sessions.delete(sid);
    return empty(res,204);
   }
@@ -79,9 +92,9 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
   }
   if(msg.method==='initialize'){
    if(s)return error(res,id,-32600,'Session already initialized');
-   if(sessions.size>=maxSessions||[...sessions.values()].filter(v=>v.userId===auth.userId).length>=perUser)return json(res,503,{error:'session_capacity_exceeded'});
+   if(!makeRoom(auth))return json(res,503,{error:'session_capacity_exceeded'});
    const newId=randomUUID();
-   sessions.set(newId,{userId:auth.userId,clientId:auth.clientId,touched:clock(),selected:null,active:0});
+   sessions.set(newId,{userId:auth.userId,clientId:auth.clientId,touched:clock(),selected:null,active:0,inFlight:0});
    return result(res,id,{protocolVersion:PROTOCOL,capabilities:{tools:{listChanged:false}},serverInfo:{name:'arc-relay',version:'1.0.0'},instructions:'List devices and always supply the intended device_id. A session without a selected device must supply device_id.'},{'mcp-session-id':newId});
   }
   if(msg.method==='ping')return result(res,id,{});
@@ -125,5 +138,6 @@ export function createArcMcp({catalog,listDevices,resolveDevice,verify,invoke,cl
    catch(e){const msg=e.message;record(false,["gateway_closed_execution_unknown","request_timeout_execution_unknown","connection_lost"].includes(msg)?"execution_unknown":msg==="relay_draining_not_dispatched"?"not_dispatched":"device_request_failed");if(msg==='relay_draining_not_dispatched')return result(res,id,textResult('Relay maintenance: request was not dispatched. Retry after maintenance.',true));if(['gateway_closed_execution_unknown','request_timeout_execution_unknown','connection_lost'].includes(msg))return result(res,id,textResult('Android operation outcome is unknown. Check device state before retrying. No other device was used.',true));return result(res,id,textResult('Android device request failed: '+(/^(device_offline|device_revoked|device_busy|device_request_failed|request_too_large)$/.test(msg)?msg:'connection or timeout')+'. No other device was used.',true));}
    finally{busy.delete(key);if(s){s.active--;s.touched=clock();}}
   }catch{return result(res,id,textResult('Device configuration is unavailable.',true));}
+  }finally{if(s){s.inFlight--;s.touched=clock();}}
  };
 }

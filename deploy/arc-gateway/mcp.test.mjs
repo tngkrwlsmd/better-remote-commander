@@ -108,3 +108,49 @@ test('ARC maintenance denies new requests, resumes and closes within budget',asy
   const start=Date.now();await relay.close();assert.ok(Date.now()-start<9000);assert.equal(closed,true);
  }finally{await relay.close();}
 });
+
+test('ARC session capacity reclaims only the same OAuth client idle LRU and protects pending requests',async()=>{
+ const {createArcMcp}=await import('./mcp.mjs');
+ const {createServer}=await import('node:http');
+ let now=0,release,entered,blocked;
+ const waiting=new Promise(r=>{entered=r;});
+ const gate=new Promise(r=>{release=r;});
+ const auths={a:{userId:'A',clientId:'C'},a2:{userId:'A',clientId:'D'},b:{userId:'B',clientId:'C'},a3:{userId:'A',clientId:'E'},c:{userId:'Z',clientId:'C'}};
+ const mcp=createArcMcp({catalog,listDevices:async()=>[{device_id:'phone',name:'Phone'}],
+  resolveDevice:async(u,id)=>{if(blocked){blocked=false;entered();await gate;}return {deviceId:id,userId:u};},
+  verify:async(_audience,token)=>auths[token]?{status:200,...auths[token]}:{status:401,error:'invalid_token'},
+  invoke:async()=>({content:[{type:'text',text:'ok'}]}),clock:()=>now,perUser:64,maxSessions:65});
+ const server=createServer((req,res)=>void mcp(req,res,{audience:base+'/arc/mcp',metadata:base+'/meta'}));
+ const url='http://127.0.0.1:'+await listen(server)+'/arc/mcp';
+ async function rpc(token,method,params={},sid){
+  const r=await fetch(url,{method:'POST',headers:{authorization:token,'content-type':'application/json',...(sid?{'mcp-session-id':sid}:{})},body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
+  return {status:r.status,sid:r.headers.get('mcp-session-id'),body:await r.json()};
+ }
+ const init=async token=>{now++;const r=await rpc(token,'initialize');assert.equal(r.status,200);assert.ok(r.sid);return r.sid;};
+ const ping=(token,sid)=>rpc(token,'ping',{},sid);
+ try{
+  const b=await init('b');let other=await init('a2');const active=await init('a'),old=await init('a');
+  for(let i=0;i<61;i++)await init('a');
+  assert.equal((await rpc('a3','initialize')).status,503);
+  assert.equal((await rpc('c','initialize')).status,503);
+  const renewed=await rpc('a2','initialize');assert.equal(renewed.status,200); // its own idle session is eligible
+  assert.equal((await ping('a2',other)).status,404);other=renewed.sid;
+  assert.equal((await rpc('b','initialize')).status,200); // global cap: reclaim only B's own session
+  assert.equal((await ping('b',b)).status,404);
+  blocked=true;
+  const pending=rpc('a','tools/call',{name:'android_list_apps',arguments:{device_id:'phone'}},active);
+  await waiting;
+  for(let i=0;i<160;i++){const sid=await init('a');assert.equal((await rpc('a','tools/list',{},sid)).status,200);}
+  assert.equal((await ping('a',old)).status,404);
+  assert.equal((await ping('a2',other)).status,200);
+  assert.equal((await ping('a',other)).status,404);
+  assert.equal((await fetch(url,{method:'DELETE',headers:{authorization:'a','mcp-session-id':active}})).status,409);
+  release();
+  assert.equal((await pending).body.result.content[0].text,'ok');
+  assert.equal((await ping('a',active)).status,200);
+  assert.equal((await fetch(url,{method:'DELETE',headers:{authorization:'a','mcp-session-id':active}})).status,204);
+  assert.equal((await ping('a',active)).status,404);
+  now+=3600001;
+  assert.equal((await ping('a2',other)).status,404);
+ }finally{release();await close(server);}
+});
