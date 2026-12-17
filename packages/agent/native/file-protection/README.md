@@ -77,8 +77,14 @@ drops to a dedicated UID/GID with no-new-privileges, and execs a trusted entry
 point with an explicit environment. The guest tests it with the real BRC
 dispatcher and background jobs. The caller must supply an immutable executable
 and trusted configuration; this is not yet a deployed worker service.
-A separate root-local controller executable opens the provisioned pinned maps
-and checks every expected LSM link and its map IDs before apply/status/run.
+A separate root-local controller executable provisions a new engine in an
+empty, trusted bpffs directory, opens pinned maps and checks every expected
+LSM link and its map IDs before apply/status/run. It refuses to overwrite
+existing pins or retire an engine containing policies, retains actual link
+references for the worker lifetime, and supports draining even with missing
+pins. The isolated guest verifies provisioning, refusal cases, worker access,
+pin loss, retirement and reprovisioning. This is a local lifecycle primitive,
+not a boot installer; a crash leaving incomplete pins requires inspection.
 The live guest test keeps the authenticated relay connection open while web
 add/update/remove requests compile and activate new generations, drain and
 replace the persistent unprivileged BRC dispatcher, and exercise actual file

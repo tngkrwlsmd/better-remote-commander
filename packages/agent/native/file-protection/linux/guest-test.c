@@ -25,6 +25,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <linux/reboot.h>
+#include <linux/bpf.h>
 #include "scope-lifecycle.h"
 
 struct bpf_object; struct bpf_program; struct bpf_link;
@@ -41,6 +42,8 @@ extern void bpf_object__close(struct bpf_object *);
 extern int bpf_link__pin(struct bpf_link *,const char *);
 extern int bpf_obj_pin(int,const char *);
 extern int bpf_obj_get(const char *);
+extern int bpf_obj_get_info_by_fd(int,void *,uint32_t *);
+extern int bpf_link_get_fd_by_id(uint32_t);
 struct ring_buffer;
 extern struct ring_buffer *ring_buffer__new(int,int (*)(void *,void *,size_t),void *,const void *);
 extern int ring_buffer__consume(struct ring_buffer *);
@@ -173,6 +176,74 @@ static void audit_snapshot(const uint64_t *counts,const struct audit_probe *prob
  if(fflush(f)||ferror(f)||fsync(fd)||fclose(f)||rename(tmp,"/data/file-access-audit/status.json"))die("audit snapshot publish");
  int dir=open("/data/file-access-audit",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
  if(dir<0||fsync(dir)||close(dir))die("audit snapshot sync");
+}
+static int run_cli(char *const argv[]){
+ pid_t p=fork();if(p<0)die("controller cli fork");
+ if(!p){execv("/brc-controller",argv);_exit(99);}
+ int s;if(waitpid(p,&s,0)<0)die("controller cli wait");
+ return WIFEXITED(s)?WEXITSTATUS(s):128+WTERMSIG(s);
+}
+static void provision_tests(void){
+ if(access("/brc-generation-b.plan",F_OK))return;
+ char *pins="/sys/fs/bpf/brc-provision-test",*state="/control/provision-test",*scope="/sys/fs/cgroup/brc-provision-test";
+ if(mkdir(pins,0700)||mkdir(state,0700)||mkdir(scope,0755))die("provision test directories");
+ char *provision[]={"/brc-controller","provision",pins,state,scope,"/protection.bpf.o",NULL};
+ char *invalid[]={"/brc-controller","provision",pins,state,scope,"/missing-bpf-image",NULL};
+ char *apply[]={"/brc-controller","apply",pins,state,scope,"7001","/brc-generation-b.plan",NULL};
+ char *status[]={"/brc-controller","status",pins,state,scope,"7001",NULL};
+ char *run[]={"/brc-controller","run",pins,state,scope,"7001","10001","10001","/init","/fixture/public","/brc-launch-test",NULL};
+ char *retire[]={"/brc-controller","retire",pins,state,scope,NULL};
+ char *remove[]={"/brc-controller","remove",pins,state,scope,"7001",NULL};
+ char *drain[]={"/brc-controller","drain",pins,state,scope,NULL};
+ expect("provision rejects absent object",run_cli(invalid)==2?0:-1,1);
+ int provision_rc=run_cli(provision);
+ expect("standalone engine provision",provision_rc,1);
+ if(provision_rc)die("standalone engine provision prerequisite");
+ expect("provision refuses existing engine",run_cli(provision)==2?0:-1,1);
+ int apply_rc=run_cli(apply);
+ expect("standalone provisioned engine accepts policy",apply_rc,1);
+ if(apply_rc)die("standalone engine policy prerequisite");
+ expect("standalone provisioned engine health",run_cli(status),1);
+ expect("retire refuses committed policy",run_cli(retire)==2?0:-1,1);
+ int run_rc=run_cli(run);
+ expect("standalone provisioned engine enforces worker access",run_rc,1);
+ if(run_rc)die("standalone engine worker prerequisite");
+ // Remove one pin while a trusted controller is supervising a live child.
+ // The controller owns a reference; the kernel link must still exist.
+ char *hold[]={"/brc-controller","run",pins,state,scope,"7001","10001","10001","/init","/fixture/public","/brc-link-hold-test",NULL};
+ pid_t p=fork();if(p<0)die("hold controller fork");
+ if(!p){execv("/brc-controller",hold);_exit(99);}
+ struct timespec delay={.tv_nsec=20000000};
+ unsigned loops=0;
+ while(access("/fixture/public/link-ready",F_OK)){
+  if(++loops>500)die("hold worker readiness");
+  nanosleep(&delay,NULL);
+ }
+ char name[256];snprintf(name,sizeof(name),"%s/link0",pins);
+ int fd=bpf_obj_get(name);if(fd<0)die("open test link");
+ struct bpf_link_info info={0};uint32_t len=sizeof(info);
+ if(bpf_obj_get_info_by_fd(fd,&info,&len)||!info.id)die("test link identity");
+ close(fd);
+ if(unlink(name))die("remove test pin");
+ fd=bpf_link_get_fd_by_id(info.id);
+ expect("live supervisor retains unpinned kernel link",fd>=0?0:-1,1);
+ // Status must report missing pin, and drain must work even without pins.
+ expect("missing pin fails health check",run_cli(status)==2?0:-1,1);
+ expect("drain available with missing pin",run_cli(drain),1);
+ int s;if(waitpid(p,&s,0)<0)die("wait drained worker");
+ if(fd<0||bpf_obj_pin(fd,name))die("restore test pin");
+ close(fd);
+ if(unlink("/fixture/public/link-ready"))die("remove readiness marker");
+ expect("restored pin permits verified launch",run_cli(run),1);
+ expect("remove policy before engine retirement",run_cli(remove),1);
+ expect("standalone engine retirement",run_cli(retire),1);
+ expect("retired engine cannot admit",run_cli(run)==2?0:-1,1);
+ expect("fresh provision after retirement",run_cli(provision),1);
+ expect("fresh empty engine retirement",run_cli(retire),1);
+ char lock[256];snprintf(lock,sizeof(lock),"%s/lock",state);if(unlink(lock))die("provision lock cleanup");
+ snprintf(lock,sizeof(lock),"%s/run.lock",state);if(unlink(lock))die("provision run lock cleanup");
+ if(rmdir(pins)||rmdir(state)||rmdir(scope))die("provision directory cleanup");
+ printf("BRC_STANDALONE_ENGINE_LIFECYCLE_PASS\n");
 }
 static int worker(void){
  setenv("PATH","/bin:/usr/bin",1);setenv("HOME","/fixture/public",1);setenv("LC_ALL","C",1);
@@ -754,6 +825,7 @@ static int guest(void){
  int recovered_scopes=bpf_obj_get("/sys/fs/bpf/brc/scopes");
  if(recovered<0||recovered_names<0||recovered_scopes<0)die("recover pinned policy");
  if(scope_populated(scope_dir)!=0)die("recovery scope populated");
+ provision_tests();
  if(access("/brc-live-control-test.mjs",F_OK)==0)expect("live web policy changes through independent controller and persistent worker",run_external("/usr/bin/node","/brc-live-control-test.mjs",NULL),1);
  rule(recovered,scope,"/fixture/revoke/a",W|D);
  expect("recovered controller can apply policy after drain",access_worker(scope_dir,0),1);
@@ -790,7 +862,13 @@ static int guest(void){
 int main(int argc,char **argv){
  if(argc==2&&!strcmp(argv[1],"--descendant")){int r=rd("/fixture/private/a");return (r<0&&(errno==EACCES||errno==EPERM))?0:1;}
  if(argc==2&&!strcmp(argv[1],"--worker"))return worker();
- if(argc==2&&!strcmp(argv[1],"--launch-test"))return launcher_test_worker();
+ if(argc==2&&(!strcmp(argv[1],"--launch-test")||!strcmp(argv[1],"/brc-launch-test")))return launcher_test_worker();
+ if(argc==2&&!strcmp(argv[1],"/brc-link-hold-test")){
+  if(getuid()!=WORKER_UID)return 2;
+  int fd=open("/fixture/public/link-ready",O_CREAT|O_EXCL|O_WRONLY,0600);
+  if(fd<0)return 2;
+  close(fd);for(;;)pause();
+ }
  if(argc==2&&!strcmp(argv[1],"--refresh-test"))return refresh_test_worker();
  if(getpid()!=1){fprintf(stderr,"Guest only\n");return 2;}
  int r=guest();printf("BRC_GUEST_EXIT %d\n",r);sync();reboot(RB_POWER_OFF);return r;
