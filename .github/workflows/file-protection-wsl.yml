@@ -1,0 +1,23 @@
+name: WSL2 actual shared-filesystem verification
+on:
+  push:
+    branches: ['dev/file-protection-ci']
+    paths:
+      - 'packages/agent/native/file-protection/wsl/**'
+      - 'packages/agent/native/file-protection/linux/protection.bpf.c'
+      - '.github/workflows/file-protection-wsl.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  wsl2:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Actual WSL2 shared paths and Linux kernel enforcement
+        shell: pwsh
+        run: |
+          & packages/agent/native/file-protection/wsl/test-shared.ps1
