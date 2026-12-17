@@ -92,8 +92,13 @@ real BPF maps. This does not authenticate state against a compromised root.
 The reusable native worker launcher admits a gated child under the controller
 lock, closes inherited descriptors except explicit stdio, clears capabilities,
 drops to a dedicated UID/GID with no-new-privileges, and execs a trusted entry
-point with an explicit environment. The guest tests it with the real BRC
-dispatcher and background jobs. The caller must supply an immutable executable
+point with an explicit environment. Before dropping identity it also creates
+a private mount namespace, without changing the supervisor's mount topology.
+The guest performs a real owner bind mount after admission, checks that the
+worker sees its original topology and retains read restrictions, then removes
+the mount. This does not eliminate a race between compilation and namespace
+creation, or certify worker-created user/mount namespaces. The guest tests it
+with the real BRC dispatcher and background jobs. The caller must supply an immutable executable
 and trusted configuration; this is not yet a deployed worker service.
 A separate root-local controller executable provisions a new engine in an
 empty, trusted bpffs directory, opens pinned maps and checks every expected

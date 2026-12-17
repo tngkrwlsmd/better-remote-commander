@@ -154,7 +154,12 @@ static void execute(const struct broker *b,const char *op,const char *id,const c
  if(null<0)_exit(125);
  if(inherited>=0){
   if(dup2(inherited,STDIN_FILENO)<0||dup2(inherited,STDOUT_FILENO)<0||dup2(null,STDERR_FILENO)<0)_exit(125);
- }else if(dup2(null,0)<0||dup2(null,1)<0||dup2(null,2)<0)_exit(125);
+ }else{
+  if(dup2(null,0)<0||dup2(null,1)<0)_exit(125);
+  // Root-selected image provisioning diagnostics go only to the local
+  // service manager. Peer-supplied operations never forward stderr.
+  if(strcmp(op,"provision")&&dup2(null,2)<0)_exit(125);
+ }
  if(null>2)close(null);
  if(inherited>2)close(inherited);
  char *args[12]={(char*)b->controller,(char*)op,(char*)b->pins,(char*)b->state,(char*)b->scope,NULL};

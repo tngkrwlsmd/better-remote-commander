@@ -171,7 +171,9 @@ static pid_t launch_broker(const char *socket_dir,const char *pins,const char *s
 static void await_broker(pid_t broker,const char *sock){
  const struct timespec delay={.tv_nsec=20000000};
  struct sockaddr_un addr={.sun_family=AF_UNIX};strcpy(addr.sun_path,sock);
- for(unsigned i=0;i<500;i++){
+ // Fresh BPF verification is much slower than opening existing pins
+ // on a software-emulated guest. Keep the explicit startup deadline.
+ for(unsigned i=0;i<6000;i++){
   if(waitpid(broker,NULL,WNOHANG)==broker)die("broker exited before ready");
   int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
   if(fd<0)die("broker readiness socket");
@@ -825,6 +827,59 @@ static int launcher_test_worker(void){
  int a=rd("/fixture/swap/one"),b=rd("/fixture/swap/two"),be=errno;
  return a==0&&b<0&&be==EACCES?0:6;
 }
+static int read_byte(const char *path,char wanted){
+ int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return -1;
+ char value;ssize_t n=read(fd,&value,1);int e=errno;close(fd);
+ if(n!=1){errno=n<0?e:EIO;return -1;}
+ if(value!=wanted){errno=EIO;return -1;}return 0;
+}
+static int mount_worker(void){
+ const char *target="/fixture/public/mount-worker-target/value";
+ if(getuid()!=WORKER_UID||read_byte(target,'a'))return 2;
+ int fd=open("/fixture/public/mount-worker-ready",O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);
+ if(fd<0)return 2;
+ close(fd);
+ struct timespec delay={.tv_nsec=20000000};
+ for(unsigned i=0;i<500;i++){
+  if(!access("/fixture/public/mount-worker-go",F_OK)){
+   if(read_byte(target,'a'))return 2;
+   if(rd("/fixture/swap/two")==0||errno!=EACCES)return 2;
+   return 0;
+  }
+  nanosleep(&delay,NULL);
+ }
+ return 2;
+}
+static void mount_namespace_test(struct brc_controller *c,uint64_t generation,struct brc_worker_spec *spec){
+ const char *src="/fixture/public/mount-worker-source",*dst="/fixture/public/mount-worker-target";
+ if(mkdir(src,0755)||mkdir(dst,0755))die("mount namespace fixture directories");
+ file("/fixture/public/mount-worker-source/value","b");
+ file("/fixture/public/mount-worker-target/value","a");
+ char *args[]={"/init","--mount-worker-test",NULL};
+ struct brc_worker_spec child=*spec;child.argv=args;
+ pid_t p;int s;
+ if(worker_launch(c,generation,&child,&p))die("mount namespace worker launch");
+ struct timespec delay={.tv_nsec=20000000};
+ unsigned i;
+ for(i=0;i<500;i++){
+  if(!access("/fixture/public/mount-worker-ready",F_OK))break;
+  if(waitpid(p,&s,WNOHANG)==p)die("mount namespace worker exited early");
+  nanosleep(&delay,NULL);
+ }
+ if(i==500){kill(p,SIGKILL);waitpid(p,&s,0);die("mount namespace readiness timeout");}
+ if(mount(src,dst,NULL,MS_BIND,NULL))die("owner test bind mount");
+ expect("owner sees its new bind mount",read_byte("/fixture/public/mount-worker-target/value",'b'),1);
+ file("/fixture/public/mount-worker-go","go");
+ if(waitpid(p,&s,0)!=p)die("mount namespace worker wait");
+ expect("worker retains private mount topology and protected read denial",WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1,1);
+ if(umount(dst))die("owner test bind unmount");
+ expect("owner mount unmounted normally",read_byte("/fixture/public/mount-worker-target/value",'a'),1);
+ const char *paths[]={"/fixture/public/mount-worker-ready","/fixture/public/mount-worker-go",
+  "/fixture/public/mount-worker-source/value","/fixture/public/mount-worker-target/value"};
+ for(unsigned j=0;j<sizeof(paths)/sizeof(*paths);j++)if(unlink(paths[j]))die("mount namespace cleanup");
+ if(rmdir(src)||rmdir(dst))die("mount namespace directory cleanup");
+ puts("BRC_WORKER_PRIVATE_MOUNT_NAMESPACE_PASS");
+}
 static void launcher_tests(struct brc_controller *c,uint64_t generation){
  char *args[]={"/init","--launch-test",NULL};
  char *env[]={"PATH=/usr/bin:/bin","HOME=/fixture/public","LC_ALL=C",NULL};
@@ -842,6 +897,7 @@ static void launcher_tests(struct brc_controller *c,uint64_t generation){
  if(worker_launch(c,generation,&spec,&p))die("launch isolated worker");
  if(waitpid(p,&s,0)<0)die("launch wait");
  expect("native launcher closes secret descriptors and environment and enforces scope",WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1,1);
+ mount_namespace_test(c,generation,&spec);
  // Start the unmodified BRC dispatcher in a separate admitted worker.
  char *node[]={"/usr/bin/node","/brc-launch-agent-test.mjs",NULL};
  spec.executable=node[0];spec.argv=node;
@@ -1154,6 +1210,7 @@ static int guest(void){
 int main(int argc,char **argv){
  if(argc==2&&!strcmp(argv[1],"--descendant")){int r=rd("/fixture/private/a");return (r<0&&(errno==EACCES||errno==EPERM))?0:1;}
  if(argc==2&&!strcmp(argv[1],"--worker"))return worker();
+ if(argc==2&&!strcmp(argv[1],"--mount-worker-test"))return mount_worker();
  if(argc==2&&(!strcmp(argv[1],"--launch-test")||!strcmp(argv[1],"/brc-launch-test")))return launcher_test_worker();
  if(argc==2&&!strcmp(argv[1],"/brc-link-hold-test")){
   if(getuid()!=WORKER_UID)return 2;

@@ -8,6 +8,8 @@
 #ifndef BRC_WORKER_LAUNCH_H
 #define BRC_WORKER_LAUNCH_H
 #include <grp.h>
+#include <sched.h>
+#include <sys/mount.h>
 #include <linux/capability.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -67,7 +69,11 @@ static int worker_launch(struct brc_controller *c,uint64_t generation,const stru
   char signal=0;
   if(read(3,&signal,1)!=1||signal!='1'){err=ECANCELED;goto report;}
   close(3);
-  if(worker_drop_identity(s->uid,s->gid)||chdir(s->cwd)){err=errno;goto report;}
+  // Do not receive later owner mount/umount events. This private mount
+  // namespace preserves the admitted topology without changing the host.
+  // It is not an atomic snapshot of the underlying file namespace.
+  if(unshare(CLONE_NEWNS)||mount(NULL,"/",NULL,MS_REC|MS_PRIVATE,NULL)||
+     worker_drop_identity(s->uid,s->gid)||chdir(s->cwd)){err=errno;goto report;}
   if(prctl(PR_SET_PDEATHSIG,SIGKILL)){err=errno;goto report;}
   if(getppid()!=supervisor){err=ECANCELED;goto report;}
   execve(s->executable,s->argv,s->env);err=errno;

@@ -68,7 +68,7 @@ jobs:
       - name: Actual guest LSM and original BRC dispatcher tests
         shell: bash
         env:
-          BRC_GUEST_TIMEOUT: "720"
+          BRC_GUEST_TIMEOUT: "900"
         run: |
           set -euo pipefail
           export PATH="/usr/bin:$PATH"
