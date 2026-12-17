@@ -97,6 +97,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_PRIVILEGED_BROKER_REAL_AGENT_PASS' "$scratch/guest.log"
  grep -q 'BRC_NONROOT_BROKER_WEB_RESTART_PASS' "$scratch/guest.log"
  grep -q 'BRC_PRIVILEGED_BROKER_PEER_AND_CLEANUP_PASS' "$scratch/guest.log"
+ grep -q 'BRC_BROKER_CRASH_RESTART_PASS' "$scratch/guest.log"
  grep -q 'BRC_BULK_100K_GENERATION_AND_CONCURRENCY_PASS' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_WORKER_LAUNCH_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_LAUNCH_DISPATCHER_PASS' "$scratch/guest.log"

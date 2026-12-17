@@ -154,6 +154,28 @@ static void audit_tests(void){
  close(dir);if(rmdir(p))die("audit directory cleanup");
  printf("BRC_CONTROL_AUDIT_ROTATION_PASS\n");
 }
+static pid_t launch_broker(const char *pins,const char *state,const char *scope){
+ pid_t p=fork();if(p<0)die("broker fork");
+ if(!p){
+  execl("/brc-broker","/brc-broker","/brc-broker-socket","/brc-controller",pins,state,scope,"10002","10001","10001","/usr/bin/node","/fixture/live-worker","/brc-worker-rpc.mjs",NULL);
+  _exit(99);
+ }
+ return p;
+}
+static void await_broker(pid_t broker,const char *sock){
+ const struct timespec delay={.tv_nsec=20000000};
+ struct sockaddr_un addr={.sun_family=AF_UNIX};strcpy(addr.sun_path,sock);
+ for(unsigned i=0;i<500;i++){
+  if(waitpid(broker,NULL,WNOHANG)==broker)die("broker exited before ready");
+  int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+  if(fd<0)die("broker readiness socket");
+  int rc=connect(fd,(struct sockaddr*)&addr,sizeof(addr));
+  close(fd);
+  if(!rc)return;
+  nanosleep(&delay,NULL);
+ }
+ die("broker readiness timeout");
+}
 static void broker_tests(void){
  if(access("/brc-broker-client-test.mjs",F_OK))return;
  const char *pins="/sys/fs/bpf/brc-broker-test",*state="/control/broker-test",*scope="/sys/fs/cgroup/brc-broker-test";
@@ -163,18 +185,12 @@ static void broker_tests(void){
  char *provision[]={"/brc-controller","provision",(char*)pins,(char*)state,(char*)scope,"/protection.bpf.o",NULL};
  char *retire[]={"/brc-controller","retire",(char*)pins,(char*)state,(char*)scope,NULL};
  if(run_cli(provision))die("broker provision");
- pid_t broker=fork();if(broker<0)die("broker fork");
- if(!broker){
-  execl("/brc-broker","/brc-broker","/brc-broker-socket","/brc-controller",pins,state,scope,"10002","10001","10001","/usr/bin/node","/fixture/live-worker","/brc-worker-rpc.mjs",NULL);
-  _exit(99);
- }
- struct timespec delay={.tv_nsec=20000000};unsigned loops=0;
  const char *sock="/brc-broker-socket/control.sock";
- while(access(sock,F_OK)){
-  if(++loops>500)die("broker socket readiness");
-  if(waitpid(broker,NULL,WNOHANG)==broker)die("broker exited before ready");
-  nanosleep(&delay,NULL);
- }
+ pid_t broker=launch_broker(pins,state,scope);
+ await_broker(broker,sock);
+ pid_t duplicate=launch_broker(pins,state,scope);int duplicate_status;
+ if(waitpid(duplicate,&duplicate_status,0)!=duplicate)die("duplicate broker wait");
+ expect("second broker cannot take active socket or scope",WIFEXITED(duplicate_status)&&WEXITSTATUS(duplicate_status)==2?0:-1,1);
  // A root peer is deliberately not the configured control identity.
  // The filesystem allows root to connect, so this checks SO_PEERCRED.
  int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
@@ -194,6 +210,37 @@ static void broker_tests(void){
  expect("broker graceful shutdown",WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1,1);
  expect("broker socket removed",access(sock,F_OK)<0&&errno==ENOENT?0:-1,1);
  if(!passed)die("broker control integration");
+ // Start a new broker and a genuinely active worker with a descendant.
+ broker=launch_broker(pins,state,scope);await_broker(broker,sock);
+ control=fork();if(control<0)die("crash control fork");
+ if(!control){
+  if(setgroups(0,NULL)||setgid(10002)||setuid(10002)||prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0))_exit(98);
+  execl("/usr/bin/node","/usr/bin/node","/brc-broker-client-test.mjs","crash",NULL);_exit(99);
+ }
+ const char *marker="/fixture/live-worker/crash-ready";
+ struct timespec delay={.tv_nsec=20000000};unsigned loops=0;
+ while(access(marker,F_OK)){
+  if(++loops>500||waitpid(control,NULL,WNOHANG)==control)die("broker crash fixture readiness");
+  nanosleep(&delay,NULL);
+ }
+ int scfd=open(scope,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+ if(scfd<0)die("broker crash scope");
+ expect("active broker scope before crash",scope_populated(scfd)==1?0:-1,1);
+ if(kill(broker,SIGKILL)||waitpid(broker,&s,0)!=broker||!WIFSIGNALED(s))die("broker crash injection");
+ expect("crashed broker leaves socket for validated recovery",access(sock,F_OK),1);
+ // Startup must recover persisted state and drain old workers before listen.
+ broker=launch_broker(pins,state,scope);await_broker(broker,sock);
+ expect("restart drains old worker and descendants before admission",scope_populated(scfd),1);
+ close(scfd);
+ if(waitpid(control,&s,0)!=control||!WIFEXITED(s)||WEXITSTATUS(s))die("crash control exit");
+ char *status[]={"/brc-controller","status",(char*)pins,(char*)state,(char*)scope,"8201",NULL};
+ char *remove[]={"/brc-controller","remove",(char*)pins,(char*)state,(char*)scope,"8201",NULL};
+ expect("restart preserves committed policy generation",run_cli(status),1);
+ if(run_cli(remove))die("remove recovered policy");
+ if(kill(broker,SIGTERM)||waitpid(broker,&s,0)!=broker||!WIFEXITED(s)||WEXITSTATUS(s))die("restarted broker shutdown");
+ expect("restarted broker socket removed",access(sock,F_OK)<0&&errno==ENOENT?0:-1,1);
+ if(unlink(marker)||unlink("/brc-broker-socket/broker.lock"))die("broker crash fixture cleanup");
+ printf("BRC_BROKER_CRASH_RESTART_PASS\n");
  if(run_cli(retire))die("broker retire");
  char path[256];const char *files[]={"lock","run.lock","audit.log","audit.lock"};
  for(unsigned i=0;i<sizeof(files)/sizeof(*files);i++){

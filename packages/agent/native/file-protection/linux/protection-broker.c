@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/file.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -36,7 +38,47 @@ static int trusted(const char *path,int directory,int private){
  char resolved[PATH_MAX];struct stat s;
  if(!path||path[0]!='/'||!realpath(path,resolved)||strcmp(path,resolved)||lstat(path,&s))return 0;
  if(s.st_uid!=0||(s.st_mode&(private?077:022)))return 0;
- return directory?S_ISDIR(s.st_mode):S_ISREG(s.st_mode)&&s.st_nlink==1;
+ if(directory?!S_ISDIR(s.st_mode):!S_ISREG(s.st_mode)||s.st_nlink!=1)return 0;
+ // A root-owned leaf under a writable ancestor is not immutable.
+ for(char *end=strrchr(resolved,'/');end;end=strrchr(resolved,'/')){
+  if(end==resolved){if(lstat("/",&s)||s.st_uid||!S_ISDIR(s.st_mode)||(s.st_mode&022))return 0;break;}
+  *end=0;
+  if(lstat(resolved,&s)||s.st_uid||!S_ISDIR(s.st_mode)||(s.st_mode&022))return 0;
+ }
+ return 1;
+}
+static int parent_guard(pid_t parent){
+ if(prctl(PR_SET_PDEATHSIG,SIGKILL)||getppid()!=parent){errno=ECANCELED;return -1;}
+ return 0;
+}
+/* The lock survives in a live request/controller after a broker crash, but
+ * not in the unprivileged worker (worker_launch closes inherited FDs).
+ * A replacement broker cannot admit or recover across an old transaction. */
+static int broker_lock(const char *dir){
+ int d=open(dir,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+ if(d<0)return -1;
+ int fd=openat(d,"broker.lock",O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600);
+ close(d);
+ if(fd<0)return -1;
+ struct stat s;
+ if(fstat(fd,&s)||!S_ISREG(s.st_mode)||s.st_uid||s.st_nlink!=1||(s.st_mode&077)){close(fd);errno=EPERM;return -1;}
+ const struct timespec pause={.tv_nsec=10000000};
+ for(unsigned i=0;i<200;i++){
+  if(!flock(fd,LOCK_EX|LOCK_NB))return fd;
+  if(errno!=EWOULDBLOCK)break;
+  nanosleep(&pause,NULL);
+ }
+ close(fd);errno=EBUSY;return -1;
+}
+static int remove_stale_socket(const struct sockaddr_un *addr,uid_t owner){
+ struct stat s;
+ if(lstat(addr->sun_path,&s))return errno==ENOENT?0:-1;
+ if(!S_ISSOCK(s.st_mode)||s.st_uid!=owner||s.st_nlink!=1||(s.st_mode&0777)!=0600){errno=EPERM;return -1;}
+ int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+ if(fd<0)return -1;
+ int rc=connect(fd,(const struct sockaddr*)addr,sizeof(*addr)),e=errno;close(fd);
+ if(!rc||e!=ECONNREFUSED){errno=EBUSY;return -1;}
+ return unlink(addr->sun_path);
 }
 static int64_t now_ms(void){
  struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return -1;
@@ -107,8 +149,9 @@ static void execute(const struct broker *b,const char *op,const char *id,const c
  execve(b->controller,args,env);_exit(126);
 }
 static int controller(const struct broker *b,const char *op,const char *id,const char *plan,int fd){
- pid_t p=fork();if(p<0)return 125;
+ pid_t parent=getpid(),p=fork();if(p<0)return 125;
  if(!p){
+  if(parent_guard(parent))_exit(125);
   if(fd>=0&&fcntl(fd,F_SETFD,0))_exit(125);
   execute(b,op,id,plan,-1);
  }
@@ -166,11 +209,16 @@ int main(int argc,char **argv){
  int n=snprintf(addr.sun_path,sizeof(addr.sun_path),"%s/control.sock",argv[1]);
  if(n<0||(size_t)n>=sizeof(addr.sun_path))return 2;
  struct stat existing;
- if(!lstat(addr.sun_path,&existing)||errno!=ENOENT)return 2;
  umask(077);
+ int lock=broker_lock(argv[1]);if(lock<0)return 2;
+ // Reject unrecognized paths or live older listeners before any recovery.
+ if(remove_stale_socket(&addr,b.control)){close(lock);return 2;}
+ // Recover a durable transaction and empty the dedicated scope before
+ // publishing the listening socket. No new peer can race boot recovery.
+ if(controller(&b,"recover",NULL,NULL,-1)){close(lock);return 2;}
  int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
- if(listener<0)return 2;
- if(bind(listener,(struct sockaddr*)&addr,sizeof(addr))){close(listener);return 2;}
+ if(listener<0){close(lock);return 2;}
+ if(bind(listener,(struct sockaddr*)&addr,sizeof(addr))){close(listener);close(lock);return 2;}
  if(chown(addr.sun_path,b.control,b.control)||chmod(addr.sun_path,0600)||listen(listener,16)){
   close(listener);unlink(addr.sun_path);return 2;
  }
@@ -192,10 +240,10 @@ int main(int argc,char **argv){
   }
   unsigned slot=0;while(slot<MAX_CHILDREN&&children[slot])slot++;
   if(slot==MAX_CHILDREN){reply(sock,"ERROR",EBUSY);close(sock);continue;}
-  pid_t child=fork();
+  pid_t parent=getpid(),child=fork();
   if(child==0){
    close(listener);
-   if(setpgid(0,0))_exit(125);
+   if(parent_guard(parent)||fcntl(lock,F_SETFD,0)||setpgid(0,0))_exit(125);
    struct sigaction d={0};d.sa_handler=SIG_DFL;sigemptyset(&d.sa_mask);
    sigaction(SIGTERM,&d,NULL);sigaction(SIGINT,&d,NULL);
    serve(&b,sock);close(sock);_exit(0);
@@ -220,5 +268,6 @@ int main(int argc,char **argv){
  if(!lstat(addr.sun_path,&existing)&&existing.st_dev==own.st_dev&&existing.st_ino==own.st_ino){
   if(unlink(addr.sun_path))result=2;
  }else result=2;
+ close(lock);
  return result;
 }

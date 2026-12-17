@@ -9,6 +9,16 @@ import {BrokerClient,BrokerPolicySession} from '/brc-broker-session.mjs';
 import {randomBytes,randomUUID} from 'node:crypto';
 assert.equal(process.getuid(),10002);
 const socket='/brc-broker-socket/control.sock',work='/fixture/live-worker';
+if(process.argv[2]==='crash'){
+ const client=new BrokerClient(socket);
+ await client.command('apply','8201','\n');
+ const worker=await client.worker('8201');
+ try{
+  const code='import os,time\np=os.fork()\nif p==0:\n open("crash-ready","w").close()\ntime.sleep(300)';
+  await assert.rejects(worker.call('run_command',{cwd:work,program:'/usr/bin/python3',argv:['-c',code],timeout_ms:60000}),/disconnected|closed|timeout/i);
+ }finally{worker.close();await worker.closed;}
+ process.exit(0);
+}
 await assert.rejects(fs.access('/control/broker-test'),{code:'EACCES'});
 async function connection(){
  const s=net.createConnection(socket);

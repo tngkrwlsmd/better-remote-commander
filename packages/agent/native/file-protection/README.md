@@ -118,7 +118,12 @@ cleanup. The reusable broker session now connects the actual relay and web polic
 from a non-root control process to the separate protected worker, with persisted
 policy recovery after session restart, serialized mutation, and closed admission
 on shutdown. The guest verifies this full path. This is still not the installed
-agent or boot service.
+agent or boot service. The broker serializes its entire lifetime with a root-owned
+lock held across controller requests, rejects a second instance, checks trusted
+path ancestry, and recovers the dedicated scope before opening its socket. A
+real guest crash/restart test kills the broker while a worker descendant is
+running and verifies the old scope is empty and the policy remains committed.
+This is not continuous enforcement during an uncatchable broker outage.
 The live guest test keeps the authenticated relay connection open while web
 add/update/remove requests compile and activate new generations, drain and
 replace the persistent unprivileged BRC dispatcher, and exercise actual file
