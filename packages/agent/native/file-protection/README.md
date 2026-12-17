@@ -97,8 +97,14 @@ a private mount namespace, without changing the supervisor's mount topology.
 The guest performs a real owner bind mount after admission, checks that the
 worker sees its original topology and retains read restrictions, then removes
 the mount. This does not eliminate a race between compilation and namespace
-creation, or certify worker-created user/mount namespaces. The guest tests it
-with the real BRC dispatcher and background jobs. The caller must supply an immutable executable
+creation. The worker also installs an inherited seccomp namespace policy after
+identity drop: new user/mount and other namespaces, joining a namespace, and
+mount mutation are denied. The isolated guest uses real syscalls to check
+refusal and normal descendant execution; the original BRC dispatcher and
+background jobs run under the same filter. This is a namespace-confinement
+primitive, not a general seccomp sandbox. It is limited to native 64-bit x86
+and arm; 32-bit or x32 executables and programs requiring clone3 or new
+namespaces are not supported by this worker. The caller must supply an immutable executable
 and trusted configuration; this is not yet a deployed worker service.
 A separate root-local controller executable provisions a new engine in an
 empty, trusted bpffs directory, opens pinned maps and checks every expected
@@ -272,6 +278,17 @@ Remaining: trusted process attribution, race-safe identity and target-name
 resolution, minifilter registration and lifetime management, paging and
 section synchronization semantics, driver signing, and isolated Windows kernel
 tests. Do not register the callback until these are implemented and verified.
+
+## WSL2
+
+The disposable Windows CI runner imports a hash-pinned Ubuntu root filesystem
+as WSL2, checks the running kernel and enabled BPF LSM, and exercises actual
+scoped Linux read/write access to both DrvFS and native Linux files. It also
+checks paired unscoped access, bidirectional Windows/Linux file access and
+removal of the temporary distribution. Every host command and network/UNC
+stage has a bounded timeout; a failed prerequisite fails the workflow rather
+than substituting WSL1 or a simulation. Windows-origin scoped access to WSL
+UNC paths and cross-boundary process attribution are not certified.
 
 ## Activation
 

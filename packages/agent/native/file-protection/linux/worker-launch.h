@@ -17,6 +17,7 @@
 #include <sys/wait.h>
 #include <limits.h>
 #include "policy-controller.h"
+#include "worker-namespace.h"
 
 struct brc_worker_spec {
  const char *executable,*cwd;
@@ -73,7 +74,7 @@ static int worker_launch(struct brc_controller *c,uint64_t generation,const stru
   // namespace preserves the admitted topology without changing the host.
   // It is not an atomic snapshot of the underlying file namespace.
   if(unshare(CLONE_NEWNS)||mount(NULL,"/",NULL,MS_REC|MS_PRIVATE,NULL)||
-     worker_drop_identity(s->uid,s->gid)||chdir(s->cwd)){err=errno;goto report;}
+     worker_drop_identity(s->uid,s->gid)||worker_lock_namespace()||chdir(s->cwd)){err=errno;goto report;}
   if(prctl(PR_SET_PDEATHSIG,SIGKILL)){err=errno;goto report;}
   if(getppid()!=supervisor){err=ECANCELED;goto report;}
   execve(s->executable,s->argv,s->env);err=errno;

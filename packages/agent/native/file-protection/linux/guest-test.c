@@ -836,6 +836,29 @@ static void controller_crash(int state,int dir,int scopes,int rules,int names,ui
  }
  int s;if(waitpid(p,&s,0)<0||!WIFEXITED(s)||WEXITSTATUS(s)!=75)die("controller crash injection");
 }
+static int namespace_worker_test(void){
+ if(prctl(PR_GET_SECCOMP,0,0,0,0)!=SECCOMP_MODE_FILTER)return 10;
+ if(syscall(SYS_unshare,CLONE_NEWUSER)!=-1||errno!=EPERM)return 11;
+ if(syscall(SYS_unshare,CLONE_NEWNS)!=-1||errno!=EPERM)return 12;
+ if(syscall(SYS_setns,-1,0)!=-1||errno!=EPERM)return 13;
+#ifdef SYS_clone3
+ if(syscall(SYS_clone3,NULL,0)!=-1||errno!=ENOSYS)return 14;
+#endif
+ long ns=syscall(SYS_clone,CLONE_NEWUSER|SIGCHLD,0,0,0,0);
+ if(ns==0)_exit(20);
+ if(ns>0){int status;waitpid((pid_t)ns,&status,0);return 15;}
+ if(errno!=EPERM)return 16;
+ // The legacy process-creation path must still support ordinary descendants.
+ pid_t p=fork();if(p<0)return 17;
+ if(!p){
+  if(prctl(PR_GET_SECCOMP,0,0,0,0)!=SECCOMP_MODE_FILTER||
+     syscall(SYS_setns,-1,0)!=-1||errno!=EPERM)_exit(21);
+  _exit(0);
+ }
+ int s;if(waitpid(p,&s,0)!=p||!WIFEXITED(s)||WEXITSTATUS(s))return 18;
+ puts("BRC_WORKER_NAMESPACE_MUTATION_BLOCKED_PASS");
+ return 0;
+}
 static int launcher_test_worker(void){
  uid_t r,e,s;gid_t gr,ge,gs;
  if(getresuid(&r,&e,&s)||getresgid(&gr,&ge,&gs)||r!=WORKER_UID||e!=WORKER_UID||s!=WORKER_UID||
@@ -845,6 +868,7 @@ static int launcher_test_worker(void){
  if(getenv("BRC_SUPERVISOR_FIXTURE_SECRET"))return 3;
  if(setuid(0)==0||geteuid()==0)return 4;
  if(rd("/control/policy")==0)return 5;
+ int ns=namespace_worker_test();if(ns)return ns;
  int a=rd("/fixture/swap/one"),b=rd("/fixture/swap/two"),be=errno;
  return a==0&&b<0&&be==EACCES?0:6;
 }
