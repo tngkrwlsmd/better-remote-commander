@@ -53,6 +53,7 @@ export class FilePermissions {
  private bad=false;
  private changing=false;
  private generation=0;
+ private previous?:{revision:number;rules:Stored[]};
  private legacy=false;
  // Management availability and actual enforcement are intentionally separate.
  get supported(){return !this.bad;}
@@ -67,13 +68,25 @@ export class FilePermissions {
   try{
    const st=lstatSync(this.file);if(!st.isFile()||st.isSymbolicLink()||st.size>1024*1024)throw Error('Invalid policy file');
    const j=JSON.parse(readFileSync(this.file,'utf8'));
-   if(![1,2].includes(j.version)||(j.version===2&&j.enforcement!=='draft')||!Array.isArray(j.rules)||j.rules.length>128)throw Error('Invalid policy');
+   if(![1,2,3].includes(j.version)||(j.version!==1&&j.enforcement!=='draft'))throw Error('Invalid policy');
    this.legacy=j.version===1;
-   const ids=new Set<string>();
-   this.rules=j.rules.map((r:Stored)=>{
-    if(!r||typeof r.id!=='string'||!/^([0-9a-f-]{36})$/.test(r.id)||ids.has(r.id)||!['file','folder'].includes(r.kind)||typeof r.path!=='string'||absolute(r.path)!==r.path||typeof r.identity!=='string'||!validRights(r.rights,r.kind))throw Error('Invalid rule');
-    ids.add(r.id);return {id:r.id,path:r.path,kind:r.kind,identity:r.identity,rights:r.rights};
-   });
+   const validate=(rules:unknown):Stored[]=>{
+    if(!Array.isArray(rules)||rules.length>128)throw Error('Invalid rules');
+    const ids=new Set<string>();
+    return rules.map((r:Stored)=>{
+     if(!r||typeof r.id!=='string'||!/^([0-9a-f-]{36})$/.test(r.id)||ids.has(r.id)||!['file','folder'].includes(r.kind)||typeof r.path!=='string'||r.path.length>4096||absolute(r.path)!==r.path||typeof r.identity!=='string'||!validRights(r.rights,r.kind))throw Error('Invalid rule');
+     ids.add(r.id);return {id:r.id,path:r.path,kind:r.kind,identity:r.identity,rights:r.rights};
+    });
+   };
+   this.rules=validate(j.rules);
+   if(j.version===3){
+    if(!Number.isSafeInteger(j.revision)||j.revision<1)throw Error('Invalid revision');
+    this.generation=j.revision;
+    if(j.previous!==undefined){
+     if(!j.previous||j.previous.revision!==j.revision-1)throw Error('Invalid previous revision');
+     this.previous={revision:j.previous.revision,rules:validate(j.previous.rules)};
+    }
+   }
   }catch(e){if(!absent(e))this.bad=true;}
  }
  /** Internal development snapshot; not proof of kernel activation. */
@@ -84,9 +97,16 @@ export class FilePermissions {
  get hasRestrictions(){return this.bad||this.changing||this.rules.some(restricted);}
  private async save(next:Stored[]){
   const tmp=this.file+'.'+randomUUID()+'.tmp';
+  const legacy=this.legacy&&next.some(restricted);
+  const revision=this.generation+1;
+  if(!Number.isSafeInteger(revision))throw Error('Revision exhausted');
+  const previous=this.legacy?undefined:{revision:this.generation,rules:this.rules};
+  const data=JSON.stringify(legacy?{version:1,rules:next}:{version:3,enforcement:'draft',revision,rules:next,previous});
+  if(Buffer.byteLength(data)>1024*1024)throw Error('Policy history too large');
   await fs.mkdir(path.dirname(this.file),{recursive:true,mode:0o700});
-  try{const h=await fs.open(tmp,'wx',0o600);try{await h.writeFile(JSON.stringify(this.legacy&&next.some(restricted)?{version:1,rules:next}:{version:2,enforcement:'draft',rules:next}));await h.sync();}finally{await h.close();}
-   await fs.rename(tmp,this.file);this.rules=next;this.legacy=this.legacy&&next.some(restricted);this.generation++;
+  try{const h=await fs.open(tmp,'wx',0o600);try{await h.writeFile(data);await h.sync();}finally{await h.close();}
+   await fs.rename(tmp,this.file);
+   this.rules=next;this.legacy=legacy;this.generation=revision;this.previous=legacy?undefined:previous;
   }finally{await fs.unlink(tmp).catch(()=>{});}
  }
  private async row(r:Stored):Promise<FileRule>{
@@ -109,7 +129,7 @@ export class FilePermissions {
  }
  private async list(kind:FileKind):Promise<FilePermissionReply>{
   if(this.bad)return {supported:false,error:'정책 파일을 확인할 수 없습니다.'};
-  return {supported:true,enforcement:this.enforcement,revision:this.generation,rules:await Promise.all(this.rules.filter(r=>r.kind===kind).map(r=>this.row(r)))};
+  return {supported:true,enforcement:this.enforcement,revision:this.generation,previousRevision:this.previous?.revision,rules:await Promise.all(this.rules.filter(r=>r.kind===kind).map(r=>this.row(r)))};
  }
  async admin(req:FilePermissionRequest):Promise<FilePermissionReply>{
   if(!validFilePermissionRequest(req)||this.bad)return {error:'잘못된 요청이거나 정책을 확인할 수 없습니다.'};
@@ -135,8 +155,18 @@ export class FilePermissions {
     return {entries,parent:path.dirname(p)===p?null:path.dirname(p),...(more?{nextOffset:offset+100}:{})};
    }
    if(this.changing)return {error:'다른 권한 변경이 진행 중입니다.'};
+   if(req.expectedRevision!==undefined&&req.expectedRevision!==this.generation)return {...await this.list(req.kind),error:'다른 곳에서 설정을 변경했습니다. 현재 설정을 확인한 후 다시 시도하세요.'};
    this.changing=true;
    try{
+    if(req.action==='restore'){
+     if(this.legacy||!this.previous||req.restoreRevision!==this.previous.revision)throw Error('No matching draft revision');
+     for(const r of this.previous.rules){
+      const real=await fs.realpath(r.path),i=await identity(r.path);
+      if(key(real)!==key(r.path)||!i||i.id!==r.identity||i.kind!==r.kind)throw Error('Previous target changed');
+     }
+     await this.save(this.previous.rules.map(r=>({...r,rights:{...r.rights}})));
+     return this.list(req.kind);
+    }
     const r=this.rules.find(r=>r.id===req.id&&r.kind===req.kind);
     if(req.action!=='add'&&!r)throw Error('Rule not found');
     let next=[...this.rules];

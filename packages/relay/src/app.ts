@@ -688,6 +688,9 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if(typeof b.path==='string'&&['add','retarget','browse'].includes(action))reqData.path=b.path;
     if(typeof b.id==='string'&&['update','remove','retarget'].includes(action))reqData.id=b.id;
     if(action==='browse'&&b.offset!==undefined)reqData.offset=Number(b.offset);
+    if(typeof b.expected_revision==='string'&&/^\d{1,16}$/.test(b.expected_revision))reqData.expectedRevision=Number(b.expected_revision);
+    else if(b.expected_revision!==undefined)return res.sendStatus(400);
+    if(action==='restore'&&typeof b.restore_revision==='string'&&/^\d{1,16}$/.test(b.restore_revision))reqData.restoreRevision=Number(b.restore_revision);
     if(['add','update'].includes(action)){
       const keys=kind==='folder'?['read','write','create','delete']:['read','write','delete'];
       if(!keys.every(k=>b[k]==='allow'||b[k]==='deny'))return res.sendStatus(400);
@@ -698,7 +701,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
       const r=await hub.filePermissionAdmin(id,reqData);
       if(b.format==='json'&&action==='list')return res.status(r.error?409:200).json(r);
       const result=action==='browse'?{...await hub.filePermissionAdmin(id,{action:'list',kind}),...r}:r;
-      if(['add','update','remove','retarget'].includes(action)&&!r.error)return res.redirect(303,'/brc/file-permissions?device_id='+encodeURIComponent(id)+'&kind='+kind);
+      if(['add','update','remove','retarget','restore'].includes(action)&&!r.error)return res.redirect(303,'/brc/file-permissions?device_id='+encodeURIComponent(id)+'&kind='+kind);
       return res.status(r.error?409:200).type('html').send(filePermissionsPage(id,dev.name,kind,sessions.csrfToken(req),result,{path:action==='browse'?reqData.path:undefined,retarget:typeof b.id==='string'&&['browse','select'].includes(b.action)?b.id:undefined,selected:b.action==='select'?b.path:undefined}));
     }catch{return res.sendStatus(503);}
   });

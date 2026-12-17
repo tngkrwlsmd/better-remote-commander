@@ -99,3 +99,24 @@ test('corrupt policy fails closed without inspecting commands',async t=>{
  assert.equal(m.supported,false);
  assert.equal(code(await callTool('run_command',{program:process.execPath,argv:['-v'],cwd:work})),'FILE_PERMISSION_UNVERIFIED');
 });
+
+test('draft recovery persists revisions and refuses stale or changed targets',async t=>{
+ const {m,work,store}=await fixture(t),file=path.join(work,'revision.txt');
+ await fs.writeFile(file,'fixture');
+ const add=await m.admin({action:'add',kind:'file',path:file,rights:rights({read:false}),expectedRevision:0});
+ assert.equal(add.revision,1);assert.equal(add.previousRevision,0);
+ const id=add.rules[0].id;
+ const updated=await m.admin({action:'update',kind:'file',id,rights:rights({read:true}),expectedRevision:1});
+ assert.equal(updated.revision,2);
+ assert.ok((await m.admin({action:'restore',kind:'file',expectedRevision:1,restoreRevision:0})).error);
+ const fresh=new FilePermissions(store);
+ const before=await fresh.admin({action:'list',kind:'file'});
+ assert.equal(before.revision,2);assert.equal(before.previousRevision,1);
+ const restored=await fresh.admin({action:'restore',kind:'file',expectedRevision:2,restoreRevision:1});
+ assert.equal(restored.revision,3);assert.equal(restored.rules[0].rights.read,false);assert.equal(restored.enforcement,'unavailable');
+ const again=new FilePermissions(store);
+ assert.equal((await again.admin({action:'list',kind:'file'})).revision,3);
+ await fs.rename(file,file+'.old');await fs.writeFile(file,'replacement');
+ assert.ok((await again.admin({action:'restore',kind:'file',expectedRevision:3,restoreRevision:2})).error);
+ assert.equal((await again.admin({action:'list',kind:'file'})).revision,3);
+});

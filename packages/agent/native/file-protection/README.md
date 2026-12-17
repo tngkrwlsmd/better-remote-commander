@@ -130,3 +130,5 @@ classification tests only. A successful run does not establish production
 readiness: the web-to-native controller, privileged worker isolation, complete
 Windows driver, WSL shared-file enforcement, concurrent policy activation,
 recovery and performance tests remain required.
+
+The draft store retains one previous revision in the same bounded policy file. The owner may restore it only if the revision and target identities match. The Linux guest restores a changed draft through the authenticated web route before compiling actual kernel rules. This is draft recovery, not production kernel rollback.

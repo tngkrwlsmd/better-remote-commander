@@ -65,6 +65,15 @@ try{
   assert.equal(r.enforcement,'unavailable');
   assert.ok(r.rules.some(x=>x.path===path&&x.status==='draft'));
  }
+ const before=await (await request({action:'list',kind:'folder',format:'json'})).json();
+ const target=before.rules.find(x=>x.path==='/fixture/private');assert.ok(target);
+ assert.equal((await request({action:'update',kind:'folder',id:target.id,expected_revision:String(before.revision),read:'allow',write:'allow',create:'allow',delete:'allow'})).status,303);
+ const changed=await (await request({action:'list',kind:'folder',format:'json'})).json();
+ assert.equal(changed.previousRevision,before.revision);
+ assert.equal((await request({action:'restore',kind:'folder',expected_revision:String(changed.revision),restore_revision:String(before.revision)})).status,303);
+ const restored=await (await request({action:'list',kind:'folder',format:'json'})).json();
+ assert.deepEqual(restored.rules.find(x=>x.id===target.id).rights,target.rights);
+ console.log('BRC_GUEST_WEB_DRAFT_RESTORED');
  client.stop();
  await until(()=>!relay.hub.get(id));
  const offline=await request({action:'list',kind:'folder',format:'json'});

@@ -1,7 +1,7 @@
 name: Native file protection prototype verification
 on:
   push:
-    branches: ['dev/file-protection-ci']
+    branches: ['dev/file-protection-ci','dev/file-protection-draft-recovery']
     paths:
       - 'packages/agent/native/file-protection/**'
       - 'packages/agent/src/**'
