@@ -5,7 +5,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 const R=1,W=2,C=4,D=8,FOLDER=16,ANCESTOR=32;
-const LIMIT=8192;
+const INODE_LIMIT=120000,NAME_LIMIT=8192;
 const fail=msg=>{throw Error('Cannot compile file policy: '+msg);};
 const identity=s=>s.dev+':'+s.ino+':'+s.birthtimeNs;
 function device(dev){
@@ -27,7 +27,7 @@ export async function compileDraft(snapshot){
  let visited=0;
  const insert=(map,key,mask)=>{
   map.set(key,(map.get(key)||0)|mask);
-  if(map.size>LIMIT)fail('kernel map capacity exceeded');
+  if(map.size>(map===inodes?INODE_LIMIT:NAME_LIMIT))fail('kernel map capacity exceeded');
  };
  const inode=(s,mask)=>insert(inodes,device(s.dev)+' '+s.ino,mask);
  const reservation=(parent,name,mask)=>insert(names,device(parent.dev)+' '+parent.ino+' '+nameHex(name),mask);
@@ -65,7 +65,7 @@ export async function compileDraft(snapshot){
     if(cur.depth>=48)fail('directory depth limit');
     const dir=await fs.opendir(cur.p);
     for await(const ent of dir){
-     if(++visited>20000)fail('subtree enumeration limit');
+     if(++visited>250000)fail('subtree enumeration limit');
      nameHex(ent.name);
      const child=path.join(cur.p,ent.name);
      const a=await fs.lstat(child,{bigint:true});

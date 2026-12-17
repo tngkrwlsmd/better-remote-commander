@@ -113,8 +113,8 @@ int main(int argc,char **argv){
  scopes=pin_get(pins,"scopes");rules=pin_get(pins,"rules");names=pin_get(pins,"names");
  uint32_t ids[3];
  if(map_check(scopes,"scopes",sizeof(uint64_t),sizeof(uint64_t),32,&ids[0])||
-    map_check(rules,"rules",sizeof(struct object_key),sizeof(uint32_t),BRC_GENERATION_LIMIT,&ids[1])||
-    map_check(names,"names",sizeof(struct name_key),sizeof(uint32_t),BRC_GENERATION_LIMIT,&ids[2])||
+    map_check(rules,"rules",sizeof(struct object_key),sizeof(uint32_t),BRC_INODE_MAP_LIMIT,&ids[1])||
+    map_check(names,"names",sizeof(struct name_key),sizeof(uint32_t),BRC_NAME_LIMIT,&ids[2])||
     links_check(pins,ids))goto done;
  if(!strcmp(op,"run")){runlock=lifetime_lock(state);if(runlock<0)goto done;}
  if(controller_open(&c,state,scope,scopes,rules,names))goto done;

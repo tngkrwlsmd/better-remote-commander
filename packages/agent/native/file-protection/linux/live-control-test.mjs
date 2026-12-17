@@ -25,7 +25,7 @@ await fs.mkdir(scope);
 await fs.mkdir(work);await fs.chown(work,10001,10001);
 await fs.writeFile(work+'/one','one-fixture');await fs.chown(work+'/one',10001,10001);
 await fs.writeFile(work+'/two','two-fixture');await fs.chown(work+'/two',10001,10001);
-const control=(op,...a)=>exec('/brc-controller',[op,pins,state,scope,...a],{timeout:20000,maxBuffer:65536});
+const control=(op,...a)=>exec('/brc-controller',[op,pins,state,scope,...a],{timeout:120000,maxBuffer:65536});
 let generation=null,channel=null,next=0;
 const newGeneration=()=>String((randomBytes(8).readBigUInt64LE()&0x3fffffffffffffffn)|0x6000000000000000n);
 function startWorker(id){
@@ -59,7 +59,7 @@ function startWorker(id){
   const id=++next,line=JSON.stringify({id,name,args})+'\n';
   if(Buffer.byteLength(line)>262144)return Promise.reject(Error('request too large'));
   return new Promise((resolve,reject)=>{
-   const timer=setTimeout(()=>{pending.delete(id);reject(Error('worker response timeout'));},25000);
+   const timer=setTimeout(()=>{pending.delete(id);reject(Error('worker response timeout'));},60000);
    pending.set(id,{resolve,reject,timer});child.stdin.write(line);
   });
  }};
@@ -70,12 +70,18 @@ async function stopWorker(){
 }
 async function activate(snapshot){
  await stopWorker();
+ const started=performance.now();
  const plan=await compileDraft(snapshot),id=newGeneration(),file=state+'/candidate';
+ const compiled=performance.now();
  await fs.writeFile(file,plan.text,{flag:'wx',mode:0o600});
  try{await control('apply',id,file);generation=id;}
  finally{await fs.unlink(file);}
+ const applied=performance.now();
  await control('status',id);
+ const verified=performance.now();
  channel=startWorker(id);await channel.ready;
+ return {inodes:plan.inodes,names:plan.names,compileMs:Math.round(compiled-started),
+  applyMs:Math.round(applied-compiled),verifyMs:Math.round(verified-applied),launchMs:Math.round(performance.now()-verified)};
 }
 class ManagedFixturePolicy extends FilePermissions{
  ready=false;
@@ -91,7 +97,7 @@ class ManagedFixturePolicy extends FilePermissions{
   this.ready=false;
   const reply=await super.admin(req);
   if(reply.error){this.ready=before;return reply;}
-  try{await activate(this.draftSnapshot());this.ready=true;return reply;}
+  try{this.lastActivation=await activate(this.draftSnapshot());this.ready=true;return reply;}
   catch(e){console.error('guest policy activation failed',e);return {error:'Policy saved but kernel activation failed'};}
  }
 }
@@ -144,6 +150,86 @@ try{
  // The relay stays connected throughout; policy changes replace the worker,
  // not the original tool implementation or the remote connection.
  assert.equal(relay.hub.get(id)?.filePermissions,true);
+ // Large-folder tests use the trusted controller directly, rather than
+ // pretending the current bounded web request can wait for a large compile.
+ client.stop();
+ const bulk=work+'/bulk';
+ const fixture=String.raw`import os,sys
+root=sys.argv[1]
+os.mkdir(root)
+for i in range(100):
+ d=os.path.join(root,str(i))
+ os.mkdir(d)
+ for j in range(1000):
+  with open(os.path.join(d,str(j)),'xb'): pass`;
+ const start=performance.now();
+ await exec('/usr/bin/python3',['-c',fixture,bulk],{timeout:120000,maxBuffer:65536});
+ console.log('BRC_BULK_FIXTURE 100000 create_ms='+Math.round(performance.now()-start));
+ const io=String.raw`import os,sys,time
+root,mode=sys.argv[1:]
+start=time.monotonic_ns()
+children=[]
+for w in range(8):
+ p=os.fork()
+ if p:
+  children.append(p)
+  continue
+ try:
+  for i in range(1000):
+   f=os.path.join(root,str((w*13+i)%100),str(i))
+   try:
+    with open(f,'rb') as h: h.read(1)
+    if mode=='deny': os._exit(11)
+   except PermissionError:
+    if mode!='deny': os._exit(12)
+   with open(os.path.join(os.path.dirname(root),'two'),'rb') as h:
+    if h.read()!=b'two-fixture': os._exit(13)
+  os._exit(0)
+ except BaseException:
+  os._exit(14)
+ok=True
+for p in children:
+ _,s=os.waitpid(p,0)
+ if s!=0: ok=False
+print('BRC_BULK_IO',mode,'workers=8 operations=16000 elapsed_ns='+str(time.monotonic_ns()-start),flush=True)
+sys.exit(0 if ok else 1)`;
+ async function ioTest(mode){
+  await control('status',generation);
+  const r=await channel.call('run_command',{cwd:work,program:'/usr/bin/python3',argv:['-c',io,bulk,mode],timeout_ms:60000});
+  assert.equal(r.structuredContent?.exitCode,0,JSON.stringify(r).slice(0,2000));
+  const output=r.content.filter(c=>c.type==='text').map(c=>c.text).join('\n');
+  const line=output.split('\n').find(l=>l.startsWith('BRC_BULK_IO'));
+  assert.ok(line);console.log(line);
+ }
+ await ioTest('allow');
+ const initial=await policy.admin({action:'add',kind:'folder',path:bulk,rights:{read:false,write:true,create:true,delete:true}});
+ assert.equal(initial.error,undefined);
+ assert.ok(policy.lastActivation.inodes>=100000);
+ console.log('BRC_BULK_POLICY_FIRST '+JSON.stringify(policy.lastActivation));
+ await ioTest('deny');
+ const folderRule=initial.rules.find(r=>r.path===bulk);
+ const swapped=await policy.admin({action:'update',kind:'folder',id:folderRule.id,rights:{read:false,write:false,create:true,delete:true}});
+ assert.equal(swapped.error,undefined);
+ assert.ok(policy.lastActivation.inodes>=100000);
+ console.log('BRC_BULK_POLICY_REPLACED '+JSON.stringify(policy.lastActivation));
+ await ioTest('deny');
+ // Over-limit input must be rejected by the compiler, with no partial map
+ // publication. Keep the active policy and verify it after the rejection.
+ const overflow=String.raw`import os,sys
+root=sys.argv[1]
+d=os.path.join(root,'overflow')
+os.mkdir(d)
+for i in range(20001):
+ with open(os.path.join(d,str(i)),'xb'): pass`;
+ await exec('/usr/bin/python3',['-c',overflow,bulk],{timeout:120000,maxBuffer:65536});
+ await assert.rejects(compileDraft(policy.draftSnapshot()),/kernel map capacity exceeded/);
+ await control('status',generation);
+ await fs.rm(bulk+'/overflow',{recursive:true,force:true});
+ console.log('BRC_BULK_CAPACITY_REJECTED_WITH_ACTIVE_POLICY');
+ const removed=await policy.admin({action:'remove',kind:'folder',id:folderRule.id});
+ assert.equal(removed.error,undefined);
+ await ioTest('allow');
+ console.log('BRC_BULK_100K_GENERATION_AND_CONCURRENCY_PASS');
 }finally{
  client?.stop();setFilePermissions(undefined);
  relay.http.closeAllConnections();await relay.close();await configManager.close();

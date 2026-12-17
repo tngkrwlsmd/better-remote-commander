@@ -18,7 +18,9 @@ extern int bpf_map_lookup_elem(int,const void *,void *);
 extern int bpf_map_delete_elem(int,const void *);
 struct object_key {uint64_t scope;uint32_t dev,reserved;uint64_t ino;};
 struct name_key {struct object_key parent;char name[256];};
-#define BRC_GENERATION_LIMIT 8192u
+#define BRC_INODE_MAP_LIMIT 262144u
+#define BRC_PLAN_INODE_LIMIT 120000u
+#define BRC_NAME_LIMIT 8192u
 struct brc_plan_inode {struct object_key key;uint32_t mask;};
 struct brc_plan_name {struct name_key key;uint32_t mask;};
 struct brc_generation {
@@ -40,8 +42,8 @@ static int hex_digit(unsigned char c){
 static int generation_read(const char *file,uint64_t id,struct brc_generation *p){
  if(!file||!p||!id||id==UINT64_MAX){errno=EINVAL;return -1;}
  memset(p,0,sizeof(*p));p->id=id;
- p->inodes=calloc(BRC_GENERATION_LIMIT,sizeof(*p->inodes));
- p->names=calloc(BRC_GENERATION_LIMIT,sizeof(*p->names));
+ p->inodes=calloc(BRC_PLAN_INODE_LIMIT,sizeof(*p->inodes));
+ p->names=calloc(BRC_NAME_LIMIT,sizeof(*p->names));
  if(!p->inodes||!p->names){generation_free(p);errno=ENOMEM;return -1;}
  FILE *f=fopen(file,"r");
  if(!f){int e=errno;generation_free(p);errno=e;return -1;}
@@ -51,11 +53,11 @@ static int generation_read(const char *file,uint64_t id,struct brc_generation *p
   if(!strcmp(line,"\n")&&!p->ni&&!p->nn&&!empty){empty=1;continue;}
   if(empty)goto invalid;
   if(line[0]=='I'){
-   if(sscanf(line,"I %u %llu %u%n",&dev,&ino,&mask,&n)!=3||strcmp(line+n,"\n")||!mask||mask>63||!ino||p->ni>=BRC_GENERATION_LIMIT)goto invalid;
+   if(sscanf(line,"I %u %llu %u%n",&dev,&ino,&mask,&n)!=3||strcmp(line+n,"\n")||!mask||mask>63||!ino||p->ni>=BRC_PLAN_INODE_LIMIT)goto invalid;
    struct brc_plan_inode *x=&p->inodes[p->ni++];
    x->key=(struct object_key){.scope=id,.dev=dev,.ino=ino};x->mask=mask;
   }else if(line[0]=='N'){
-   if(sscanf(line,"N %u %llu %u %510s%n",&dev,&ino,&mask,hex,&n)!=4||strcmp(line+n,"\n")||!mask||mask>31||!ino||p->nn>=BRC_GENERATION_LIMIT)goto invalid;
+   if(sscanf(line,"N %u %llu %u %510s%n",&dev,&ino,&mask,hex,&n)!=4||strcmp(line+n,"\n")||!mask||mask>31||!ino||p->nn>=BRC_NAME_LIMIT)goto invalid;
    size_t len=strlen(hex);if(!len||(len&1)||len>510)goto invalid;
    struct brc_plan_name *x=&p->names[p->nn++];
    x->key.parent=(struct object_key){.scope=id,.dev=dev,.ino=ino};x->mask=mask;
