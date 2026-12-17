@@ -38,8 +38,8 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm build
-      - name: Policy transition concurrency unit tests
-        run: node --test packages/agent/native/file-protection/linux/policy-transition.test.mjs
+      - name: Policy transition and mount topology unit tests
+        run: node --test packages/agent/native/file-protection/linux/policy-transition.test.mjs packages/agent/native/file-protection/linux/mount-boundaries.test.mjs
       - name: Prepare ephemeral guest toolchain
         shell: bash
         run: |

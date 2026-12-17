@@ -647,6 +647,15 @@ static int guest(void){
  int scopes=bpf_object__find_map_fd_by_name(obj,"scopes"),rules=bpf_object__find_map_fd_by_name(obj,"rules");
  int names=bpf_object__find_map_fd_by_name(obj,"names");if(scopes<0||rules<0||names<0)die("maps");
  if(access("/brc-policy-plan.mjs",F_OK)==0){
+  // Bind mounts can share the same st_dev as the protected root.
+  const char *target="/fixture/private/bind target";
+  make_dir(target);
+  if(mount("/fixture/public",target,NULL,MS_BIND,NULL))die("fixture bind mount");
+  int bound=run_external("/usr/bin/node","/brc-mount-boundary-test.mjs","bound");
+  if(umount(target))die("fixture bind unmount");
+  int unbound=run_external("/usr/bin/node","/brc-mount-boundary-test.mjs","unbound");
+  if(rmdir(target))die("fixture bind cleanup");
+  if(bound||unbound)die("mount boundary compiler verification");
   setup_loopback();
   if(run_external("/usr/bin/node","/brc-policy-plan.mjs",NULL))die("compile saved policy");
   load_plan(rules,names,scope);

@@ -37,7 +37,11 @@ The actual kernel and BRC tool tests use those rules. This verifies the complete
 fixture data path, not a production policy activation controller. It rejects unsupported objects, mount boundaries, changed
 identities and capacity overflows; it indexes all existing regular descendants for restricted read/write/delete rights,
 including objects that acquire another hardlink after compilation. New descendant
-identities created after compilation still require dynamic tracking. Linux
+identities created after compilation still require dynamic tracking. The compiler
+also checks the actual Linux mount table before and after compilation and rejects
+nested or ancestor mount points, including same-device bind mounts; the isolated
+guest tests a real bind mount with a space in its name and normal compilation
+after unmounting. This does not prevent mounts created after publication. Linux
 invokes the inode rename hook in both directions for exchange; the guest checks
 that an exchange cannot reveal a read-protected destination while an ordinary
 overwrite still requires only destination write/delete permissions.
