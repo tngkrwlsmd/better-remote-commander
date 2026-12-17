@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT
  * Root-local controller entry point for a separately provisioned Linux scope.
  * Never setuid. The trusted supervisor supplies the paths and worker entry
- * point, not a remote tool call. No installer and no LSM attachment here.
+ * point, not a remote tool call. Provisioning requires a separately allocated,
+ * empty bpffs directory and dedicated cgroup. Never modifies boot settings.
  */
 #define _GNU_SOURCE
 #include <linux/bpf.h>
@@ -9,14 +10,30 @@
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <inttypes.h>
+#include <dirent.h>
+#include <linux/openat2.h>
 #include "worker-launch.h"
 extern int bpf_obj_get(const char *);
 extern int bpf_obj_get_info_by_fd(int,void *,uint32_t *);
 extern int bpf_prog_get_fd_by_id(uint32_t);
+struct bpf_object;struct bpf_program;struct bpf_link;
+extern struct bpf_object *bpf_object__open_file(const char *,const void *);
+extern long libbpf_get_error(const void *);
+extern int bpf_object__load(struct bpf_object *);
+extern struct bpf_program *bpf_object__next_program(const struct bpf_object *,struct bpf_program *);
+extern struct bpf_link *bpf_program__attach_lsm(const struct bpf_program *);
+extern int bpf_object__find_map_fd_by_name(const struct bpf_object *,const char *);
+extern int bpf_link__pin(struct bpf_link *,const char *);
+extern int bpf_obj_pin(int,const char *);
+extern int bpf_link__destroy(struct bpf_link *);
+extern void bpf_object__close(struct bpf_object *);
+#define BRC_LINK_COUNT 14
 
 static int root_dir(const char *p,long fs_type,int private){
  if(!p||p[0]!='/')return controller_error(EINVAL);
- int fd=open(p,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+ struct open_how how={.flags=O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,
+  .resolve=RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS};
+ int fd=(int)syscall(SYS_openat2,AT_FDCWD,p,&how,sizeof(how));
  if(fd<0)return -1;
  struct stat s;struct statfs fs;
  if(fstat(fd,&s)||s.st_uid!=0||(s.st_mode&(private?077:022))||
@@ -39,7 +56,7 @@ static int map_check(int fd,const char *name,uint32_t key,uint32_t value,uint32_
 }
 /* A missing link or a link attached to unrelated programs/maps is not healthy.
  * Root-only provisioning of the pinned program image is still a prerequisite. */
-static int links_check(const char *pins,const uint32_t ids[3]){
+static int links_check(const char *pins,const uint32_t ids[3],int held_links[BRC_LINK_COUNT]){
  const char *names[]={"brc_file_open","brc_file_permission","brc_file_truncate","brc_inode_create","brc_inode_mkdir",
   "brc_inode_mknod","brc_inode_symlink","brc_inode_unlink","brc_inode_rmdir","brc_inode_rename",
   "brc_inode_link","brc_inode_setattr","brc_mmap_file","brc_file_mprotect"};
@@ -49,7 +66,8 @@ static int links_check(const char *pins,const uint32_t ids[3]){
   int link=pin_get(pins,name);
   if(link<0)return -1;
   struct bpf_link_info li={0};uint32_t len=sizeof(li);
-  int rc=bpf_obj_get_info_by_fd(link,&li,&len);int e=errno;close(link);
+  held_links[i]=link;
+  int rc=bpf_obj_get_info_by_fd(link,&li,&len);int e=errno;
   if(rc)return controller_error(e);
   if(li.type!=BPF_LINK_TYPE_TRACING||li.tracing.attach_type!=BPF_LSM_MAC||!li.prog_id)return controller_error(ESTALE);
   int prog=bpf_prog_get_fd_by_id(li.prog_id);if(prog<0)return -1;
@@ -68,7 +86,120 @@ static int links_check(const char *pins,const uint32_t ids[3]){
    if(!match)return controller_error(ESTALE);
   }
  }
- return seen==((1u<<14)-1)?0:controller_error(ESTALE);
+ return seen==((1u<<BRC_LINK_COUNT)-1)?0:controller_error(ESTALE);
+}
+static int empty_directory(int dir,int state){
+ int fd=openat(dir,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+ if(fd<0)return -1;
+ DIR *d=fdopendir(fd);if(!d){close(fd);return -1;}
+ struct dirent *e;int rc=0;
+ errno=0;
+ while((e=readdir(d))){
+  if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
+  if(state&&(!strcmp(e->d_name,"lock")||!strcmp(e->d_name,"run.lock")))continue;
+  rc=EBUSY;break;
+ }
+ if(!rc)rc=errno;
+ closedir(d);return rc?controller_error(rc):0;
+}
+static int empty_map(int fd,void *key){
+ if(!bpf_map_get_next_key(fd,NULL,key))return controller_error(EBUSY);
+ return errno==ENOENT?0:-1;
+}
+static int pin_path(char out[4096],const char *root,const char *name){
+ int n=snprintf(out,4096,"%s/%s",root,name);
+ return n>0&&n<4096?0:controller_error(ENAMETOOLONG);
+}
+/* Only a trusted local caller may provision a new engine. No existing
+ * pin or state is overwritten. On partial failure, remove only pins
+ * created by this invocation. A crash leaves a nonempty directory
+ * which is rejected on restart rather than adopted as a valid engine. */
+static int provision(const char *pins,int pin_dir,int state,int scope,const char *image){
+ if(empty_directory(pin_dir,0)||empty_directory(state,1))return -1;
+ int populated=scope_populated(scope);
+ if(populated!=0)return populated<0?-1:controller_error(EBUSY);
+ struct stat st;
+ if(!image||image[0]!='/'||lstat(image,&st)||!S_ISREG(st.st_mode)||st.st_uid!=0||(st.st_mode&022)||st.st_nlink!=1)
+  return controller_error(EPERM);
+ struct bpf_object *obj=bpf_object__open_file(image,NULL);
+ if(!obj||libbpf_get_error(obj))return controller_error(EINVAL);
+ struct bpf_link *links[BRC_LINK_COUNT]={0};
+ const char *map_names[]={"scopes","rules","names"};
+ const uint32_t key_sizes[]={sizeof(uint64_t),sizeof(struct object_key),sizeof(struct name_key)};
+ const uint32_t val_sizes[]={sizeof(uint64_t),sizeof(uint32_t),sizeof(uint32_t)};
+ const uint32_t capacities[]={32,BRC_INODE_MAP_LIMIT,BRC_NAME_LIMIT};
+ uint32_t ids[3]={0};int maps[3]={-1,-1,-1},verified[BRC_LINK_COUNT];
+ for(unsigned i=0;i<BRC_LINK_COUNT;i++)verified[i]=-1;
+ unsigned linked=0,pinned_links=0,pinned_maps=0;int rc=-1;
+ char p[4096],name[32];
+ if(bpf_object__load(obj))goto done;
+ for(unsigned i=0;i<3;i++){
+  maps[i]=bpf_object__find_map_fd_by_name(obj,map_names[i]);
+  if(map_check(maps[i],map_names[i],key_sizes[i],val_sizes[i],capacities[i],&ids[i]))goto done;
+ }
+ struct bpf_program *prog=NULL;
+ while((prog=bpf_object__next_program(obj,prog))){
+  if(linked>=BRC_LINK_COUNT){errno=EINVAL;goto done;}
+  struct bpf_link *l=bpf_program__attach_lsm(prog);
+  if(!l||libbpf_get_error(l))goto done;
+  links[linked++]=l;
+ }
+ if(linked!=BRC_LINK_COUNT){errno=EINVAL;goto done;}
+ for(unsigned i=0;i<3;i++){
+  if(pin_path(p,pins,map_names[i])||bpf_obj_pin(maps[i],p))goto done;
+  pinned_maps++;
+ }
+ for(unsigned i=0;i<linked;i++){
+  snprintf(name,sizeof(name),"link%u",i);
+  if(pin_path(p,pins,name)||bpf_link__pin(links[i],p))goto done;
+  pinned_links++;
+ }
+ if(links_check(pins,ids,verified))goto done;
+ rc=0;
+done:{
+ int e=errno?errno:EIO;
+ for(unsigned i=0;i<BRC_LINK_COUNT;i++)if(verified[i]>=0)close(verified[i]);
+ if(rc){
+  for(unsigned i=0;i<pinned_links;i++){snprintf(name,sizeof(name),"link%u",i);if(unlinkat(pin_dir,name,0))e=errno;}
+  for(unsigned i=0;i<pinned_maps;i++)if(unlinkat(pin_dir,map_names[i],0))e=errno;
+ }
+ for(unsigned i=0;i<linked;i++)bpf_link__destroy(links[i]);
+ bpf_object__close(obj);errno=e;return rc;
+ }
+}
+/* Only retire an empty, verified engine. All known link handles remain
+ * open during unlink, so a partially failed unlink cannot prematurely
+ * detach links during this operation. Unexpected pins are not deleted. */
+static int retire(int pins,int state,int scope,int scopes,int rules,int names){
+ int populated=scope_populated(scope);
+ if(populated!=0)return populated<0?-1:controller_error(EBUSY);
+ uint64_t k;struct object_key i;struct name_key n;
+ if(empty_directory(state,1)||empty_map(scopes,&k)||empty_map(rules,&i)||empty_map(names,&n))return -1;
+ // Count the expected pins and reject any unknown entries before changing state.
+ int fd=openat(pins,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+ if(fd<0)return -1;
+ DIR *d=fdopendir(fd);if(!d){close(fd);return -1;}
+ unsigned count=0;struct dirent *entry;int invalid=0;
+ errno=0;
+ while((entry=readdir(d))){
+  const char *s=entry->d_name;
+  if(!strcmp(s,".")||!strcmp(s,".."))continue;
+  int known=!strcmp(s,"scopes")||!strcmp(s,"rules")||!strcmp(s,"names");
+  for(unsigned j=0;j<BRC_LINK_COUNT;j++){
+   char name[32];snprintf(name,sizeof(name),"link%u",j);
+   if(!strcmp(s,name))known=1;
+  }
+  if(!known){invalid=1;break;}count++;
+ }
+ if(errno)invalid=1;
+ closedir(d);
+ if(invalid||count!=BRC_LINK_COUNT+3)return controller_error(ESTALE);
+ for(unsigned j=0;j<BRC_LINK_COUNT;j++){
+  char name[32];snprintf(name,sizeof(name),"link%u",j);
+  if(unlinkat(pins,name,0))return -1;
+ }
+ if(unlinkat(pins,"scopes",0)||unlinkat(pins,"rules",0)||unlinkat(pins,"names",0))return -1;
+ return empty_directory(pins,0);
 }
 static int parse_id(const char *s,uint64_t *id){
  if(!s||!*s||*s<'1'||*s>'9')return controller_error(EINVAL);
@@ -106,21 +237,36 @@ int main(int argc,char **argv){
  const char *op=argv[1],*pins=argv[2];
  int state=-1,scope=-1,pin_dir=-1,scopes=-1,rules=-1,names=-1,runlock=-1,held=0,result=2;
  struct brc_controller c={0};struct brc_generation plan={0};
+ int held_links[BRC_LINK_COUNT];for(unsigned i=0;i<BRC_LINK_COUNT;i++)held_links[i]=-1;
  pin_dir=root_dir(pins,BPF_FS_MAGIC,1);
  state=root_dir(argv[3],0,1);
  scope=root_dir(argv[4],CGROUP2_SUPER_MAGIC,0);
- if(pin_dir<0||state<0||scope<0)goto done;
+ if(state<0||scope<0)goto done;
+ // Drain is a safety operation and must not require healthy kernel pins.
+ if(!strcmp(op,"drain")&&argc==5){
+  if(controller_open(&c,state,scope,-1,-1,-1))goto done;
+  held=1;if(scope_drain(scope))goto done;result=0;goto done;
+ }
+ if(pin_dir<0)goto done;
+ if(!strcmp(op,"run")){runlock=lifetime_lock(state);if(runlock<0)goto done;}
+ if(controller_open(&c,state,scope,-1,-1,-1))goto done;
+ held=1;
+ if(!strcmp(op,"provision")&&argc==6){
+  if(provision(pins,pin_dir,state,scope,argv[5]))goto done;
+  result=0;goto done;
+ }
  scopes=pin_get(pins,"scopes");rules=pin_get(pins,"rules");names=pin_get(pins,"names");
+ c.scopes=scopes;c.rules=rules;c.names=names;
  uint32_t ids[3];
  if(map_check(scopes,"scopes",sizeof(uint64_t),sizeof(uint64_t),32,&ids[0])||
     map_check(rules,"rules",sizeof(struct object_key),sizeof(uint32_t),BRC_INODE_MAP_LIMIT,&ids[1])||
     map_check(names,"names",sizeof(struct name_key),sizeof(uint32_t),BRC_NAME_LIMIT,&ids[2])||
-    links_check(pins,ids))goto done;
- if(!strcmp(op,"run")){runlock=lifetime_lock(state);if(runlock<0)goto done;}
- if(controller_open(&c,state,scope,scopes,rules,names))goto done;
- held=1;uint64_t id=0;
- if(!strcmp(op,"drain")&&argc==5){
-  if(scope_drain(scope))goto done;
+    links_check(pins,ids,held_links)){
+  int e=errno;if(scope_drain(scope))goto done;errno=e;goto done;
+ }
+ uint64_t id=0;
+ if(!strcmp(op,"retire")&&argc==5){
+  if(retire(pin_dir,state,scope,scopes,rules,names))goto done;
  }else if(!strcmp(op,"recover")&&argc==5){
   if(scope_drain(scope)||controller_recover(&c))goto done;
  }else if(!strcmp(op,"apply")&&argc==7){
@@ -159,6 +305,9 @@ done:
  if(result==2)fprintf(stderr,"controller %s failed: %s\n",op,strerror(errno));
  if(held)controller_close(&c);
  generation_free(&plan);
+ // A running supervisor keeps kernel link references until its worker and
+ // all descendants have drained, even if a pin is accidentally removed.
+ for(unsigned i=0;i<BRC_LINK_COUNT;i++)if(held_links[i]>=0)close(held_links[i]);
  int fds[]={runlock,names,rules,scopes,scope,state,pin_dir};
  for(unsigned i=0;i<sizeof(fds)/sizeof(*fds);i++)if(fds[i]>=0)close(fds[i]);
  return result;
