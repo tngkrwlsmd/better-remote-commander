@@ -56,7 +56,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  cp "$here/policy-compiler.mjs" "$root/brc-policy-compiler.mjs"
  mem=4096
 fi
-(cd "$root" && find . -print0 | cpio --null -o -H newc --quiet | gzip -1 > "$scratch/initramfs.gz")
+(cd "$root" && find . -print0 | cpio --null -o -H newc --owner=0:0 --quiet | gzip -1 > "$scratch/initramfs.gz")
 set +e
 timeout -k 5 "${BRC_GUEST_TIMEOUT:-240}" "$qemu" -no-user-config -nodefaults -display none -serial stdio -monitor none \
  -nic none -no-reboot -machine pc,accel=kvm:tcg -m "$mem" -smp 2 \

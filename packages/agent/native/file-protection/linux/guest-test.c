@@ -140,9 +140,13 @@ static void provision_tests(void){
  char *remove[]={"/brc-controller","remove",pins,state,scope,"7001",NULL};
  char *drain[]={"/brc-controller","drain",pins,state,scope,NULL};
  expect("provision rejects absent object",run_cli(invalid)==2?0:-1,1);
- expect("standalone engine provision",run_cli(provision),1);
+ int provision_rc=run_cli(provision);
+ expect("standalone engine provision",provision_rc,1);
+ if(provision_rc)die("standalone engine provision prerequisite");
  expect("provision refuses existing engine",run_cli(provision)==2?0:-1,1);
- expect("standalone provisioned engine accepts policy",run_cli(apply),1);
+ int apply_rc=run_cli(apply);
+ expect("standalone provisioned engine accepts policy",apply_rc,1);
+ if(apply_rc)die("standalone engine policy prerequisite");
  expect("standalone provisioned engine health",run_cli(status),1);
  expect("retire refuses committed policy",run_cli(retire)==2?0:-1,1);
  expect("standalone provisioned engine enforces worker access",run_cli(run),1);
