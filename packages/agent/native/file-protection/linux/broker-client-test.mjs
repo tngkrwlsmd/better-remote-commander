@@ -21,6 +21,22 @@ async function request(header,payload=''){
   return Buffer.concat(chunks).toString().trim();
  }finally{s.destroy();}
 }
+if(process.argv[2]==='crash'){
+ assert.equal(await request('apply 8201 1','\n'),'RESULT 0');
+ const w=await connection();
+ const done=new Promise(resolve=>w.once('close',resolve));
+ const iter=readline.createInterface({input:w,crlfDelay:Infinity})[Symbol.asyncIterator]();
+ async function next(){
+  for(;;){const r=await iter.next();if(r.done)throw Error('worker disconnected');if(r.value.startsWith('BRC_RPC '))return JSON.parse(r.value.slice(8));}
+ }
+ try{
+  w.write('run 8201\n');assert.equal((await next()).ready,true);
+  const code='import os,time\np=os.fork()\nif p==0:\n open("crash-ready","w").close()\ntime.sleep(300)';
+  w.write(JSON.stringify({id:1,name:'run_command',args:{cwd:work,program:'/usr/bin/python3',argv:['-c',code],timeout_ms:60000}})+'\n');
+  await assert.rejects(next(),/disconnected|closed|timeout/i);
+ }finally{w.destroy();await done;}
+ process.exit(0);
+}
 assert.match(await request('execute 1'),/^ERROR /);
 assert.match(await request('apply 1 33554433'),/^ERROR /);
 assert.match(await request('status 0'),/^ERROR /);

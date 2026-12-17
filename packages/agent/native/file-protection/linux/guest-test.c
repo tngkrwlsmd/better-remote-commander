@@ -69,6 +69,7 @@ static int audit_sample(void *ctx,void *data,size_t size){
 #define ANCESTOR 32u
 #include "worker-launch.h"
 #include "audit-journal.h"
+#include "access-event.h"
 static int failures,tests;
 #define WORKER_UID 10001
 #define WORKER_GID 10001
@@ -210,28 +211,43 @@ static void audit_tests(void){
  close(dir);if(rmdir(p))die("audit directory cleanup");
  printf("BRC_CONTROL_AUDIT_ROTATION_PASS\n");
 }
+static pid_t launch_broker(const char *pins,const char *state,const char *scope){
+ pid_t p=fork();if(p<0)die("broker fork");
+ if(!p){
+  execl("/brc-broker","/brc-broker","/brc-broker-socket","/brc-controller",pins,state,scope,"10002","10001","10001","/usr/bin/node","/fixture/live-worker","/brc-worker-rpc.mjs",NULL);
+  _exit(99);
+ }
+ return p;
+}
+static void await_broker(pid_t broker,const char *sock){
+ const struct timespec delay={.tv_nsec=20000000};
+ struct sockaddr_un addr={.sun_family=AF_UNIX};strcpy(addr.sun_path,sock);
+ for(unsigned i=0;i<500;i++){
+  if(waitpid(broker,NULL,WNOHANG)==broker)die("broker exited before ready");
+  int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+  if(fd<0)die("broker readiness socket");
+  int rc=connect(fd,(struct sockaddr*)&addr,sizeof(addr));
+  close(fd);
+  if(!rc)return;
+  nanosleep(&delay,NULL);
+ }
+ die("broker readiness timeout");
+}
 static void broker_tests(void){
  if(access("/brc-broker-client-test.mjs",F_OK))return;
  const char *pins="/sys/fs/bpf/brc-broker-test",*state="/control/broker-test",*scope="/sys/fs/cgroup/brc-broker-test";
- if(mkdir(pins,0700)||mkdir(state,0700)||mkdir(scope,0755)||mkdir("/brc-broker-socket",0711)||mkdir("/fixture/live-worker",0755))die("broker fixture directories");
- if(mkdir("/control-peer-policy",0700)||chown("/control-peer-policy",10002,10002))die("control peer policy directory");
+ if(mkdir(pins,0700)||mkdir(state,0700)||mkdir(scope,0755)||mkdir("/brc-broker-socket",0711)||mkdir("/fixture/live-worker",0755)||mkdir("/control-peer-policy",0700)||chown("/control-peer-policy",10002,10002))die("broker fixture directories");
  file("/fixture/live-worker/one","one-fixture");file("/fixture/live-worker/two","two-fixture");
  own_fixture("/fixture/live-worker");
  char *provision[]={"/brc-controller","provision",(char*)pins,(char*)state,(char*)scope,"/protection.bpf.o",NULL};
  char *retire[]={"/brc-controller","retire",(char*)pins,(char*)state,(char*)scope,NULL};
  if(run_cli(provision))die("broker provision");
- pid_t broker=fork();if(broker<0)die("broker fork");
- if(!broker){
-  execl("/brc-broker","/brc-broker","/brc-broker-socket","/brc-controller",pins,state,scope,"10002","10001","10001","/usr/bin/node","/fixture/live-worker","/brc-worker-rpc.mjs",NULL);
-  _exit(99);
- }
- struct timespec delay={.tv_nsec=20000000};unsigned loops=0;
  const char *sock="/brc-broker-socket/control.sock";
- while(access(sock,F_OK)){
-  if(++loops>500)die("broker socket readiness");
-  if(waitpid(broker,NULL,WNOHANG)==broker)die("broker exited before ready");
-  nanosleep(&delay,NULL);
- }
+ pid_t broker=launch_broker(pins,state,scope);
+ await_broker(broker,sock);
+ pid_t duplicate=launch_broker(pins,state,scope);int duplicate_status;
+ if(waitpid(duplicate,&duplicate_status,0)!=duplicate)die("duplicate broker wait");
+ expect("second broker cannot take active socket or scope",WIFEXITED(duplicate_status)&&WEXITSTATUS(duplicate_status)==2?0:-1,1);
  // A root peer is deliberately not the configured control identity.
  // The filesystem allows root to connect, so this checks SO_PEERCRED.
  int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
@@ -251,11 +267,42 @@ static void broker_tests(void){
  expect("broker graceful shutdown",WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1,1);
  expect("broker socket removed",access(sock,F_OK)<0&&errno==ENOENT?0:-1,1);
  if(!passed)die("broker control integration");
+ // Start a new broker and a genuinely active worker with a descendant.
+ broker=launch_broker(pins,state,scope);await_broker(broker,sock);
+ control=fork();if(control<0)die("crash control fork");
+ if(!control){
+  if(setgroups(0,NULL)||setgid(10002)||setuid(10002)||prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0))_exit(98);
+  execl("/usr/bin/node","/usr/bin/node","/brc-broker-client-test.mjs","crash",NULL);_exit(99);
+ }
+ const char *marker="/fixture/live-worker/crash-ready";
+ struct timespec delay={.tv_nsec=20000000};unsigned loops=0;
+ while(access(marker,F_OK)){
+  if(++loops>500||waitpid(control,NULL,WNOHANG)==control)die("broker crash fixture readiness");
+  nanosleep(&delay,NULL);
+ }
+ int scfd=open(scope,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+ if(scfd<0)die("broker crash scope");
+ expect("active broker scope before crash",scope_populated(scfd)==1?0:-1,1);
+ if(kill(broker,SIGKILL)||waitpid(broker,&s,0)!=broker||!WIFSIGNALED(s))die("broker crash injection");
+ expect("crashed broker leaves socket for validated recovery",access(sock,F_OK),1);
+ // Startup must recover persisted state and drain old workers before listen.
+ broker=launch_broker(pins,state,scope);await_broker(broker,sock);
+ expect("restart drains old worker and descendants before admission",scope_populated(scfd),1);
+ close(scfd);
+ if(waitpid(control,&s,0)!=control||!WIFEXITED(s)||WEXITSTATUS(s))die("crash control exit");
+ char *status[]={"/brc-controller","status",(char*)pins,(char*)state,(char*)scope,"8201",NULL};
+ char *remove[]={"/brc-controller","remove",(char*)pins,(char*)state,(char*)scope,"8201",NULL};
+ expect("restart preserves committed policy generation",run_cli(status),1);
+ if(run_cli(remove))die("remove recovered policy");
+ if(kill(broker,SIGTERM)||waitpid(broker,&s,0)!=broker||!WIFEXITED(s)||WEXITSTATUS(s))die("restarted broker shutdown");
+ expect("restarted broker socket removed",access(sock,F_OK)<0&&errno==ENOENT?0:-1,1);
+ if(unlink(marker)||unlink("/brc-broker-socket/broker.lock"))die("broker crash fixture cleanup");
+ printf("BRC_BROKER_CRASH_RESTART_PASS\n");
  if(run_cli(retire))die("broker retire");
- char path[256];const char *files[]={"lock","run.lock","audit.log","audit.lock"};
+ char path[256];const char *files[]={"lock","run.lock","audit.log","audit.lock","access.log","access.lock","access.old"};
  for(unsigned i=0;i<sizeof(files)/sizeof(*files);i++){
   snprintf(path,sizeof(path),"%s/%s",state,files[i]);
-  if(unlink(path))die("broker state cleanup");
+  if(unlink(path)&&errno!=ENOENT)die("broker state cleanup");
  }
  if(rmdir(pins)||rmdir(state)||rmdir(scope)||rmdir("/brc-broker-socket")||
     run_external("/usr/bin/rm","-rf","/fixture/live-worker")||
@@ -422,6 +469,23 @@ static void provision_tests(void){
  expect("control audit survives engine retirement",started&&admitted&&health&&retired?0:-1,1);
  if(unlink(audit_path))die("provision audit cleanup");
  snprintf(audit_path,sizeof(audit_path),"%s/audit.lock",state);if(unlink(audit_path))die("provision audit lock cleanup");
+ // The launched worker reads one allowed and one denied synthetic file.
+ // Confirm actual kernel decisions survived engine retirement.
+ snprintf(audit_path,sizeof(audit_path),"%s/access.log",state);
+ FILE *access_log=fopen(audit_path,"rb");if(!access_log)die("access audit open");
+ struct brc_access_event event;int allowed=0,denied=0;struct stat identity;
+ if(stat("/fixture/swap/two",&identity))die("audit target identity");
+ while(fread(&event,sizeof(event),1,access_log)==1){
+  if(event.generation!=7001||event.operation!=BRC_AUDIT_OPEN||!(event.bits&R))continue;
+  if(event.ino==(uint64_t)identity.st_ino&&event.decision==-EACCES)denied=1;
+  if(event.decision==0)allowed=1;
+ }
+ if(ferror(access_log)||fclose(access_log))die("access audit read");
+ expect("actual kernel access decisions persisted",allowed&&denied?0:-1,1);
+ if(unlink(audit_path))die("access audit cleanup");
+ snprintf(audit_path,sizeof(audit_path),"%s/access.lock",state);if(unlink(audit_path))die("access lock cleanup");
+ snprintf(audit_path,sizeof(audit_path),"%s/access.old",state);if(unlink(audit_path)&&errno!=ENOENT)die("access old cleanup");
+ printf("BRC_KERNEL_ACCESS_AUDIT_PASS\n");
  if(rmdir(pins)||rmdir(state)||rmdir(scope))die("provision directory cleanup");
  printf("BRC_STANDALONE_ENGINE_LIFECYCLE_PASS\n");
 }
@@ -996,6 +1060,8 @@ static int guest(void){
  int s;if(waitpid(p,&s,0)<0)die("wait worker");
  if(!WIFEXITED(s)||WEXITSTATUS(s))die("initial worker failed");
  int ac=bpf_object__find_map_fd_by_name(obj,"audit_counts"),ae=bpf_object__find_map_fd_by_name(obj,"audit_events");
+ int events=bpf_object__find_map_fd_by_name(obj,"events"),losses=bpf_object__find_map_fd_by_name(obj,"losses");
+ if(events<0||losses<0)die("access audit maps");
  if(ac<0||ae<0)die("audit maps");
  uint64_t counts[7]={0};
  for(uint32_t i=0;i<7;i++)if(bpf_map_lookup_elem(ac,&i,&counts[i]))die("audit read");
@@ -1044,7 +1110,7 @@ static int guest(void){
  }
  if(bpf_obj_pin(rules,"/sys/fs/bpf/brc/rules")||
     bpf_obj_pin(names,"/sys/fs/bpf/brc/names")||
-    bpf_obj_pin(scopes,"/sys/fs/bpf/brc/scopes")||bpf_obj_pin(ac,"/sys/fs/bpf/brc/audit_counts")||bpf_obj_pin(ae,"/sys/fs/bpf/brc/audit_events"))die("pin policy maps");
+    bpf_obj_pin(scopes,"/sys/fs/bpf/brc/scopes")||bpf_obj_pin(ac,"/sys/fs/bpf/brc/audit_counts")||bpf_obj_pin(ae,"/sys/fs/bpf/brc/audit_events")||bpf_obj_pin(events,"/sys/fs/bpf/brc/events")||bpf_obj_pin(losses,"/sys/fs/bpf/brc/losses"))die("pin policy maps");
  for(int i=n-1;i>=0;i--)bpf_link__destroy(links[i]);
  bpf_object__close(obj);
  expect("policy retained after controller handles close",access_worker(scope_dir,1),1);
@@ -1083,7 +1149,7 @@ static int guest(void){
   char pin[128];snprintf(pin,sizeof(pin),"/sys/fs/bpf/brc/link%d",i);
   if(unlink(pin))die("unpin LSM link");
  }
- if(unlink("/sys/fs/bpf/brc/rules")||unlink("/sys/fs/bpf/brc/names")||unlink("/sys/fs/bpf/brc/scopes")||unlink("/sys/fs/bpf/brc/audit_counts")||unlink("/sys/fs/bpf/brc/audit_events")||
+ if(unlink("/sys/fs/bpf/brc/rules")||unlink("/sys/fs/bpf/brc/names")||unlink("/sys/fs/bpf/brc/scopes")||unlink("/sys/fs/bpf/brc/audit_counts")||unlink("/sys/fs/bpf/brc/audit_events")||unlink("/sys/fs/bpf/brc/events")||unlink("/sys/fs/bpf/brc/losses")||
     rmdir("/sys/fs/bpf/brc")||umount("/sys/fs/bpf"))die("cleanup pinned guest policy");
  if(!WIFEXITED(s)||WEXITSTATUS(s)||failures){printf("BRC_GUEST_FAIL\n");return 1;}
  printf("BRC_GUEST_PASS\n");return 0;

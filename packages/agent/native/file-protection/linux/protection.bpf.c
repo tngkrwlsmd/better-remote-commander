@@ -23,6 +23,7 @@ typedef unsigned long long u64;
 #define MAY_WRITE 2u
 #define MAY_READ 4u
 #define MAY_APPEND 8u
+#include "access-event.h"
 
 struct super_block {u32 s_dev;} CORE;
 struct inode {unsigned long i_ino;struct super_block *i_sb;} CORE;
@@ -44,6 +45,9 @@ struct {UINT(type,1);UINT(max_entries,8192);TYPE(key,struct name_key);TYPE(value
 struct audit_event {u64 generation;u64 ino;u32 dev;u32 rights;u32 verdict;u32 level;};
 struct {UINT(type,2);UINT(max_entries,7);TYPE(key,u32);TYPE(value,u64);} audit_counts SEC(".maps");
 struct {UINT(type,27);UINT(max_entries,65536);} audit_events SEC(".maps");
+struct {UINT(type,27);UINT(max_entries,BRC_ACCESS_RING_SIZE);} events SEC(".maps");
+struct {UINT(type,2);UINT(max_entries,1);TYPE(key,u32);TYPE(value,u64);} losses SEC(".maps");
+static u64 (*ktime)(void)=(void *)5;
 static long (*emit_event)(void *,const void *,u64,u64)=(void *)130;
 static void *(*lookup)(void *,const void *)=(void *)1;
 static u64 (*current_scope)(void)=(void *)80;
@@ -79,17 +83,22 @@ static AI void count_audit(u32 index){
 /* Verdict 0=policy allows, 1=explicit denial, 2=unverified, 3=ancestor denial.
  * Allow here means only that BRC did not deny; another kernel check may fail.
  * Each hook is a decision, not a distinct filesystem operation. */
-static __attribute__((noinline)) int finish(u64 scope,struct dentry *d,u32 bits,int verdict){
+static __attribute__((noinline)) int finish(u64 scope,struct dentry *d,u32 bits,int verdict,u32 op){
  if(!scope||(!bits&&!verdict))return verdict?-EACCES:0;
  u32 level=verdict==3?5:verdict==1?4:verdict==2?3:(bits&(W|C|D))?2:1;
  count_audit(level);
+ // Dashboard counters/denials retain their original contract. The
+ // independent journal ring records both allowed and denied decisions.
+ struct inode *inode=0;struct super_block *sb=0;unsigned long ino=0;u32 dev=0;
+ if(!(d&&!GET(inode,d,d_inode)&&inode&&!GET(sb,inode,i_sb)&&sb&&!GET(dev,sb,s_dev)&&!GET(ino,inode,i_ino))){dev=0;ino=0;}
  if(verdict){
-  struct audit_event e={.generation=scope,.rights=bits,.verdict=(u32)verdict,.level=level};
-  struct inode *inode=0;struct super_block *sb=0;unsigned long ino=0;u32 dev=0;
-  if(d&&!GET(inode,d,d_inode)&&inode&&!GET(sb,inode,i_sb)&&sb&&!GET(dev,sb,s_dev)&&!GET(ino,inode,i_ino)){
-   e.dev=dev;e.ino=ino;
-  }
+  struct audit_event e={.generation=scope,.ino=ino,.dev=dev,.rights=bits,.verdict=(u32)verdict,.level=level};
   if(emit_event(&audit_events,&e,sizeof(e),0))count_audit(6);
+ }
+ if(bits){
+  struct brc_access_event e={.time_ns=ktime(),.generation=scope,.scope=current_scope(),
+   .ino=ino,.dev=dev,.operation=op,.bits=bits,.decision=verdict?-EACCES:0};
+  if(emit_event(&events,&e,sizeof(e),0)){u32 key=0;u64 *lost=lookup(&losses,&key);if(lost)__sync_fetch_and_add(lost,1);}
  }
  return verdict?-EACCES:0;
 }
@@ -114,27 +123,27 @@ static AI int evaluate(u64 scope,struct dentry *d,u32 bits,int mutation,int miss
  }
  return 2;
 }
-static AI int check(u64 scope,struct dentry *d,u32 bits,int mutation,int missing_ok){
+static AI int check(u64 scope,struct dentry *d,u32 bits,int mutation,int missing_ok,u32 op){
  if(!scope||!bits)return 0;
- return finish(scope,d,bits,evaluate(scope,d,bits,mutation,missing_ok));
+ return finish(scope,d,bits,evaluate(scope,d,bits,mutation,missing_ok),op);
 }
-static AI int file_check(struct file *f,u32 bits,int creation_write){
+static AI int file_check(struct file *f,u32 bits,int creation_write,u32 op){
  u64 scope=scope_id();struct dentry *d=0;u32 mode=0;
  if(!scope||!bits)return 0;
- if(!f||GET(d,f,f_path.dentry))return finish(scope,0,bits,2);
+ if(!f||GET(d,f,f_path.dentry))return finish(scope,0,bits,2,op);
  /* Initial write through a newly created handle is governed by create;
   * after reopening an existing file, normal write rules apply. */
  if(creation_write&&(bits&W)){
-  if(GET(mode,f,f_mode))return finish(scope_id(),0,0,2);
+  if(GET(mode,f,f_mode))return finish(scope,0,bits,2,op);
   if(mode&FMODE_CREATED)bits=(bits&~W)|C;
  }
- return check(scope,d,bits,0,0);
+ return check(scope,d,bits,0,0,op);
 }
 SEC("lsm/file_open") int brc_file_open(u64 *ctx){
  int ret=(int)ctx[1];if(ret)return ret;if(!scope_id())return 0;
  struct file *f=(void *)ctx[0];u32 mode=0;
- if(GET(mode,f,f_mode))return finish(scope_id(),0,0,2);
- return file_check(f,((mode&FMODE_READ)?R:0)|((mode&FMODE_WRITE)?W:0),1);
+ if(GET(mode,f,f_mode))return finish(scope_id(),0,0,2,BRC_AUDIT_OPEN);
+ return file_check(f,((mode&FMODE_READ)?R:0)|((mode&FMODE_WRITE)?W:0),1,BRC_AUDIT_OPEN);
 }
 /* A received descriptor must not inherit a different principal's access.
  * Initial-create write privileges do not transfer with the descriptor. */
@@ -142,63 +151,63 @@ SEC("lsm/file_receive") int brc_file_receive(u64 *ctx){
  int ret=(int)ctx[1];if(ret)return ret;if(!scope_id())return 0;
  struct file *f=(void *)ctx[0];u32 mode=0;
  if(!f||GET(mode,f,f_mode))return -EACCES;
- return file_check(f,((mode&FMODE_READ)?R:0)|((mode&FMODE_WRITE)?W:0),0);
+ return file_check(f,((mode&FMODE_READ)?R:0)|((mode&FMODE_WRITE)?W:0),0,BRC_AUDIT_RECEIVE);
 }
 SEC("lsm/file_permission") int brc_file_permission(u64 *ctx){
  int ret=(int)ctx[2];if(ret)return ret;int mask=(int)ctx[1];
- return file_check((void *)ctx[0],((mask&MAY_READ)?R:0)|((mask&(MAY_WRITE|MAY_APPEND))?W:0),1);
+ return file_check((void *)ctx[0],((mask&MAY_READ)?R:0)|((mask&(MAY_WRITE|MAY_APPEND))?W:0),1,BRC_AUDIT_PERMISSION);
 }
 SEC("lsm/file_truncate") int brc_file_truncate(u64 *ctx){
- int ret=(int)ctx[1];return ret?ret:file_check((void *)ctx[0],W,0);
+ int ret=(int)ctx[1];return ret?ret:file_check((void *)ctx[0],W,0,BRC_AUDIT_TRUNCATE);
 }
 SEC("lsm/inode_create") int brc_inode_create(u64 *ctx){
- int ret=(int)ctx[3];return ret?ret:check(scope_id(),(void *)ctx[1],C,0,1);
+ int ret=(int)ctx[3];return ret?ret:check(scope_id(),(void *)ctx[1],C,0,1,BRC_AUDIT_CREATE);
 }
 SEC("lsm/inode_mkdir") int brc_inode_mkdir(u64 *ctx){
- int ret=(int)ctx[3];return ret?ret:check(scope_id(),(void *)ctx[1],C,0,1);
+ int ret=(int)ctx[3];return ret?ret:check(scope_id(),(void *)ctx[1],C,0,1,BRC_AUDIT_MKDIR);
 }
 SEC("lsm/inode_mknod") int brc_inode_mknod(u64 *ctx){
- int ret=(int)ctx[4];return ret?ret:check(scope_id(),(void *)ctx[1],C,0,1);
+ int ret=(int)ctx[4];return ret?ret:check(scope_id(),(void *)ctx[1],C,0,1,BRC_AUDIT_MKNOD);
 }
 SEC("lsm/inode_symlink") int brc_inode_symlink(u64 *ctx){
- int ret=(int)ctx[3];return ret?ret:check(scope_id(),(void *)ctx[1],C,0,1);
+ int ret=(int)ctx[3];return ret?ret:check(scope_id(),(void *)ctx[1],C,0,1,BRC_AUDIT_SYMLINK);
 }
 SEC("lsm/inode_unlink") int brc_inode_unlink(u64 *ctx){
- int ret=(int)ctx[2];return ret?ret:check(scope_id(),(void *)ctx[1],D,1,0);
+ int ret=(int)ctx[2];return ret?ret:check(scope_id(),(void *)ctx[1],D,1,0,BRC_AUDIT_UNLINK);
 }
 SEC("lsm/inode_rmdir") int brc_inode_rmdir(u64 *ctx){
- int ret=(int)ctx[2];return ret?ret:check(scope_id(),(void *)ctx[1],D,1,0);
+ int ret=(int)ctx[2];return ret?ret:check(scope_id(),(void *)ctx[1],D,1,0,BRC_AUDIT_RMDIR);
 }
 SEC("lsm/inode_rename") int brc_inode_rename(u64 *ctx){
  int ret=(int)ctx[4];if(ret)return ret;
  u64 scope=scope_id();if(!scope)return 0;
  struct dentry *src=(void *)ctx[1],*dst=(void *)ctx[3];struct inode *existing=0;
- if(check(scope,src,R|W|D,1,0))return -EACCES;
- if(GET(existing,dst,d_inode))return finish(scope,dst,C|W|D,2);
+ if(check(scope,src,R|W|D,1,0,BRC_AUDIT_RENAME_SOURCE))return -EACCES;
+ if(GET(existing,dst,d_inode))return finish(scope,dst,C|W|D,2,BRC_AUDIT_RENAME_TARGET);
  // security_inode_rename invokes this hook in both directions for
  // RENAME_EXCHANGE. An ordinary overwrite needs destination write/delete,
  // not destination read. Keep these independent and test both cases.
- return check(scope,dst,existing?(W|D):C,1,!existing);
+ return check(scope,dst,existing?(W|D):C,1,!existing,BRC_AUDIT_RENAME_TARGET);
 }
 SEC("lsm/inode_link") int brc_inode_link(u64 *ctx){
  int ret=(int)ctx[3];if(ret)return ret;u64 scope=scope_id();
- if(check(scope,(void *)ctx[0],R|W|D,0,0))return -EACCES;
- return check(scope,(void *)ctx[2],C,0,1);
+ if(check(scope,(void *)ctx[0],R|W|D,0,0,BRC_AUDIT_LINK_SOURCE))return -EACCES;
+ return check(scope,(void *)ctx[2],C,0,1,BRC_AUDIT_LINK_TARGET);
 }
 SEC("lsm/inode_setattr") int brc_inode_setattr(u64 *ctx){
- int ret=(int)ctx[3];return ret?ret:check(scope_id(),(void *)ctx[1],W,0,0);
+ int ret=(int)ctx[3];return ret?ret:check(scope_id(),(void *)ctx[1],W,0,0,BRC_AUDIT_SETATTR);
 }
 SEC("lsm/mmap_file") int brc_mmap_file(u64 *ctx){
  int ret=(int)ctx[4];if(ret)return ret;
  struct file *f=(void *)ctx[0];if(!f)return 0;
  u64 prot=ctx[2],flags=ctx[3];
- return file_check(f,((prot&5)?R:0)|(((prot&2)&&(flags&1))?W:0),0);
+ return file_check(f,((prot&5)?R:0)|(((prot&2)&&(flags&1))?W:0),0,BRC_AUDIT_MMAP);
 }
 SEC("lsm/file_mprotect") int brc_file_mprotect(u64 *ctx){
  int ret=(int)ctx[3];if(ret)return ret;if(!scope_id())return 0;
  struct vm_area_struct *v=(void *)ctx[0];struct file *f=0;unsigned long flags=0;
- if(GET(f,v,vm_file)||GET(flags,v,vm_flags))return finish(scope_id(),0,0,2);
+ if(GET(f,v,vm_file)||GET(flags,v,vm_flags))return finish(scope_id(),0,0,2,BRC_AUDIT_MPROTECT);
  if(!f)return 0;u64 prot=ctx[2];
- return file_check(f,((prot&5)?R:0)|(((prot&2)&&(flags&8))?W:0),0);
+ return file_check(f,((prot&5)?R:0)|(((prot&2)&&(flags&8))?W:0),0,BRC_AUDIT_MPROTECT);
 }
 char brc_license[] SEC("license")="GPL";
