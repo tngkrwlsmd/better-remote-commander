@@ -39,6 +39,11 @@ struct {UINT(type,1);UINT(max_entries,32);TYPE(key,u64);TYPE(value,u64);} scopes
 struct {UINT(type,1);UINT(max_entries,262144);UINT(map_flags,1);TYPE(key,struct object_key);TYPE(value,u32);} rules SEC(".maps");
 struct name_key {struct object_key parent;char name[256];};
 struct {UINT(type,1);UINT(max_entries,8192);TYPE(key,struct name_key);TYPE(value,u32);} names SEC(".maps");
+/* Non-sleepable BPF execution stays on one CPU. The atomic owner guard
+ * prevents any nested invocation from reusing another invocation's key.
+ * A busy slot is an unresolved name, never an unrestricted name. */
+struct name_workspace {u64 busy;struct name_key key;};
+struct {UINT(type,6);UINT(max_entries,1);TYPE(key,u32);TYPE(value,struct name_workspace);} name_scratch SEC(".maps");
 struct {UINT(type,27);UINT(max_entries,BRC_ACCESS_RING_SIZE);} events SEC(".maps");
 struct {UINT(type,2);UINT(max_entries,1);TYPE(key,u32);TYPE(value,u64);} losses SEC(".maps");
 static long (*ring_output)(void *,const void *,u64,u64)=(void *)130;
@@ -73,12 +78,20 @@ static AI int object_flags(u64 scope,struct inode *inode,u32 *flags){
  return 0;
 }
 static __attribute__((noinline)) int name_flags(u64 scope,struct dentry *d,struct dentry *parent,u32 *flags){
- struct name_key key={.parent.scope=scope};struct inode *inode=0;struct super_block *sb=0;unsigned long ino=0;const unsigned char *name=0;u32 len=0;
+ struct inode *inode=0;struct super_block *sb=0;unsigned long ino=0;const unsigned char *name=0;u32 len=0,index=0;
  *flags=0;if(d==parent)return 0;
- if(GET(inode,parent,d_inode)||!inode||GET(sb,inode,i_sb)||!sb||GET(key.parent.dev,sb,s_dev)||GET(ino,inode,i_ino))return -EACCES;
- key.parent.ino=ino;
- if(GET(name,d,d_name.name)||GET(len,d,d_name.len)||!name||len>255||read_kernel_str(key.name,sizeof(key.name),name)!=(long)len+1)return -EACCES;
- u32 *v=lookup(&names,&key);*flags=v?*v:0;return 0;
+ struct name_workspace *ws=lookup(&name_scratch,&index);
+ if(!ws||__sync_val_compare_and_swap(&ws->busy,0ull,1ull)!=0)return -EACCES;
+ int rc=-EACCES;
+ struct name_key *key=&ws->key;
+ __builtin_memset(key,0,sizeof(*key));key->parent.scope=scope;
+ if(GET(inode,parent,d_inode)||!inode||GET(sb,inode,i_sb)||!sb||GET(key->parent.dev,sb,s_dev)||GET(ino,inode,i_ino))goto done;
+ key->parent.ino=ino;
+ if(GET(name,d,d_name.name)||GET(len,d,d_name.len)||!name||len>255||read_kernel_str(key->name,sizeof(key->name),name)!=(long)len+1)goto done;
+ u32 *v=lookup(&names,key);*flags=v?*v:0;rc=0;
+done:
+ (void)__sync_val_compare_and_swap(&ws->busy,1ull,0ull);
+ return rc;
 }
 /* Same-filesystem ancestry. Exact file IDs cover ordinary hard-link aliases.
  * Cross-mount ancestry, alias indexing and namespace mutations need further work. */

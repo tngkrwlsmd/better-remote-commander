@@ -52,14 +52,14 @@ static int pin_get(const char *root,const char *name){
 static int map_check(int fd,const char *name,uint32_t key,uint32_t value,uint32_t capacity,uint32_t *id){
  struct bpf_map_info info={0};uint32_t len=sizeof(info);
  if(fd<0||bpf_obj_get_info_by_fd(fd,&info,&len))return -1;
- uint32_t type=!strcmp(name,"events")?BPF_MAP_TYPE_RINGBUF:!strcmp(name,"losses")?BPF_MAP_TYPE_ARRAY:BPF_MAP_TYPE_HASH;
+ uint32_t type=!strcmp(name,"events")?BPF_MAP_TYPE_RINGBUF:!strcmp(name,"losses")?BPF_MAP_TYPE_ARRAY:!strcmp(name,"name_scratch")?BPF_MAP_TYPE_PERCPU_ARRAY:BPF_MAP_TYPE_HASH;
  if(info.type!=type||info.key_size!=key||info.value_size!=value||
     info.max_entries!=capacity||strncmp(info.name,name,sizeof(info.name))||!info.id)return controller_error(ESTALE);
  *id=info.id;return 0;
 }
 /* A missing link or a link attached to unrelated programs/maps is not healthy.
  * Root-only provisioning of the pinned program image is still a prerequisite. */
-static int links_check(const char *pins,const uint32_t ids[5],int held_links[BRC_LINK_COUNT]){
+static int links_check(const char *pins,const uint32_t ids[6],int held_links[BRC_LINK_COUNT]){
  const char *names[]={"brc_file_open","brc_file_receive","brc_file_permission","brc_file_truncate","brc_inode_create","brc_inode_mkdir",
   "brc_inode_mknod","brc_inode_symlink","brc_inode_unlink","brc_inode_rmdir","brc_inode_rename",
   "brc_inode_link","brc_inode_setattr","brc_mmap_file","brc_file_mprotect"};
@@ -78,14 +78,14 @@ static int links_check(const char *pins,const uint32_t ids[5],int held_links[BRC
   pi.nr_map_ids=16;pi.map_ids=(uint64_t)(uintptr_t)map_ids;len=sizeof(pi);
   rc=bpf_obj_get_info_by_fd(prog,&pi,&len);e=errno;close(prog);
   if(rc)return controller_error(e);
-  if(pi.type!=BPF_PROG_TYPE_LSM||pi.nr_map_ids!=5)return controller_error(ESTALE);
+  if(pi.type!=BPF_PROG_TYPE_LSM||pi.nr_map_ids!=6)return controller_error(ESTALE);
   unsigned found=0;
   for(unsigned j=0;j<sizeof(names)/sizeof(*names);j++)
    if(!strncmp(pi.name,names[j],BPF_OBJ_NAME_LEN-1))found|=1u<<j;
   if(!found||(found&(found-1))||(seen&found))return controller_error(ESTALE);
   seen|=found;
-  for(unsigned j=0;j<5;j++){
-   int match=0;for(unsigned k=0;k<5;k++)if(map_ids[k]==ids[j])match=1;
+  for(unsigned j=0;j<6;j++){
+   int match=0;for(unsigned k=0;k<6;k++)if(map_ids[k]==ids[j])match=1;
    if(!match)return controller_error(ESTALE);
   }
  }
@@ -131,16 +131,16 @@ static int provision(const char *pins,int pin_dir,int state,int scope,const char
  struct bpf_object *obj=bpf_object__open_file(image,NULL);
  if(!obj||libbpf_get_error(obj))return controller_error(EINVAL);
  struct bpf_link *links[BRC_LINK_COUNT]={0};
- const char *map_names[]={"scopes","rules","names","events","losses"};
- const uint32_t key_sizes[]={sizeof(uint64_t),sizeof(struct object_key),sizeof(struct name_key),0,sizeof(uint32_t)};
- const uint32_t val_sizes[]={sizeof(uint64_t),sizeof(uint32_t),sizeof(uint32_t),0,sizeof(uint64_t)};
- const uint32_t capacities[]={32,BRC_INODE_MAP_LIMIT,BRC_NAME_LIMIT,BRC_ACCESS_RING_SIZE,1};
- uint32_t ids[5]={0};int maps[5]={-1,-1,-1,-1,-1},verified[BRC_LINK_COUNT];
+ const char *map_names[]={"scopes","rules","names","events","losses","name_scratch"};
+ const uint32_t key_sizes[]={sizeof(uint64_t),sizeof(struct object_key),sizeof(struct name_key),0,sizeof(uint32_t),sizeof(uint32_t)};
+ const uint32_t val_sizes[]={sizeof(uint64_t),sizeof(uint32_t),sizeof(uint32_t),0,sizeof(uint64_t),sizeof(uint64_t)+sizeof(struct name_key)};
+ const uint32_t capacities[]={32,BRC_INODE_MAP_LIMIT,BRC_NAME_LIMIT,BRC_ACCESS_RING_SIZE,1,1};
+ uint32_t ids[6]={0};int maps[6]={-1,-1,-1,-1,-1,-1},verified[BRC_LINK_COUNT];
  for(unsigned i=0;i<BRC_LINK_COUNT;i++)verified[i]=-1;
  unsigned linked=0,pinned_links=0,pinned_maps=0;int rc=-1;
  char p[4096],name[32];
  if(bpf_object__load(obj))goto done;
- for(unsigned i=0;i<5;i++){
+ for(unsigned i=0;i<6;i++){
   maps[i]=bpf_object__find_map_fd_by_name(obj,map_names[i]);
   if(map_check(maps[i],map_names[i],key_sizes[i],val_sizes[i],capacities[i],&ids[i]))goto done;
  }
@@ -152,7 +152,7 @@ static int provision(const char *pins,int pin_dir,int state,int scope,const char
   links[linked++]=l;
  }
  if(linked!=BRC_LINK_COUNT){errno=EINVAL;goto done;}
- for(unsigned i=0;i<5;i++){
+ for(unsigned i=0;i<6;i++){
   if(pin_path(p,pins,map_names[i])||bpf_obj_pin(maps[i],p))goto done;
   pinned_maps++;
  }
@@ -191,7 +191,7 @@ static int retire(int pins,int state,int scope,int scopes,int rules,int names){
  while((entry=readdir(d))){
   const char *s=entry->d_name;
   if(!strcmp(s,".")||!strcmp(s,".."))continue;
-  int known=!strcmp(s,"scopes")||!strcmp(s,"rules")||!strcmp(s,"names")||!strcmp(s,"events")||!strcmp(s,"losses");
+  int known=!strcmp(s,"scopes")||!strcmp(s,"rules")||!strcmp(s,"names")||!strcmp(s,"events")||!strcmp(s,"losses")||!strcmp(s,"name_scratch");
   for(unsigned j=0;j<BRC_LINK_COUNT;j++){
    char name[32];snprintf(name,sizeof(name),"link%u",j);
    if(!strcmp(s,name))known=1;
@@ -200,12 +200,12 @@ static int retire(int pins,int state,int scope,int scopes,int rules,int names){
  }
  if(errno)invalid=1;
  closedir(d);
- if(invalid||count!=BRC_LINK_COUNT+5)return controller_error(ESTALE);
+ if(invalid||count!=BRC_LINK_COUNT+6)return controller_error(ESTALE);
  for(unsigned j=0;j<BRC_LINK_COUNT;j++){
   char name[32];snprintf(name,sizeof(name),"link%u",j);
   if(unlinkat(pins,name,0))return -1;
  }
- if(unlinkat(pins,"scopes",0)||unlinkat(pins,"rules",0)||unlinkat(pins,"names",0)||unlinkat(pins,"events",0)||unlinkat(pins,"losses",0))return -1;
+ if(unlinkat(pins,"scopes",0)||unlinkat(pins,"rules",0)||unlinkat(pins,"names",0)||unlinkat(pins,"events",0)||unlinkat(pins,"losses",0)||unlinkat(pins,"name_scratch",0))return -1;
  return empty_directory(pins,0);
 }
 static int parse_id(const char *s,uint64_t *id){
@@ -246,12 +246,12 @@ static int reopen(struct brc_controller *c,int state,int scope,int scopes,int ru
 }
 /* Revalidate the exact pinned objects, not just their names. The original
  * references stay alive until the entire managed scope is empty. */
-static int verify_pins(const char *pins,const uint32_t ids[5],int original[BRC_LINK_COUNT]){
- const char *maps[]={"scopes","rules","names","events","losses"};
- const uint32_t key[]={sizeof(uint64_t),sizeof(struct object_key),sizeof(struct name_key),0,sizeof(uint32_t)};
- const uint32_t val[]={sizeof(uint64_t),sizeof(uint32_t),sizeof(uint32_t),0,sizeof(uint64_t)};
- const uint32_t limit[]={32,BRC_INODE_MAP_LIMIT,BRC_NAME_LIMIT,BRC_ACCESS_RING_SIZE,1};
- for(unsigned i=0;i<5;i++){
+static int verify_pins(const char *pins,const uint32_t ids[6],int original[BRC_LINK_COUNT]){
+ const char *maps[]={"scopes","rules","names","events","losses","name_scratch"};
+ const uint32_t key[]={sizeof(uint64_t),sizeof(struct object_key),sizeof(struct name_key),0,sizeof(uint32_t),sizeof(uint32_t)};
+ const uint32_t val[]={sizeof(uint64_t),sizeof(uint32_t),sizeof(uint32_t),0,sizeof(uint64_t),sizeof(uint64_t)+sizeof(struct name_key)};
+ const uint32_t limit[]={32,BRC_INODE_MAP_LIMIT,BRC_NAME_LIMIT,BRC_ACCESS_RING_SIZE,1,1};
+ for(unsigned i=0;i<6;i++){
   int fd=pin_get(pins,maps[i]);uint32_t id=0;
   int rc=map_check(fd,maps[i],key[i],val[i],limit[i],&id),e=errno;
   if(fd>=0)close(fd);
@@ -276,7 +276,7 @@ static void stop_signal(int signo){(void)signo;stopping=1;}
  * caller is needed to notice missing pins or policy manifest corruption.
  * The health check is periodic, not a claim of instantaneous revocation. */
 static int supervise_worker(struct brc_controller *c,int state,int scope,int scopes,int rules,int names,
- const char *pins,const uint32_t ids[5],int links[BRC_LINK_COUNT],uint64_t id,pid_t child,int *st,struct access_collector *audit){
+ const char *pins,const uint32_t ids[6],int links[BRC_LINK_COUNT],uint64_t id,pid_t child,int *st,struct access_collector *audit){
  const struct timespec pause={.tv_nsec=100000000};
  unsigned ticks=0;
  for(;;){
@@ -299,7 +299,7 @@ static int supervise_worker(struct brc_controller *c,int state,int scope,int sco
 int main(int argc,char **argv){
  if(getuid()!=0||geteuid()!=0||argc<5){fprintf(stderr,"root-local controller only\n");return 2;}
  const char *op=argv[1],*pins=argv[2];
- int state=-1,scope=-1,pin_dir=-1,scopes=-1,rules=-1,names=-1,events=-1,losses=-1,runlock=-1,held=0,result=2;
+ int state=-1,scope=-1,pin_dir=-1,scopes=-1,rules=-1,names=-1,events=-1,losses=-1,scratch=-1,runlock=-1,held=0,result=2;
  struct access_collector access_audit={.lock=-1};
  uint64_t id=0;
  int audited=0;
@@ -334,13 +334,14 @@ int main(int argc,char **argv){
  }
  scopes=pin_get(pins,"scopes");rules=pin_get(pins,"rules");names=pin_get(pins,"names");
  c.scopes=scopes;c.rules=rules;c.names=names;
- events=pin_get(pins,"events");losses=pin_get(pins,"losses");
- uint32_t ids[5];
+ events=pin_get(pins,"events");losses=pin_get(pins,"losses");scratch=pin_get(pins,"name_scratch");
+ uint32_t ids[6];
  if(map_check(scopes,"scopes",sizeof(uint64_t),sizeof(uint64_t),32,&ids[0])||
     map_check(rules,"rules",sizeof(struct object_key),sizeof(uint32_t),BRC_INODE_MAP_LIMIT,&ids[1])||
     map_check(names,"names",sizeof(struct name_key),sizeof(uint32_t),BRC_NAME_LIMIT,&ids[2])||
     map_check(events,"events",0,0,BRC_ACCESS_RING_SIZE,&ids[3])||
     map_check(losses,"losses",sizeof(uint32_t),sizeof(uint64_t),1,&ids[4])||
+    map_check(scratch,"name_scratch",sizeof(uint32_t),sizeof(uint64_t)+sizeof(struct name_key),1,&ids[5])||
     links_check(pins,ids,held_links)){
   int e=errno;if(scope_drain(scope))goto done;errno=e;goto done;
  }
@@ -412,7 +413,7 @@ done:;
  // all descendants have drained, even if a pin is accidentally removed.
  for(unsigned i=0;i<BRC_LINK_COUNT;i++)if(held_links[i]>=0)close(held_links[i]);
  access_close(&access_audit);
- int fds[]={runlock,losses,events,names,rules,scopes,scope,state,pin_dir};
+ int fds[]={runlock,scratch,losses,events,names,rules,scopes,scope,state,pin_dir};
  for(unsigned i=0;i<sizeof(fds)/sizeof(*fds);i++)if(fds[i]>=0)close(fds[i]);
  return result;
 }

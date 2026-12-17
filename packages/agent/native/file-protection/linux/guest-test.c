@@ -951,7 +951,8 @@ static int guest(void){
  if(n!=15)die("unexpected hook count");
  int scopes=bpf_object__find_map_fd_by_name(obj,"scopes"),rules=bpf_object__find_map_fd_by_name(obj,"rules");
  int names=bpf_object__find_map_fd_by_name(obj,"names"),events=bpf_object__find_map_fd_by_name(obj,"events"),losses=bpf_object__find_map_fd_by_name(obj,"losses");
- if(scopes<0||rules<0||names<0||events<0||losses<0)die("maps");
+ int scratch=bpf_object__find_map_fd_by_name(obj,"name_scratch");
+ if(scopes<0||rules<0||names<0||events<0||losses<0||scratch<0)die("maps");
  if(access("/brc-policy-plan.mjs",F_OK)==0){
   // Bind mounts can share the same st_dev as the protected root.
   const char *target="/fixture/private/bind target";
@@ -1033,7 +1034,7 @@ static int guest(void){
     bpf_obj_pin(names,"/sys/fs/bpf/brc/names")||
     bpf_obj_pin(scopes,"/sys/fs/bpf/brc/scopes")||
     bpf_obj_pin(events,"/sys/fs/bpf/brc/events")||
-    bpf_obj_pin(losses,"/sys/fs/bpf/brc/losses"))die("pin policy maps");
+    bpf_obj_pin(losses,"/sys/fs/bpf/brc/losses")||bpf_obj_pin(scratch,"/sys/fs/bpf/brc/name_scratch"))die("pin policy maps");
  for(int i=n-1;i>=0;i--)bpf_link__destroy(links[i]);
  bpf_object__close(obj);
  expect("policy retained after controller handles close",access_worker(scope_dir,1),1);
@@ -1061,7 +1062,7 @@ static int guest(void){
   if(unlink(pin))die("unpin LSM link");
  }
  if(unlink("/sys/fs/bpf/brc/rules")||unlink("/sys/fs/bpf/brc/names")||unlink("/sys/fs/bpf/brc/scopes")||
-    unlink("/sys/fs/bpf/brc/events")||unlink("/sys/fs/bpf/brc/losses")||
+    unlink("/sys/fs/bpf/brc/events")||unlink("/sys/fs/bpf/brc/losses")||unlink("/sys/fs/bpf/brc/name_scratch")||
     rmdir("/sys/fs/bpf/brc"))die("cleanup pinned guest policy");
  if(umount("/sys/fs/bpf"))die("unmount guest bpffs");
  if(!WIFEXITED(s)||WEXITSTATUS(s)||failures){printf("BRC_GUEST_FAIL\n");return 1;}
