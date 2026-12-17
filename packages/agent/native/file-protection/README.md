@@ -51,6 +51,11 @@ no processes remain in the old generation and that unscoped access is intact.
 This intentionally interrupts active work rather than claiming to revoke live
 mapped pages. Admission serialization, full policy replacement, crash-safe
 supervision and production integration still need implementation.
+The recovery fixture also pins the LSM links and maps in guest-only bpffs,
+closes the controller handles, verifies protection is retained, reopens the
+maps and updates the drained scope. It cleans all pins at the end. A paired
+non-root microbenchmark measures 5,000 file opens/reads per sample, three
+samples per mode. Its coarse regression guard is not a production SLA.
 
 Remaining: production policy controller and atomic dynamic policy compiler, protected worker lifecycle and
 privilege separation, atomic activation and recovery, dynamic descendant and

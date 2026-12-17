@@ -37,6 +37,9 @@ extern int bpf_object__find_map_fd_by_name(const struct bpf_object *,const char 
 extern int bpf_map_update_elem(int,const void *,const void *,uint64_t);
 extern int bpf_link__destroy(struct bpf_link *);
 extern void bpf_object__close(struct bpf_object *);
+extern int bpf_link__pin(struct bpf_link *,const char *);
+extern int bpf_obj_pin(int,const char *);
+extern int bpf_obj_get(const char *);
 
 #define R 1u
 #define W 2u
@@ -267,6 +270,48 @@ static int access_worker(int dir,int want_denied){
  close(gate[1]);int s;if(waitpid(child,&s,0)<0)die("access wait");
  return WIFEXITED(s)&&WEXITSTATUS(s)==0?0:-1;
 }
+static uint64_t monotonic_ns(void){
+ struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))die("monotonic clock");
+ return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;
+}
+static uint64_t benchmark_worker(int dir,int scoped){
+ int gate[2],result[2];if(pipe(gate)||pipe(result))die("benchmark pipe");
+ pid_t p=fork();if(p<0)die("benchmark fork");
+ if(!p){
+  close(gate[1]);close(result[0]);char x;
+  if(read(gate[0],&x,1)!=1)_exit(90);
+  close(gate[0]);drop_worker_privileges();
+  uint64_t start=monotonic_ns();
+  for(int i=0;i<5000;i++)if(rd("/fixture/public/a"))_exit(91);
+  uint64_t ns=monotonic_ns()-start;
+  if(write(result[1],&ns,sizeof(ns))!=(ssize_t)sizeof(ns))_exit(92);
+  _exit(0);
+ }
+ close(gate[0]);close(result[1]);
+ if(scoped&&scope_admit(dir,p))die("benchmark admission");
+ if(write(gate[1],"1",1)!=1)die("benchmark release");
+ close(gate[1]);uint64_t ns=0;
+ ssize_t n=read(result[0],&ns,sizeof(ns));close(result[0]);
+ int s;if(waitpid(p,&s,0)<0||!WIFEXITED(s)||WEXITSTATUS(s)||n!=(ssize_t)sizeof(ns)||!ns)die("benchmark failed");
+ return ns;
+}
+static uint64_t median3(uint64_t *v){
+ if(v[0]>v[1]){uint64_t t=v[0];v[0]=v[1];v[1]=t;}
+ if(v[1]>v[2]){uint64_t t=v[1];v[1]=v[2];v[2]=t;}
+ if(v[0]>v[1]){uint64_t t=v[0];v[0]=v[1];v[1]=t;}
+ return v[1];
+}
+static void benchmark(int dir){
+ uint64_t base[3],protected[3];
+ // Warm the same files and alternate two workers with the same UID.
+ (void)benchmark_worker(dir,0);(void)benchmark_worker(dir,1);
+ for(int i=0;i<3;i++){base[i]=benchmark_worker(dir,0);protected[i]=benchmark_worker(dir,1);}
+ uint64_t a=median3(base),b=median3(protected);
+ printf("BRC_FILE_BENCHMARK opens_per_sample=5000 baseline_ns=%llu scoped_ns=%llu ratio=%.3f\n",
+  (unsigned long long)a,(unsigned long long)b,(double)b/(double)a);
+ // This is a gross regression guard in an emulated fixture, not a production SLA.
+ expect("file access gross regression guard",b<20*a&&b<30000000000ull?0:-1,1);
+}
 static void lifecycle_tests(int rules,uint64_t scope,int dir){
  expect("generation starts empty",scope_populated(dir)==0?0:-1,1);
  // The previous fixture worker must have exited before policy changes.
@@ -362,12 +407,45 @@ static int guest(void){
  int scope_dir=open("/sys/fs/cgroup/brc-fixture",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
  if(scope_dir<0)die("scope directory");
  lifecycle_tests(rules,scope,scope_dir);
+ benchmark(scope_dir);
+ // Persist the kernel references in a root-only guest bpffs. Closing every
+ // controller descriptor must not detach the policy from live/restarted tasks.
+ make_dir("/sys/fs/bpf");
+ if(mount("bpf","/sys/fs/bpf","bpf",0,NULL)&&errno!=EBUSY)die("mount guest bpffs");
+ make_dir("/sys/fs/bpf/brc");
+ if(chmod("/sys/fs/bpf/brc",0700))die("pin directory permissions");
+ for(int i=0;i<n;i++){
+  char pin[128];snprintf(pin,sizeof(pin),"/sys/fs/bpf/brc/link%d",i);
+  if(bpf_link__pin(links[i],pin))die("pin LSM link");
+ }
+ if(bpf_obj_pin(rules,"/sys/fs/bpf/brc/rules")||
+    bpf_obj_pin(names,"/sys/fs/bpf/brc/names")||
+    bpf_obj_pin(scopes,"/sys/fs/bpf/brc/scopes"))die("pin policy maps");
+ for(int i=n-1;i>=0;i--)bpf_link__destroy(links[i]);
+ bpf_object__close(obj);
+ expect("policy retained after controller handles close",access_worker(scope_dir,1),1);
+ int recovered=bpf_obj_get("/sys/fs/bpf/brc/rules");
+ int recovered_names=bpf_obj_get("/sys/fs/bpf/brc/names");
+ int recovered_scopes=bpf_obj_get("/sys/fs/bpf/brc/scopes");
+ if(recovered<0||recovered_names<0||recovered_scopes<0)die("recover pinned policy");
+ if(scope_populated(scope_dir)!=0)die("recovery scope populated");
+ rule(recovered,scope,"/fixture/revoke/a",W|D);
+ expect("recovered controller can apply policy after drain",access_worker(scope_dir,0),1);
+ rule(recovered,scope,"/fixture/revoke/a",R|W|D);
+ expect("recovered controller can restore restriction",access_worker(scope_dir,1),1);
+ close(recovered);close(recovered_names);close(recovered_scopes);
+ if(scope_drain(scope_dir))die("final scope drain");
  close(scope_dir);
+ printf("BRC_PINNED_POLICY_RECOVERY_COMPLETE\n");
  expect("unscoped owner still reads",rd("/fixture/private/a"),1);
  expect("unscoped owner still writes",wr("/fixture/private/a",0),1);
  expect("supervisor retains control-file access",rd("/control/policy"),1);
- for(int i=n-1;i>=0;i--)bpf_link__destroy(links[i]);
- bpf_object__close(obj);
+ for(int i=n-1;i>=0;i--){
+  char pin[128];snprintf(pin,sizeof(pin),"/sys/fs/bpf/brc/link%d",i);
+  if(unlink(pin))die("unpin LSM link");
+ }
+ if(unlink("/sys/fs/bpf/brc/rules")||unlink("/sys/fs/bpf/brc/names")||unlink("/sys/fs/bpf/brc/scopes")||
+    rmdir("/sys/fs/bpf/brc")||umount("/sys/fs/bpf"))die("cleanup pinned guest policy");
  if(!WIFEXITED(s)||WEXITSTATUS(s)||failures){printf("BRC_GUEST_FAIL\n");return 1;}
  printf("BRC_GUEST_PASS\n");return 0;
 }
