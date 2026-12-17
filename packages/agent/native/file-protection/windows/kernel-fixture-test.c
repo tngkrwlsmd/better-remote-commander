@@ -86,6 +86,29 @@ static int restricted_worker(WCHAR **argv){
  check("ordinary file memory mapping allowed",view!=NULL);
  if(view)UnmapViewOfFile(view);
  if(map)CloseHandle(map);if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);
+ // A read-only file policy must allow the normal page-in data path,
+ // without granting a writable section through the allowed handle.
+ join(p,argv[2],L"readonly\\old.txt");
+ h=CreateFileW(p,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,0,NULL);
+ map=h!=INVALID_HANDLE_VALUE?CreateFileMappingW(h,NULL,PAGE_READONLY,0,0,NULL):NULL;
+ view=map?MapViewOfFile(map,FILE_MAP_READ,0,0,0):NULL;
+ check("read-only policy permits readable file-backed section",view!=NULL&&((const char*)view)[0]=='s');
+ if(view)UnmapViewOfFile(view);if(map)CloseHandle(map);
+ map=h!=INVALID_HANDLE_VALUE?CreateFileMappingW(h,NULL,PAGE_READWRITE,0,0,NULL):NULL;
+ DWORD map_error=GetLastError();
+ check("read-only handle cannot acquire writable section",h!=INVALID_HANDLE_VALUE&&!map&&map_error==ERROR_ACCESS_DENIED);
+ if(map)CloseHandle(map);if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);
+ check("read-only policy denies opening writable mapping source",open_error(p,GENERIC_READ|GENERIC_WRITE,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ // Use a separate unprotected fixture file to test actual mapped writes
+ // and cache flush. The ordinary owner independently verifies the bytes.
+ join(p,argv[2],L"public\\mapped.txt");
+ h=CreateFileW(p,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,0,NULL);
+ map=h!=INVALID_HANDLE_VALUE?CreateFileMappingW(h,NULL,PAGE_READWRITE,0,0,NULL):NULL;
+ view=map?MapViewOfFile(map,FILE_MAP_WRITE,0,0,0):NULL;
+ BOOL flushed=FALSE;
+ if(view){((char*)view)[0]='M';flushed=FlushViewOfFile(view,1)&&FlushFileBuffers(h);UnmapViewOfFile(view);}
+ if(map)CloseHandle(map);if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);
+ check("ordinary mapped write and flush allowed",flushed);
  BOOL in_job=FALSE;
  check("worker admitted to managed job",IsProcessInJob(GetCurrentProcess(),NULL,&in_job)&&in_job);
  WCHAR self[32768],cmd[32768];DWORD len=GetModuleFileNameW(NULL,self,32768);
@@ -94,6 +117,23 @@ static int restricted_worker(WCHAR **argv){
  BOOL child=CreateProcessW(self,cmd,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi);
  check("ordinary descendant launched in worker job",child);
  if(child){CloseHandle(pi.hThread);CloseHandle(pi.hProcess);}
+ // Keep the real worker and its descendant alive until the independent
+ // runner has tried explicit detach and unload. The trusted job drains them
+ // after this test returns, not before the lifecycle request.
+ join(p,argv[2],L"public\\drain-ready");
+ HANDLE ready=CreateFileW(p,GENERIC_WRITE,0,NULL,CREATE_NEW,0,NULL);
+ if(ready==INVALID_HANDLE_VALUE)return 2;
+ CloseHandle(ready);
+ join(p,argv[2],L"public\\drain-release");
+ ULONGLONG until=GetTickCount64()+45000;
+ while(GetFileAttributesW(p)==INVALID_FILE_ATTRIBUTES){
+  if(GetTickCount64()>=until)return 2;
+  Sleep(50);
+ }
+ join(p,argv[2],L"private\\a.txt");
+ check("protected access remains denied after refused removal",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ join(p,argv[2],L"public\\mapped.txt");
+ check("ordinary file still accessible after refused removal",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==0);
  printf("BRC_WINDOWS_RESTRICTED_WORKER_%s %d/%d\n",fail?"FAIL":"PASS",count-fail,count);
  return fail?1:0;
 }

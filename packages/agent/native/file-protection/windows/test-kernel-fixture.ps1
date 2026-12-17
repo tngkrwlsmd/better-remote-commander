@@ -47,6 +47,7 @@ function Read-FixtureShared([string]$Path){
 try {
  foreach($sub in @('public','private','individual','readonly','no-create','backup','read-denied')){New-Item -ItemType Directory -Path (Join-Path $fixture $sub) -Force|Out-Null}
  foreach($relative in @('public/a.txt','private/a.txt','private/later.txt','individual/keep.txt','individual/other.txt','readonly/old.txt','no-create/old.txt','backup/old.txt','read-denied/old.txt')){[IO.File]::WriteAllText((Join-Path $fixture $relative),'synthetic fixture')}
+ [IO.File]::WriteAllText((Join-Path $fixture 'public/mapped.txt'),'mapped-fixture')
  New-Item -ItemType HardLink -Path (Join-Path $fixture 'public/private-alias.txt') -Target (Join-Path $fixture 'private/a.txt')|Out-Null
  New-Item -ItemType HardLink -Path (Join-Path $fixture 'public/keep-alias.txt') -Target (Join-Path $fixture 'individual/keep.txt')|Out-Null
  $plan=Join-Path $Work 'fixture-policy.bin'
@@ -118,6 +119,29 @@ try {
  Move-Item -LiteralPath (Join-Path $fixture 'individual/keep.txt') -Destination (Join-Path $fixture 'public/owner-moved.txt')
  [IO.File]::WriteAllText((Join-Path $fixture 'individual/keep.txt'),'replacement')
  New-Item -ItemType File -Path $gate|Out-Null
+ $drainReady=Join-Path $fixture 'public/drain-ready'
+ $deadline=[DateTime]::UtcNow.AddSeconds(120)
+ while(!(Test-Path -LiteralPath $drainReady)){
+  if($launcher.HasExited -or [DateTime]::UtcNow -ge $deadline){
+   if(Test-Path -LiteralPath $out){Get-Content -LiteralPath $out}
+   if(Test-Path -LiteralPath $err){Get-Content -LiteralPath $err}
+   throw 'Restricted mapping and lifecycle fixture did not reach gate'
+  }
+  Start-Sleep -Milliseconds 50
+ }
+ # Verify the registered instance exists on the exact fixture volume before
+ # trying explicit teardown. A missing instance must not count as refusal.
+ $volume=[IO.Path]::GetPathRoot($fixture).TrimEnd('\')
+ $before=& fltmc.exe instances -f $name
+ if($LASTEXITCODE -or !($before -match [regex]::Escape($volume))){throw 'Fixture volume instance missing'}
+ & fltmc.exe detach $name $volume
+ if(!$LASTEXITCODE){throw 'Explicit detach succeeded while worker active'}
+ & fltmc.exe unload $name
+ if(!$LASTEXITCODE){$loaded=$false;throw 'Explicit unload succeeded while worker active'}
+ $after=& fltmc.exe instances -f $name
+ if($LASTEXITCODE -or !($after -match [regex]::Escape($volume))){throw 'Filter instance did not survive removal request'}
+ 'BRC_WINDOWS_ACTIVE_FILTER_REMOVAL_REFUSED'
+ New-Item -ItemType File -Path (Join-Path $fixture 'public/drain-release')|Out-Null
  if(!$launcher.WaitForExit(180000)){throw 'Fixture launcher timed out'}
  $code=$launcher.ExitCode
  $result=Get-Content -LiteralPath $out
@@ -126,7 +150,9 @@ try {
  if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 53/53'){throw 'Real kernel fixture test failed'}
  if((Read-FixtureShared (Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner access or contents changed'}
  if($result -notcontains 'BRC_WINDOWS_NATIVE_AGENT_PASS 6'){throw 'Real BRC integration failed'}
- if($result -notcontains 'BRC_WINDOWS_RESTRICTED_WORKER_PASS 9/9' -or $result -notcontains 'BRC_WINDOWS_RESTRICTED_JOB_DRAIN_PASS'){throw 'Restricted worker launch or drain verification failed'}
+ if((Read-FixtureShared (Join-Path $fixture 'public/mapped.txt')) -ne 'Mapped-fixture'){throw 'Mapped write did not persist'}
+ 'BRC_WINDOWS_MAPPED_WRITE_PERSISTED'
+ if($result -notcontains 'BRC_WINDOWS_RESTRICTED_WORKER_PASS 15/15' -or $result -notcontains 'BRC_WINDOWS_RESTRICTED_JOB_DRAIN_PASS'){throw 'Restricted worker launch or drain verification failed'}
  'BRC_WINDOWS_KERNEL_OWNER_UNAFFECTED'
 }finally{
  if($launcher -and !$launcher.HasExited){Stop-Process -Id $launcher.Id -Force; $launcher.WaitForExit()}

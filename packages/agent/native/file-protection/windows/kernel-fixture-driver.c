@@ -312,6 +312,13 @@ static NTSTATUS instance_setup(PCFLT_RELATED_OBJECTS objects,FLT_INSTANCE_SETUP_
  UNREFERENCED_PARAMETER(objects);UNREFERENCED_PARAMETER(flags);UNREFERENCED_PARAMETER(device);
  return fs==FLT_FSTYPE_NTFS?STATUS_SUCCESS:STATUS_FLT_DO_NOT_ATTACH;
 }
+/* Explicit instance detachment must not create an unprotected volume
+ * while this fixed-policy test engine is accepting work. Mandatory
+ * teardown (e.g. dismount) is not covered by this development fixture. */
+static NTSTATUS query_teardown(PCFLT_RELATED_OBJECTS objects,FLT_INSTANCE_QUERY_TEARDOWN_FLAGS flags){
+ UNREFERENCED_PARAMETER(objects);UNREFERENCED_PARAMETER(flags);
+ return STATUS_FLT_DO_NOT_DETACH;
+}
 static NTSTATUS unload(FLT_FILTER_UNLOAD_FLAGS flags){
  UNREFERENCED_PARAMETER(flags);
  // Do not detach while scoped children are alive.
@@ -332,7 +339,7 @@ static const FLT_CONTEXT_REGISTRATION Contexts[]={
 static const FLT_REGISTRATION Registration={
  .Size=sizeof(FLT_REGISTRATION),.Version=FLT_REGISTRATION_VERSION,
  .Flags=FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP,
- .ContextRegistration=Contexts,.OperationRegistration=Operations,.FilterUnloadCallback=unload,.InstanceSetupCallback=instance_setup
+ .ContextRegistration=Contexts,.OperationRegistration=Operations,.FilterUnloadCallback=unload,.InstanceSetupCallback=instance_setup,.InstanceQueryTeardownCallback=query_teardown
 };
 /* Test-only stage markers in the ephemeral service key. Never log file
  * contents or alter boot policy. Distinguish loader from DriverEntry errors. */
