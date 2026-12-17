@@ -88,7 +88,8 @@ int main(int argc,char **argv){
  }
  if(n!=15)goto done;
  int scopes=bpf_object__find_map_fd_by_name(obj,"scopes"),rules=bpf_object__find_map_fd_by_name(obj,"rules");
- if(scopes<0||rules<0||add_rule(rules,gen,argv[3])||add_rule(rules,gen,argv[5])||
+ struct object_key health={.scope=gen,.reserved=2};uint32_t healthy=0;
+ if(scopes<0||rules<0||bpf_map_update_elem(rules,&health,&healthy,BPF_NOEXIST)||add_rule(rules,gen,argv[3])||add_rule(rules,gen,argv[5])||
     bpf_map_update_elem(scopes,&gen,&gen,BPF_NOEXIST))goto done;
  if(run_worker(dir,1,argv+2)){fprintf(stderr,"Actual scoped WSL2 file I/O failed\n");goto done;}
  printf("BRC_WSL2_DRVFS_AND_NATIVE_KERNEL_PASS\n");

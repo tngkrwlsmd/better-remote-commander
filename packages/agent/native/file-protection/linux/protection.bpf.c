@@ -26,7 +26,7 @@ typedef unsigned long long u64;
 #include "access-event.h"
 
 struct super_block {u32 s_dev;} CORE;
-struct inode {unsigned long i_ino;struct super_block *i_sb;} CORE;
+struct inode {unsigned long i_ino;struct super_block *i_sb;u16 i_mode;} CORE;
 struct qstr {const unsigned char *name;u32 len;} CORE;
 struct dentry {struct inode *d_inode;struct dentry *d_parent;struct qstr d_name;} CORE;
 struct path {struct dentry *dentry;} CORE;
@@ -44,6 +44,8 @@ struct {UINT(type,2);UINT(max_entries,1);TYPE(key,u32);TYPE(value,u64);} losses 
 static long (*ring_output)(void *,const void *,u64,u64)=(void *)130;
 static u64 (*ktime)(void)=(void *)5;
 static void *(*lookup)(void *,const void *)=(void *)1;
+static long (*update)(void *,const void *,const void *,u64)=(void *)2;
+static long (*for_each)(void *,void *,void *,u64)=(void *)164;
 static u64 (*current_scope)(void)=(void *)80;
 static long (*read_kernel)(void *,u32,const void *)=(void *)113;
 static long (*read_kernel_str)(void *,u32,const void *)=(void *)115;
@@ -51,14 +53,20 @@ static long (*read_kernel_str)(void *,u32,const void *)=(void *)115;
 
 static AI u64 scope_id(void){
  u64 id=current_scope();u64 *generation=lookup(&scopes,&id);
- return generation?(*generation?*generation:~0ull):0;
+ if(!generation)return 0;
+ u64 gen=*generation;if(!gen||gen==~0ull)return ~0ull;
+ struct object_key health={.scope=gen,.reserved=2};
+ u32 *valid=lookup(&rules,&health);
+ return valid&&!*valid?gen:~0ull;
 }
 static AI int object_flags(u64 scope,struct inode *inode,u32 *flags){
  struct object_key key={.scope=scope};struct super_block *sb=0;
  unsigned long ino=0;
  if(!inode||GET(sb,inode,i_sb)||!sb||GET(key.dev,sb,s_dev)||GET(ino,inode,i_ino))return -EACCES;
  key.ino=ino;
- u32 *v=lookup(&rules,&key);*flags=v?*v:0;return 0;
+ u32 *v=lookup(&rules,&key);*flags=v?*v:0;
+ key.reserved=1;v=lookup(&rules,&key);if(v)*flags|=*v;
+ return 0;
 }
 static __attribute__((noinline)) int name_flags(u64 scope,struct dentry *d,struct dentry *parent,u32 *flags){
  struct name_key key={.parent.scope=scope};struct inode *inode=0;struct super_block *sb=0;unsigned long ino=0;const unsigned char *name=0;u32 len=0;
@@ -109,6 +117,66 @@ static __attribute__((noinline)) int record(u64 scope,struct dentry *d,u32 op,u3
 }
 static AI int checked(u64 scope,struct dentry *d,u32 bits,int mutation,int missing_ok,u32 op){
  return record(scope,d,op,bits,check(scope,d,bits,mutation,missing_ok));
+}
+/* Sticky identities for regular files crossing a namespace boundary.
+ * This runs under the real VFS link/rename hook, before the name change,
+ * including owner operations outside managed cgroups. It never denies an
+ * ordinary owner operation. Directory moves or uncertain classification
+ * suspend the affected generation instead of guessing descendant aliases.
+ * Static rules stay immutable; reserved keys are kernel-maintained state. */
+static __attribute__((noinline)) int effective_flags(u64 gen,struct dentry *d,int missing_ok){
+ u32 result=0;
+ for(int i=0;i<64;i++){
+  struct inode *inode=0;struct dentry *parent=0;u32 flags=0,by_name=0;
+  if(!d||GET(inode,d,d_inode)||GET(parent,d,d_parent)||!parent||name_flags(gen,d,parent,&by_name))return -EACCES;
+  if(i==0)result|=by_name;else if(by_name&FOLDER)result|=by_name&15;
+  if(!inode){if(i!=0||!missing_ok)return -EACCES;}
+  else{
+   if(object_flags(gen,inode,&flags))return -EACCES;
+   if(i==0)result|=flags;else if(flags&FOLDER)result|=flags&15;
+  }
+  if(parent==d)return (int)result;
+  d=parent;
+ }
+ return -EACCES;
+}
+struct move_context {struct dentry *source,*target;};
+static __attribute__((noinline)) long track_one(void *map,u64 *scope,u64 *generation,struct move_context *ctx){
+ (void)map;(void)scope;
+ u64 gen=*generation;if(!gen||gen==~0ull)return 0;
+ struct object_key health={.scope=gen,.reserved=2};
+ u32 *valid=lookup(&rules,&health);
+ if(!valid||*valid)return 0; // missing/invalid already refuses managed access
+ int source=effective_flags(gen,ctx->source,0),target=effective_flags(gen,ctx->target,1);
+ if(source<0||target<0)goto uncertain;
+ u32 mask=((u32)source|(u32)target)&(R|W|D);
+ if(!mask&&!(((u32)source|(u32)target)&ANCESTOR))return 0;
+ struct inode *inode=0;struct super_block *sb=0;unsigned long ino=0;u16 mode=0;
+ if(GET(inode,ctx->source,d_inode)||!inode||GET(mode,inode,i_mode))goto uncertain;
+ if((mode&0170000)!=0100000)goto uncertain;
+ if(!mask)return 0;
+ struct object_key key={.scope=gen};
+ if(GET(sb,inode,i_sb)||!sb||GET(key.dev,sb,s_dev)||GET(ino,inode,i_ino)||!ino)goto uncertain;
+ key.ino=ino;
+ u32 *static_rule=lookup(&rules,&key);
+ if(static_rule)mask&=~*static_rule;
+ if(!mask)return 0;
+ key.reserved=1;
+ u32 *sticky=lookup(&rules,&key);
+ if(!sticky){
+  if(!update(&rules,&key,&mask,1))return 0;
+  sticky=lookup(&rules,&key);
+  if(!sticky)goto uncertain;
+ }
+ __sync_fetch_and_or(sticky,mask);
+ return 0;
+uncertain:
+ __sync_fetch_and_or(valid,1u);
+ return 0;
+}
+static AI void track_move(struct dentry *source,struct dentry *target){
+ struct move_context ctx={.source=source,.target=target};
+ (void)for_each(&scopes,track_one,&ctx,0);
 }
 static AI int file_check(struct file *f,u32 bits,int creation_write,u32 op){
  u64 scope=scope_id();struct dentry *d=0;u32 mode=0;
@@ -163,19 +231,21 @@ SEC("lsm/inode_rmdir") int brc_inode_rmdir(u64 *ctx){
 }
 SEC("lsm/inode_rename") int brc_inode_rename(u64 *ctx){
  int ret=(int)ctx[4];if(ret)return ret;
- u64 scope=scope_id();if(!scope)return 0;
+ u64 scope=scope_id();
  struct dentry *src=(void *)ctx[1],*dst=(void *)ctx[3];struct inode *existing=0;
- if(checked(scope,src,R|W|D,1,0,BRC_AUDIT_RENAME_SOURCE))return -EACCES;
- if(GET(existing,dst,d_inode))return -EACCES;
- // security_inode_rename invokes this hook in both directions for
- // RENAME_EXCHANGE. An ordinary overwrite needs destination write/delete,
- // not destination read. Keep these independent and test both cases.
- return checked(scope,dst,existing?(W|D):C,1,!existing,BRC_AUDIT_RENAME_TARGET);
+ if(scope){
+  if(checked(scope,src,R|W|D,1,0,BRC_AUDIT_RENAME_SOURCE))return -EACCES;
+  if(GET(existing,dst,d_inode))return -EACCES;
+  // security_inode_rename invokes this hook in both directions for exchange.
+  if(checked(scope,dst,existing?(W|D):C,1,!existing,BRC_AUDIT_RENAME_TARGET))return -EACCES;
+ }
+ track_move(src,dst);return 0;
 }
 SEC("lsm/inode_link") int brc_inode_link(u64 *ctx){
  int ret=(int)ctx[3];if(ret)return ret;u64 scope=scope_id();
- if(checked(scope,(void *)ctx[0],R|W|D,0,0,BRC_AUDIT_LINK_SOURCE))return -EACCES;
- return checked(scope,(void *)ctx[2],C,0,1,BRC_AUDIT_LINK_TARGET);
+ if(scope&&(checked(scope,(void *)ctx[0],R|W|D,0,0,BRC_AUDIT_LINK_SOURCE)||
+    checked(scope,(void *)ctx[2],C,0,1,BRC_AUDIT_LINK_TARGET)))return -EACCES;
+ track_move((void *)ctx[0],(void *)ctx[2]);return 0;
 }
 SEC("lsm/inode_setattr") int brc_inode_setattr(u64 *ctx){
  int ret=(int)ctx[3];return ret?ret:checked(scope_id(),(void *)ctx[1],W,0,0,BRC_AUDIT_SETATTR);

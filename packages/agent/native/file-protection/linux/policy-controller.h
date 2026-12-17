@@ -89,7 +89,19 @@ static int controller_keys(int fd,size_t size,uint64_t id,int remove,uint32_t *c
   if(++total>limit){errno=EOVERFLOW;goto done;}
   memcpy(cursor,cursor+size,size);have=1;
   uint64_t gen;memcpy(&gen,cursor,sizeof(gen));
-  if(gen==id){if(remove)memcpy(keys+n*size,cursor,size);n++;}
+  if(gen==id){
+   if(!remove&&size==sizeof(struct object_key)){
+    struct object_key k;memcpy(&k,cursor,sizeof(k));
+    if(k.reserved){
+     uint32_t mask=0;
+     if(bpf_map_lookup_elem(fd,&k,&mask))goto done;
+     if(k.reserved==1&&k.ino&&mask&&!(mask&~11u))continue;
+     if(k.reserved==2&&!k.ino&&!k.dev&&mask<=1)continue;
+     errno=ESTALE;goto done;
+    }
+   }
+   if(remove)memcpy(keys+n*size,cursor,size);n++;
+  }
  }
  if(remove)for(uint32_t i=0;i<n;i++){
   if(bpf_map_delete_elem(fd,keys+i*size)&&errno!=ENOENT)goto done;
@@ -259,7 +271,7 @@ static int controller_recover(struct brc_controller *c){
 }
 static int controller_prepare(struct brc_controller *c,struct brc_generation *p){
  struct brc_intent s;uint64_t current;
- if(!p||!p->id||p->id==UINT64_MAX||p->inserted_i||p->inserted_n)return controller_error(EINVAL);
+ if(!p||!p->id||p->id==UINT64_MAX||p->inserted_i||p->inserted_n||p->seeded)return controller_error(EINVAL);
  if(controller_read(c,&s)||controller_active(c,&current))return -1;
  if(s.next||current!=s.active||p->id==current)return controller_error(ESTALE);
  if(controller_verify_manifest(c,current,s.active_i,s.active_n)||controller_unreferenced(c,p->id)||controller_verify(c,p->id,0,0))return -1;
@@ -278,7 +290,7 @@ static int controller_admit(struct brc_controller *c,uint64_t expected,pid_t chi
  struct brc_intent s;
  if(controller_read(c,&s))return -1;
  if(s.next||!s.active||s.active!=expected)return controller_error(ESTALE);
- if(controller_verify_manifest(c,s.active,s.active_i,s.active_n)){
+ if(controller_verify_manifest(c,s.active,s.active_i,s.active_n)||generation_healthy(c->rules,s.active)){
   int e=errno;if(scope_drain(c->scope_dir))return -1;return controller_error(e);
  }
  return generation_admit(c->scopes,c->scope_dir,expected,child);
