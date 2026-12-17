@@ -27,8 +27,16 @@ test('Termux retains the portable coding tools and refuses unavailable tools and
   const home=mkdtempSync(path.join(os.tmpdir(),'brc-termux-sim-'));
   try{
     const program=[
-      "import {listTools,callTool,hasTool} from './packages/agent/dist/dispatcher.js';",
-      "import {installService,uninstallService} from './packages/agent/dist/service.js';",
+      "import childProcess from 'node:child_process';",
+      "import os from 'node:os';",
+      "import {syncBuiltinESMExports} from 'node:module';",
+      "os.homedir=()=>process.env.BRC_HOME;",
+      "childProcess.execFileSync=()=>{throw Error('test attempted real service management')};",
+      "syncBuiltinESMExports();",
+      "const {isTermuxRuntime}=await import('./packages/agent/dist/runtime/platform-capabilities.js');",
+      "if(!isTermuxRuntime()){console.log('DESKTOP_CAPABILITIES_PASS');process.exit(0)}",
+      "const {listTools,callTool,hasTool}=await import('./packages/agent/dist/dispatcher.js');",
+      "const {installService,uninstallService}=await import('./packages/agent/dist/service.js');",
       "const names=listTools().map(t=>t.name);",
       "if(!names.includes('read_files')||!names.includes('edit_files'))throw Error('core tools missing');",
       "for(const name of ['read_images','write_pdf','docker_inventory','ast_search','sandbox_run'])if(names.includes(name)||hasTool(name))throw Error('unsafe tool advertised: '+name);",
@@ -42,8 +50,9 @@ test('Termux retains the portable coding tools and refuses unavailable tools and
     const out=run({TERMUX_VERSION:'0.119'});
     assert.equal(out.status,0,'status='+out.status+' stdout='+out.stdout+' stderr='+out.stderr);
     assert.match(out.stdout,/TERMUX_CAPABILITIES_PASS/);
-    // Without Termux markers the same program must fail on the service assertion.
+    // Check desktop detection without invoking real desktop service management.
     const desktop=run({TERMUX_VERSION:'',PREFIX:''});
-    assert.notEqual(desktop.status,0);
+    assert.equal(desktop.status,0,'status='+desktop.status+' stdout='+desktop.stdout+' stderr='+desktop.stderr);
+    assert.match(desktop.stdout,/DESKTOP_CAPABILITIES_PASS/);
   }finally{rmSync(home,{force:true,recursive:true})}
 });
