@@ -38,8 +38,8 @@ $fixture=Join-Path $env:RUNNER_TEMP "brc-kernel-fixture-$tag"
 $serviceKey="HKLM:\SYSTEM\CurrentControlSet\Services\$name"
 $cert=$null;$created=$false;$loaded=$false;$launcher=$null
 try {
- foreach($sub in @('public','private','individual','readonly','no-create','backup')){New-Item -ItemType Directory -Path (Join-Path $fixture $sub) -Force|Out-Null}
- foreach($relative in @('public/a.txt','private/a.txt','individual/keep.txt','individual/other.txt','readonly/old.txt','no-create/old.txt','backup/old.txt')){[IO.File]::WriteAllText((Join-Path $fixture $relative),'synthetic fixture')}
+ foreach($sub in @('public','private','individual','readonly','no-create','backup','read-denied')){New-Item -ItemType Directory -Path (Join-Path $fixture $sub) -Force|Out-Null}
+ foreach($relative in @('public/a.txt','private/a.txt','individual/keep.txt','individual/other.txt','readonly/old.txt','no-create/old.txt','backup/old.txt','read-denied/old.txt')){[IO.File]::WriteAllText((Join-Path $fixture $relative),'synthetic fixture')}
  $plan=Join-Path $Work 'fixture-policy.bin'
  & node.exe "$Source/policy-plan.mjs" $fixture $plan
  if($LASTEXITCODE -or !(Test-Path -LiteralPath $plan)){throw 'Web policy compilation failed'}
@@ -114,7 +114,7 @@ exit $LASTEXITCODE
  $code=$launcher.ExitCode
  $result=Get-Content -LiteralPath $out
  $result
- if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 24/24'){throw 'Real kernel fixture test failed'}
+ if($code -ne 0 -or $result -notcontains 'BRC_WINDOWS_KERNEL_FIXTURE_PASS 34/34'){throw 'Real kernel fixture test failed'}
  if([IO.File]::ReadAllText((Join-Path $fixture 'private/a.txt')) -ne 'synthetic fixture'){throw 'Owner access or contents changed'}
  if($result -notcontains 'BRC_WINDOWS_NATIVE_AGENT_PASS 6'){throw 'Real BRC integration failed'}
  'BRC_WINDOWS_KERNEL_OWNER_UNAFFECTED'

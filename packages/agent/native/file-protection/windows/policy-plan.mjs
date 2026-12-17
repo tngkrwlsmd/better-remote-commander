@@ -19,7 +19,7 @@ const {configManager}=await load('packages/agent/dist/core/config-manager.js');
 const password=randomBytes(24).toString('hex'),id=randomUUID();
 await configManager.setValue('allowedDirectories',[root]);
 const relay=buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3299',trustProxy:false,dbFile:':memory:',sessionSecret:randomBytes(32).toString('hex'),adminUser:'fixture',adminPassword:password,relayVersion:'test'},()=>{});
-const rules=[['folder','private',15],['file','individual/keep.txt',11],['folder','readonly',2],['folder','no-create',4],['folder','backup',10]];
+const rules=[['folder','private',15],['file','individual/keep.txt',11],['folder','readonly',2],['folder','no-create',4],['folder','backup',10],['folder','read-denied',1]];
 let client;
 async function until(fn){for(let i=0;i<200;i++){if(fn())return;await new Promise(r=>setTimeout(r,50));}throw Error('Connection timeout');}
 try{

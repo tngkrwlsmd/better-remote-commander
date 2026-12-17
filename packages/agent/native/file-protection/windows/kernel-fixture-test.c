@@ -63,6 +63,24 @@ int wmain(int argc,WCHAR **argv){
  join(p,argv[1],L"backup\\old.txt");
  check("backup existing write denied",open_error(p,GENERIC_WRITE,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
  check("backup existing delete denied",!DeleteFileW(p)&&GetLastError()==ERROR_ACCESS_DENIED);
+ join(p,argv[1],L"public\\a.txt");
+ join(q,argv[1],L"no-create\\incoming.txt");
+ check("rename destination create denied",!MoveFileExW(p,q,MOVEFILE_WRITE_THROUGH)&&GetLastError()==ERROR_ACCESS_DENIED);
+ check("source survives denied rename",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==0);
+ check("hardlink destination create denied",!CreateHardLinkW(q,p,NULL)&&GetLastError()==ERROR_ACCESS_DENIED);
+ join(q,argv[1],L"public\\ordinary-alias.txt");
+ check("unprotected hardlink allowed",CreateHardLinkW(q,p,NULL));
+ check("unprotected hardlink delete allowed",DeleteFileW(q));
+ join(q,argv[1],L"public\\ordinary-move.txt");
+ check("unprotected rename allowed",MoveFileExW(p,q,MOVEFILE_WRITE_THROUGH));
+ check("unprotected rename back allowed",MoveFileExW(q,p,MOVEFILE_WRITE_THROUGH));
+ join(p,argv[1],L"individual");
+ join(q,argv[1],L"public\\individual-moved");
+ check("ancestor of selected file cannot move",!MoveFileExW(p,q,MOVEFILE_WRITE_THROUGH)&&GetLastError()==ERROR_ACCESS_DENIED);
+ join(p,argv[1],L"read-denied\\old.txt");
+ join(q,argv[1],L"public\\read-leak.txt");
+ check("read-denied source rename denied",!MoveFileExW(p,q,MOVEFILE_WRITE_THROUGH)&&GetLastError()==ERROR_ACCESS_DENIED);
+ check("read-denied source delete allowed",DeleteFileW(p));
  printf("BRC_WINDOWS_KERNEL_FIXTURE_%s %d/%d\n",fail?"FAIL":"PASS",count-fail,count);
  return fail?1:0;
 }

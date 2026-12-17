@@ -84,6 +84,25 @@ static BOOLEAN within(PUNICODE_STRING root,PUNICODE_STRING name){
 static FLT_PREOP_CALLBACK_STATUS deny(PFLT_CALLBACK_DATA data){
  data->IoStatus.Status=STATUS_ACCESS_DENIED;data->IoStatus.Information=0;return FLT_PREOP_COMPLETE;
 }
+static ULONG path_mask(PUNICODE_STRING name,int *directory){
+ ULONG mask=0;
+ *directory=0;
+ for(ULONG i=0;i<RuleCount;i++){
+  struct native_rule *r=&Rules[i];
+  BOOLEAN exact=RtlEqualUnicodeString(&r->path,name,TRUE);
+  BOOLEAN stream=RtlPrefixUnicodeString(&r->path,name,TRUE)&&name->Length>r->path.Length&&name->Buffer[r->path.Length/sizeof(WCHAR)]==L':';
+  if(exact||stream||(r->folder&&within(&r->path,name))){
+   mask|=r->mask;if(exact&&r->folder)*directory=1;
+  }
+ }
+ return mask;
+}
+static BOOLEAN contains_rule(PUNICODE_STRING name){
+ for(ULONG i=0;i<RuleCount;i++){
+  if(name->Length<Rules[i].path.Length&&within(name,&Rules[i].path))return TRUE;
+ }
+ return FALSE;
+}
 static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATED_OBJECTS objects,PVOID *context){
  UNREFERENCED_PARAMETER(objects);UNREFERENCED_PARAMETER(context);
  BRC_REQUEST_SCOPE scope=BrcGetRequestScope(data);
@@ -95,15 +114,8 @@ static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATE
  PFLT_FILE_NAME_INFORMATION info=NULL;
  NTSTATUS s=FltGetFileNameInformation(data,FLT_FILE_NAME_NORMALIZED|FLT_FILE_NAME_QUERY_DEFAULT,&info);
  if(!NT_SUCCESS(s))return deny(data);
- ULONG mask=0;int directory=0;
- for(ULONG i=0;i<RuleCount;i++){
-  struct native_rule *r=&Rules[i];
-  BOOLEAN exact=RtlEqualUnicodeString(&r->path,&info->Name,TRUE);
-  BOOLEAN stream=RtlPrefixUnicodeString(&r->path,&info->Name,TRUE)&&info->Name.Length>r->path.Length&&info->Name.Buffer[r->path.Length/sizeof(WCHAR)]==L':';
-  if(exact||stream||(r->folder&&within(&r->path,&info->Name))){
-   mask|=r->mask;if(exact&&r->folder)directory=1;
-  }
- }
+ int directory=0;
+ ULONG mask=path_mask(&info->Name,&directory);
  FltReleaseFileNameInformation(info);
  if(!mask)return FLT_PREOP_SUCCESS_NO_CALLBACK;
  PFLT_IO_PARAMETER_BLOCK io=data->Iopb;
@@ -118,6 +130,70 @@ static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATE
  }
  return (!a.known||(a.source&mask))?deny(data):FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
+/* Fixture checks actual rename/link requests, including the destination.
+ * No cached name is persisted across operations. This is deliberately not a
+ * complete race-safe object/namespace resolver. */
+static FLT_PREOP_CALLBACK_STATUS pre_set_information(PFLT_CALLBACK_DATA data,PCFLT_RELATED_OBJECTS objects,PVOID *context){
+ UNREFERENCED_PARAMETER(context);
+ BRC_REQUEST_SCOPE scope=BrcGetRequestScope(data);
+ if(scope==BrcRequestOrdinary)return FLT_PREOP_SUCCESS_NO_CALLBACK;
+ if(scope!=BrcRequestWorker)return deny(data);
+ PFLT_IO_PARAMETER_BLOCK io=data->Iopb;
+ FILE_INFORMATION_CLASS cls=io->Parameters.SetFileInformation.FileInformationClass;
+ ULONG bits=0;
+ BOOLEAN rename=cls==FileRenameInformation||cls==FileRenameInformationEx;
+ BOOLEAN link=cls==FileLinkInformation||cls==FileLinkInformationEx;
+ BOOLEAN mutation=FALSE;
+ if(rename||link){bits=BRC_READ|BRC_WRITE|BRC_DELETE;mutation=rename;}
+ else if(cls==FileDispositionInformation||cls==FileDispositionInformationEx){
+  if(!io->Parameters.SetFileInformation.InfoBuffer)return deny(data);
+  if(cls==FileDispositionInformation){
+   if(io->Parameters.SetFileInformation.Length<sizeof(FILE_DISPOSITION_INFORMATION))return deny(data);
+   if(!((PFILE_DISPOSITION_INFORMATION)io->Parameters.SetFileInformation.InfoBuffer)->DeleteFile)return FLT_PREOP_SUCCESS_NO_CALLBACK;
+  }else{
+   if(io->Parameters.SetFileInformation.Length<sizeof(FILE_DISPOSITION_INFORMATION_EX))return deny(data);
+   if(!(((PFILE_DISPOSITION_INFORMATION_EX)io->Parameters.SetFileInformation.InfoBuffer)->Flags&FILE_DISPOSITION_DELETE))return FLT_PREOP_SUCCESS_NO_CALLBACK;
+  }
+  bits=BRC_DELETE;mutation=TRUE;
+ }else{
+  switch(cls){
+   case FileBasicInformation:case FileEndOfFileInformation:case FileAllocationInformation:
+   case FileValidDataLengthInformation:case FileShortNameInformation:bits=BRC_WRITE;break;
+   default:return FLT_PREOP_SUCCESS_NO_CALLBACK; /* uncovered classes are NOT certified */
+  }
+ }
+ PFLT_FILE_NAME_INFORMATION src=NULL;
+ NTSTATUS s=FltGetFileNameInformation(data,FLT_FILE_NAME_NORMALIZED|FLT_FILE_NAME_QUERY_DEFAULT,&src);
+ if(!NT_SUCCESS(s))return deny(data);
+ int dir=0;
+ BOOLEAN blocked=(path_mask(&src->Name,&dir)&bits)!=0;
+ if(mutation&&contains_rule(&src->Name))blocked=TRUE;
+ FltReleaseFileNameInformation(src);
+ if(blocked)return deny(data);
+ if(rename||link){
+  // Both legacy and Ex rename/link structures share the RootDirectory,
+  // FileNameLength and FileName layout; first word is BOOLEAN or flags.
+  C_ASSERT(FIELD_OFFSET(FILE_RENAME_INFORMATION,FileName)==FIELD_OFFSET(FILE_LINK_INFORMATION,FileName));
+  ULONG offset=FIELD_OFFSET(FILE_RENAME_INFORMATION,FileName);
+  ULONG length=io->Parameters.SetFileInformation.Length;
+  PFILE_RENAME_INFORMATION info=(PFILE_RENAME_INFORMATION)io->Parameters.SetFileInformation.InfoBuffer;
+  if(!info||length<offset||!info->FileNameLength||info->FileNameLength%sizeof(WCHAR)||info->FileNameLength>length-offset)return deny(data);
+  BOOLEAN replace=FALSE;
+  if(cls==FileRenameInformationEx||cls==FileLinkInformationEx)
+   replace=(*(PULONG)info&1u)!=0;
+  else replace=info->ReplaceIfExists;
+  PFLT_FILE_NAME_INFORMATION dst=NULL;
+  s=FltGetDestinationFileNameInformation(objects->Instance,objects->FileObject,info->RootDirectory,info->FileName,info->FileNameLength,
+      FLT_FILE_NAME_NORMALIZED|FLT_FILE_NAME_QUERY_DEFAULT,&dst);
+  if(!NT_SUCCESS(s))return deny(data);
+  ULONG rights=replace?(BRC_CREATE|BRC_WRITE|BRC_DELETE):BRC_CREATE;
+  blocked=(path_mask(&dst->Name,&dir)&rights)!=0;
+  if(replace&&contains_rule(&dst->Name))blocked=TRUE;
+  FltReleaseFileNameInformation(dst);
+  if(blocked)return deny(data);
+ }
+ return FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
 static NTSTATUS instance_setup(PCFLT_RELATED_OBJECTS objects,FLT_INSTANCE_SETUP_FLAGS flags,DEVICE_TYPE device,FLT_FILESYSTEM_TYPE fs){
  UNREFERENCED_PARAMETER(objects);UNREFERENCED_PARAMETER(flags);UNREFERENCED_PARAMETER(device);
  return fs==FLT_FSTYPE_NTFS?STATUS_SUCCESS:STATUS_FLT_DO_NOT_ATTACH;
@@ -130,6 +206,7 @@ static NTSTATUS unload(FLT_FILTER_UNLOAD_FLAGS flags){
 }
 static const FLT_OPERATION_REGISTRATION Operations[]={
  {IRP_MJ_CREATE,0,pre_create,NULL},
+ {IRP_MJ_SET_INFORMATION,0,pre_set_information,NULL},
  {IRP_MJ_OPERATION_END}
 };
 static const FLT_REGISTRATION Registration={

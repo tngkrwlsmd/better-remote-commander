@@ -92,6 +92,10 @@ fail closed rather than being treated as ordinary access. The fixture compiles a
 immutable plan and exercises independent rights and the BRC dispatcher.
 It never runs on user devices. This test intentionally does not claim
 complete object/alias resolution, paging, policy change, or production signing.
+The fixture also checks actual set-information requests for rename, link,
+delete and selected metadata operations, including destination rights and
+protected descendants. Unsupported information classes, name tunneling and
+concurrent namespace changes remain outside its certified coverage.
 A trusted
 launcher, protected callback lifetime, async/paging attribution and a race-safe
 pre-create resolver still need to be integrated.
