@@ -93,28 +93,35 @@ done:
  (void)__sync_val_compare_and_swap(&ws->busy,1ull,0ull);
  return rc;
 }
-/* Same-filesystem ancestry. Exact file IDs cover ordinary hard-link aliases.
- * Cross-mount ancestry, alias indexing and namespace mutations need further work. */
+/* bpf_loop bounds verifier exploration independently of the directory depth.
+ * Stop early at the root or an unresolved dentry. No unbounded traversal. */
+struct ancestry_context {u64 gen;struct dentry *d;u32 result;int missing_ok,complete,failed;};
+static long (*bounded_loop)(u32,void *,void *,u64)=(void *)181;
+static __attribute__((noinline)) long ancestry_step(u32 i,void *opaque){
+ struct ancestry_context *c=opaque;
+ struct dentry *d=c->d,*parent=0;struct inode *inode=0;u32 flags=0,by_name=0;
+ if(!d||GET(inode,d,d_inode)||GET(parent,d,d_parent)||!parent||name_flags(c->gen,d,parent,&by_name))goto invalid;
+ if(i==0)c->result|=by_name;else if(by_name&FOLDER)c->result|=by_name&15;
+ if(!inode){if(i!=0||!c->missing_ok)goto invalid;}
+ else{
+  if(object_flags(c->gen,inode,&flags))goto invalid;
+  if(i==0)c->result|=flags;else if(flags&FOLDER)c->result|=flags&15;
+ }
+ if(parent==d){c->complete=1;return 1;}
+ c->d=parent;return 0;
+invalid:c->failed=1;return 1;
+}
+static __attribute__((noinline)) int effective_flags(u64 gen,struct dentry *d,int missing_ok){
+ struct ancestry_context c={.gen=gen,.d=d,.missing_ok=missing_ok};
+ long rc=bounded_loop(64,ancestry_step,&c,0);
+ return rc<0||c.failed||!c.complete?-EACCES:(int)c.result;
+}
+/* Shared bounded path classification for both enforcement and tracking. */
 static AI int check(u64 scope,struct dentry *d,u32 bits,int mutation,int missing_ok){
  if(!scope||!bits)return 0;
  if(scope==~0ull)return -EACCES;
- for(int i=0;i<64;i++){
-  struct inode *inode=0;struct dentry *parent=0;u32 flags=0;
-  if(!d||GET(inode,d,d_inode)||GET(parent,d,d_parent)||!parent)return -EACCES;
-  u32 by_name=0;
-  if(name_flags(scope,d,parent,&by_name))return -EACCES;
-  if((i==0||(by_name&FOLDER))&&(by_name&bits))return -EACCES;
-  if(i==0&&mutation&&(by_name&ANCESTOR))return -EACCES;
-  if(!inode){if(i!=0||!missing_ok)return -EACCES;}
-  else {
-   if(object_flags(scope,inode,&flags))return -EACCES;
-   if((i==0||(flags&FOLDER))&&(flags&bits))return -EACCES;
-   if(i==0&&mutation&&(flags&ANCESTOR))return -EACCES;
-  }
-  if(parent==d)return 0;
-  d=parent;
- }
- return -EACCES;
+ int flags=effective_flags(scope,d,missing_ok);
+ return flags<0||((u32)flags&bits)||(mutation&&((u32)flags&ANCESTOR))?-EACCES:0;
 }
 /* Record the decisions actually made by this engine, not syscall names.
  * Unscoped owner requests never enter the audit stream. Loss is monotonic
@@ -141,29 +148,6 @@ static AI int checked(u64 scope,struct dentry *d,u32 bits,int mutation,int missi
  * ordinary owner operation. Directory moves or uncertain classification
  * suspend the affected generation instead of guessing descendant aliases.
  * Static rules stay immutable; reserved keys are kernel-maintained state. */
-/* bpf_loop bounds verifier exploration independently of the directory depth.
- * Stop early at the root or an unresolved dentry. No unbounded traversal. */
-struct ancestry_context {u64 gen;struct dentry *d;u32 result;int missing_ok,complete,failed;};
-static long (*bounded_loop)(u32,void *,void *,u64)=(void *)181;
-static __attribute__((noinline)) long ancestry_step(u32 i,void *opaque){
- struct ancestry_context *c=opaque;
- struct dentry *d=c->d,*parent=0;struct inode *inode=0;u32 flags=0,by_name=0;
- if(!d||GET(inode,d,d_inode)||GET(parent,d,d_parent)||!parent||name_flags(c->gen,d,parent,&by_name))goto invalid;
- if(i==0)c->result|=by_name;else if(by_name&FOLDER)c->result|=by_name&15;
- if(!inode){if(i!=0||!c->missing_ok)goto invalid;}
- else{
-  if(object_flags(c->gen,inode,&flags))goto invalid;
-  if(i==0)c->result|=flags;else if(flags&FOLDER)c->result|=flags&15;
- }
- if(parent==d){c->complete=1;return 1;}
- c->d=parent;return 0;
-invalid:c->failed=1;return 1;
-}
-static __attribute__((noinline)) int effective_flags(u64 gen,struct dentry *d,int missing_ok){
- struct ancestry_context c={.gen=gen,.d=d,.missing_ok=missing_ok};
- long rc=bounded_loop(64,ancestry_step,&c,0);
- return rc<0||c.failed||!c.complete?-EACCES:(int)c.result;
-}
 struct move_context {struct dentry *source,*target;};
 static __attribute__((noinline)) long track_one(void *map,u64 *scope,u64 *generation,struct move_context *ctx){
  (void)map;(void)scope;
