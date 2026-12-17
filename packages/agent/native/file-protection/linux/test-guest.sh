@@ -12,7 +12,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
 root=$scratch/root
 mkdir -p "$root"
-clang -target bpf -O2 -g -Wall -Werror -c "$here/protection.bpf.c" -o "$root/protection.bpf.o"
+clang -target bpf -mcpu=v3 -O2 -g -Wall -Werror -c "$here/protection.bpf.c" -o "$root/protection.bpf.o"
 cc -O2 -Wall -Wextra -Werror "$here/guest-test.c" "$libbpf" -lelf -lz -o "$root/init"
 cc -O2 -Wall -Wextra -Werror "$here/controller-cli.c" "$libbpf" -lelf -lz -o "$root/brc-controller"
 cc -O2 -Wall -Wextra -Werror "$here/protection-broker.c" -o "$root/brc-broker"

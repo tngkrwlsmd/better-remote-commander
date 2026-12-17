@@ -100,7 +100,8 @@ static int controller_keys(int fd,size_t size,uint64_t id,int remove,uint32_t *c
      errno=ESTALE;goto done;
     }
    }
-   if(remove)memcpy(keys+n*size,cursor,size);n++;
+   if(remove)memcpy(keys+n*size,cursor,size);
+   n++;
   }
  }
  if(remove)for(uint32_t i=0;i<n;i++){
