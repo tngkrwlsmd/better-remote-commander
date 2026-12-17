@@ -46,12 +46,12 @@ extern struct ring_buffer *ring_buffer__new(int,int (*)(void *,void *,size_t),vo
 extern int ring_buffer__consume(struct ring_buffer *);
 extern void ring_buffer__free(struct ring_buffer *);
 struct audit_event {uint64_t generation,ino;uint32_t dev,rights,verdict,level;};
-struct audit_probe {uint64_t generation,ino;unsigned seen,matched,bad;};
+struct audit_probe {uint64_t generation,ino;unsigned seen,matched,bad;struct audit_event recent[100];};
 static int audit_sample(void *ctx,void *data,size_t size){
  struct audit_probe *p=ctx;struct audit_event e;
  if(size!=sizeof(e)){p->bad++;return 0;}
- memcpy(&e,data,sizeof(e));p->seen++;
- if(e.generation!=p->generation||e.verdict<1||e.verdict>3||e.level!=(e.verdict==1?4:e.verdict==2?3:5)||e.rights>15)p->bad++;
+ memcpy(&e,data,sizeof(e));p->recent[p->seen%100]=e;p->seen++;
+ if((e.generation!=p->generation&&!(e.generation==UINT64_MAX&&e.verdict==2))||e.verdict<1||e.verdict>3||e.level!=(e.verdict==1?4:e.verdict==2?3:5)||e.rights>15)p->bad++;
  if(e.ino==p->ino&&(e.rights&1)&&e.verdict==1&&e.level==4)p->matched++;
  return 0;
 }
@@ -132,6 +132,43 @@ static int run_external(const char *program,const char *arg1,const char *arg2){
  if(!p){execl(program,program,arg1,arg2,NULL);_exit(99);}
  int status;if(waitpid(p,&status,0)<0)die("wait external");
  return WIFEXITED(status)&&WEXITSTATUS(status)==0?0:-1;
+}
+/* A deliberately saturated ring must not relax protection. No host access:
+ * this process is gated into the disposable guest's synthetic cgroup. */
+static void audit_worker(int dir,int loops,int unverified){
+ int gate[2];if(pipe(gate))die("audit gate");
+ pid_t p=fork();if(p<0)die("audit fork");
+ if(!p){
+  close(gate[1]);char x;if(read(gate[0],&x,1)!=1)_exit(90);
+  close(gate[0]);drop_worker_privileges();
+  for(int i=0;i<loops;i++)if(rd("/fixture/private/a")==0||errno!=EACCES)_exit(91);
+  if(!unverified&&rd("/fixture/public/a"))_exit(92);
+  _exit(0);
+ }
+ close(gate[0]);if(scope_admit(dir,p))die("audit admit");
+ if(write(gate[1],"1",1)!=1)die("audit release");
+ close(gate[1]);int status;if(waitpid(p,&status,0)<0||!WIFEXITED(status)||WEXITSTATUS(status))die("audit worker failed");
+}
+static void audit_snapshot(const uint64_t *counts,const struct audit_probe *probe){
+ make_dir("/data");make_dir("/data/file-access-audit");
+ if(chmod("/data/file-access-audit",0700))die("audit directory");
+ const char *tmp="/data/file-access-audit/status.new";
+ int fd=open(tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+ if(fd<0)die("audit snapshot open");
+ FILE *f=fdopen(fd,"w");if(!f)die("audit snapshot stream");
+ fprintf(f,"{\"schema\":1,\"mode\":\"fixture\",\"time\":%lld,\"counts\":[",(long long)time(NULL));
+ for(unsigned i=1;i<=5;i++)fprintf(f,"%s%llu",i==1?"":",",(unsigned long long)counts[i]);
+ fprintf(f,"],\"received\":%u,\"lost\":%llu,\"records\":[",probe->seen,(unsigned long long)counts[6]);
+ unsigned start=probe->seen>100?probe->seen-100:0;
+ for(unsigned i=start;i<probe->seen;i++){
+  const struct audit_event *e=&probe->recent[i%100];
+  fprintf(f,"%s{\"generation\":\"%llu\",\"ino\":\"%llu\",\"dev\":%u,\"rights\":%u,\"verdict\":%u,\"level\":%u}",i==start?"":",",
+  (unsigned long long)e->generation,(unsigned long long)e->ino,e->dev,e->rights,e->verdict,e->level);
+ }
+ fputs("]}\n",f);
+ if(fflush(f)||ferror(f)||fsync(fd)||fclose(f)||rename(tmp,"/data/file-access-audit/status.json"))die("audit snapshot publish");
+ int dir=open("/data/file-access-audit",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+ if(dir<0||fsync(dir)||close(dir))die("audit snapshot sync");
 }
 static int worker(void){
  setenv("PATH","/bin:/usr/bin",1);setenv("HOME","/fixture/public",1);setenv("LC_ALL","C",1);
@@ -578,7 +615,6 @@ static int guest(void){
  struct ring_buffer *rb=ring_buffer__new(ae,audit_sample,&probe,NULL);
  if(!rb||libbpf_get_error(rb))die("audit ring");
  if(ring_buffer__consume(rb)<0||!probe.seen||!probe.matched||probe.bad)die("audit event contract");
- ring_buffer__free(rb);
  if(rd("/fixture/private/a"))die("owner baseline audit read");
  for(uint32_t i=0;i<7;i++){uint64_t v;if(bpf_map_lookup_elem(ac,&i,&v)||v!=counts[i])die("unscoped owner must not enter scoped audit");}
  printf("BRC_KERNEL_AUDIT_PASS levels=%llu,%llu,%llu,%llu,%llu events=%u lost=%llu\n",
@@ -587,6 +623,20 @@ static int guest(void){
 
  int scope_dir=open("/sys/fs/cgroup/brc-fixture",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
  if(scope_dir<0)die("scope directory");
+ uint64_t before_loss=counts[6];
+ audit_worker(scope_dir,3000,0);
+ if(ring_buffer__consume(rb)<0||probe.bad)die("overflow audit ring");
+ uint64_t invalid_generation=0;
+ if(bpf_map_update_elem(scopes,&scope,&invalid_generation,2))die("fixture unverified scope");
+ audit_worker(scope_dir,1,1);
+ if(bpf_map_update_elem(scopes,&scope,&scope,2))die("restore fixture scope");
+ if(ring_buffer__consume(rb)<0||probe.bad)die("unverified audit ring");
+ ring_buffer__free(rb);
+ for(uint32_t i=0;i<7;i++)if(bpf_map_lookup_elem(ac,&i,&counts[i]))die("audit reread");
+ if(!counts[3]||counts[6]<=before_loss||counts[3]+counts[4]+counts[5]!=probe.seen+counts[6])die("audit loss accounting");
+ audit_snapshot(counts,&probe);
+ printf("BRC_KERNEL_AUDIT_LOSS_PASS received=%u lost=%llu unverified=%llu\n",probe.seen,(unsigned long long)counts[6],(unsigned long long)counts[3]);
+ if(access("/brc-audit-web-test.mjs",F_OK)==0&&run_external("/usr/bin/node","/brc-audit-web-test.mjs",NULL))die("actual kernel audit web");
  lifecycle_tests(rules,scope,scope_dir);
  generation_tests(scopes,rules,names);
  controller_tests(scopes,rules,names);

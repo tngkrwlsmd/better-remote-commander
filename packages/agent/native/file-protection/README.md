@@ -155,3 +155,5 @@ when known, rights and decision. No command, filename or file content is
 collected. Ring overflow is counted and cannot change enforcement. The guest
 tests the counters, real denied object identity and absence of unscoped owner
 records. A persistent production consumer and UI are not implemented.
+
+The guest additionally tests ring saturation and an unverified scope, accounts for lost decisions without relaxing enforcement, writes one bounded atomic snapshot from actual kernel records, and opens the authenticated administrator page to verify display. The snapshot is explicitly marked as a fixture; no production collector or active-protection status is inferred from it.

@@ -49,6 +49,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  cp "$here/agent-test.mjs" "$root/brc-test.mjs"
  cp "$here/policy-plan.mjs" "$root/brc-policy-plan.mjs"
  cp "$here/policy-compiler.mjs" "$root/brc-policy-compiler.mjs"
+ cp "$here/audit-web-test.mjs" "$root/brc-audit-web-test.mjs"
  mem=4096
 fi
 (cd "$root" && find . -print0 | cpio --null -o -H newc --quiet | gzip -1 > "$scratch/initramfs.gz")
@@ -72,7 +73,9 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_GENERATION_PLANS_COMPILED' "$scratch/guest.log"
  grep -q 'BRC_ATOMIC_GENERATION_REPLACEMENT_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_SERIALIZED_CONTROLLER_CRASH_RECOVERY_COMPLETE' "$scratch/guest.log"
+ grep -q 'BRC_ACTUAL_KERNEL_AUDIT_WEB_PASS' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_AGENT_PASS 13' "$scratch/guest.log"
 fi
+grep -q 'BRC_KERNEL_AUDIT_LOSS_PASS' "$scratch/guest.log"
 grep -q 'BRC_KERNEL_AUDIT_PASS' "$scratch/guest.log"
 grep -q 'BRC_GUEST_EXIT 0' "$scratch/guest.log"

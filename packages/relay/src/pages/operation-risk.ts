@@ -1,3 +1,4 @@
+import {fileAuditPanel} from './file-access-audit.js';
 import {esc,layout} from './html.js';
 import {formatKst} from './time.js';
 import {constants,openSync,closeSync,fstatSync,readSync} from 'node:fs';
@@ -39,6 +40,7 @@ function hostPanel(s:Snapshot|null,now:number){
 }
 export function operationRiskPage(observer:OperationObserver,snapshot=readObservation()):string {
  let body='<div class="section-head"><h1>작업 위험 감시</h1><a class="btn secondary security-back" href="/auth/security">← 보안 관리로 돌아가기</a></div><section class="panel"><strong>관찰 모드 · 실행 제한 없음</strong><p>정책 버전 '+POLICY_VERSION+' · 최대 7일 / 10,000건 보존. 명령 원문, 파일 내용, 결과 본문은 추가 저장하지 않습니다.</p><p>추정 위험도이며, 실제 피해를 입증하지 않습니다. L4~L5는 모의 차단 후보입니다.</p><p>Relay 수집: '+(observer.initialized?'정상':'실패')+' · 수집 오류 '+esc(observer.errors)+'건</p></section>';
+ body+=fileAuditPanel();
  try{
   const totals=new Map(observer.counts().map(r=>[Number(r.level),Number(r.n)]));
   body+='<section class="panel"><h2>위험도별 설명 및 최근 7일 기록</h2><div class="grid">'+grades.map(([level,title,description],i)=>'<div class="panel risk-grade risk-'+i+'"><strong>'+level+' · '+title+'</strong><p class="risk-count">'+(i===0?'미수집':esc(totals.get(i)??0)+'건')+'</p><p>'+description+'</p></div>').join('')+'</div><p>L1은 정책 버전 2부터 수집합니다. 이전 기록의 등급은 당시 정책을 따릅니다.</p></section>';
