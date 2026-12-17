@@ -33,7 +33,9 @@ struct file {struct path f_path;u32 f_mode;} CORE;
 struct vm_area_struct {struct file *vm_file;unsigned long vm_flags;} CORE;
 struct object_key {u64 scope;u32 dev;u32 reserved;u64 ino;};
 struct {UINT(type,1);UINT(max_entries,32);TYPE(key,u64);TYPE(value,u64);} scopes SEC(".maps");
-struct {UINT(type,1);UINT(max_entries,8192);TYPE(key,struct object_key);TYPE(value,u32);} rules SEC(".maps");
+/* Reserve room for two complete bounded inode generations. Lazy allocation
+ * avoids reserving a large per-entry pool for small policies. */
+struct {UINT(type,1);UINT(max_entries,262144);UINT(map_flags,1);TYPE(key,struct object_key);TYPE(value,u32);} rules SEC(".maps");
 struct name_key {struct object_key parent;char name[256];};
 struct {UINT(type,1);UINT(max_entries,8192);TYPE(key,struct name_key);TYPE(value,u32);} names SEC(".maps");
 /* Fixed counters cannot fill. Ring records are bounded and contain only

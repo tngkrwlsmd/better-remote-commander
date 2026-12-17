@@ -56,6 +56,7 @@ static int worker_launch(struct brc_controller *c,uint64_t generation,const stru
  int t=fcntl(status[1],F_DUPFD_CLOEXEC,5);
  if(t<0)goto failed;
  close(status[1]);status[1]=t;
+ pid_t supervisor=getpid();
  p=fork();if(p<0)goto failed;
  if(!p){
   close(gate[1]);close(status[0]);
@@ -67,6 +68,8 @@ static int worker_launch(struct brc_controller *c,uint64_t generation,const stru
   if(read(3,&signal,1)!=1||signal!='1'){err=ECANCELED;goto report;}
   close(3);
   if(worker_drop_identity(s->uid,s->gid)||chdir(s->cwd)){err=errno;goto report;}
+  if(prctl(PR_SET_PDEATHSIG,SIGKILL)){err=errno;goto report;}
+  if(getppid()!=supervisor){err=ECANCELED;goto report;}
   execve(s->executable,s->argv,s->env);err=errno;
 report:
   if(write(4,&err,sizeof(err))!=(ssize_t)sizeof(err))_exit(125);

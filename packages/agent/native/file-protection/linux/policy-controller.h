@@ -57,8 +57,8 @@ static int controller_read(struct brc_controller *c,struct brc_intent *s){
  if(n!=(ssize_t)sizeof(*s))return controller_error(n<0?e:EIO);
  if(s->magic!=BRC_INTENT_MAGIC||s->scope!=c->scope||s->active==UINT64_MAX||s->next==UINT64_MAX||
     (s->next&&s->active==s->next)||(!s->active&&(s->active_i||s->active_n))||
-    (!s->next&&(s->next_i||s->next_n))||s->active_i>BRC_GENERATION_LIMIT||s->active_n>BRC_GENERATION_LIMIT||
-    s->next_i>BRC_GENERATION_LIMIT||s->next_n>BRC_GENERATION_LIMIT)return controller_error(EINVAL);
+    (!s->next&&(s->next_i||s->next_n))||s->active_i>BRC_PLAN_INODE_LIMIT||s->active_n>BRC_NAME_LIMIT||
+    s->next_i>BRC_PLAN_INODE_LIMIT||s->next_n>BRC_NAME_LIMIT)return controller_error(EINVAL);
  return 0;
 }
 /* A complete state record is written and synced before rename; sync the
@@ -77,18 +77,19 @@ static int controller_write(struct brc_controller *c,const struct brc_intent *s)
 /* Collect before deletion to avoid hash-map iterator restart after deletion.
  * Bounded by the native map capacity. Keys are generation-prefixed. */
 static int controller_keys(int fd,size_t size,uint64_t id,int remove,uint32_t *count){
- unsigned char *keys=calloc(BRC_GENERATION_LIMIT,size),*cursor=calloc(2,size);
- if(!keys||!cursor){free(keys);free(cursor);return controller_error(ENOMEM);}
+ uint32_t limit=size==sizeof(struct object_key)?BRC_INODE_MAP_LIMIT:BRC_NAME_LIMIT;
+ unsigned char *keys=remove?calloc(limit,size):NULL,*cursor=calloc(2,size);
+ if((remove&&!keys)||!cursor){free(keys);free(cursor);return controller_error(ENOMEM);}
  uint32_t n=0,total=0;int result=-1,have=0;
  for(;;){
   if(bpf_map_get_next_key(fd,have?cursor:NULL,cursor+size)){
    if(errno==ENOENT)break;
    goto done;
   }
-  if(++total>BRC_GENERATION_LIMIT){errno=EOVERFLOW;goto done;}
+  if(++total>limit){errno=EOVERFLOW;goto done;}
   memcpy(cursor,cursor+size,size);have=1;
   uint64_t gen;memcpy(&gen,cursor,sizeof(gen));
-  if(gen==id){memcpy(keys+n*size,cursor,size);n++;}
+  if(gen==id){if(remove)memcpy(keys+n*size,cursor,size);n++;}
  }
  if(remove)for(uint32_t i=0;i<n;i++){
   if(bpf_map_delete_elem(fd,keys+i*size)&&errno!=ENOENT)goto done;
@@ -141,13 +142,23 @@ static int controller_manifest_write(struct brc_controller *c,struct brc_generat
  for(unsigned i=1;i<p->nn;i++)if(!controller_name_order(&p->names[i-1],&p->names[i]))return controller_error(EEXIST);
  int fd=openat(c->dir,name,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
  if(fd<0)return -1;
- uint64_t id=p->id;
- uint32_t sizes[2]={p->ni,p->nn};
- int rc=controller_full_io(fd,&id,sizeof(id),1)||controller_full_io(fd,sizes,sizeof(sizes),1);
- for(unsigned i=0;!rc&&i<p->ni;i++)
-  rc=controller_full_io(fd,&p->inodes[i].key,sizeof(p->inodes[i].key),1)||controller_full_io(fd,&p->inodes[i].mask,sizeof(uint32_t),1);
- for(unsigned i=0;!rc&&i<p->nn;i++)
-  rc=controller_full_io(fd,&p->names[i].key,sizeof(p->names[i].key),1)||controller_full_io(fd,&p->names[i].mask,sizeof(uint32_t),1);
+ uint64_t id=p->id;uint32_t sizes[2]={p->ni,p->nn};
+ size_t len=sizeof(id)+sizeof(sizes)+(sizeof(struct object_key)+sizeof(uint32_t))*(size_t)p->ni+
+            (sizeof(struct name_key)+sizeof(uint32_t))*(size_t)p->nn;
+ unsigned char *data=malloc(len);
+ if(!data){close(fd);return controller_error(ENOMEM);}
+ unsigned char *cursor=data;
+ memcpy(cursor,&id,sizeof(id));cursor+=sizeof(id);
+ memcpy(cursor,sizes,sizeof(sizes));cursor+=sizeof(sizes);
+ for(unsigned i=0;i<p->ni;i++){
+  memcpy(cursor,&p->inodes[i].key,sizeof(p->inodes[i].key));cursor+=sizeof(p->inodes[i].key);
+  memcpy(cursor,&p->inodes[i].mask,sizeof(uint32_t));cursor+=sizeof(uint32_t);
+ }
+ for(unsigned i=0;i<p->nn;i++){
+  memcpy(cursor,&p->names[i].key,sizeof(p->names[i].key));cursor+=sizeof(p->names[i].key);
+  memcpy(cursor,&p->names[i].mask,sizeof(uint32_t));cursor+=sizeof(uint32_t);
+ }
+ int rc=controller_full_io(fd,data,len,1);free(data);
  if(!rc)rc=fsync(fd);
  int e=errno;
  if(close(fd)&&!rc)return -1;
@@ -155,6 +166,7 @@ static int controller_manifest_write(struct brc_controller *c,struct brc_generat
  return fsync(c->dir);
 }
 static int controller_verify_manifest(struct brc_controller *c,uint64_t id,uint32_t ni,uint32_t nn){
+ if(ni>BRC_PLAN_INODE_LIMIT||nn>BRC_NAME_LIMIT)return controller_error(EINVAL);
  if(controller_verify(c,id,ni,nn))return -1;
  if(!id)return 0;
  char name[40];if(controller_manifest_name(id,name))return -1;
@@ -163,31 +175,40 @@ static int controller_verify_manifest(struct brc_controller *c,uint64_t id,uint3
  struct stat st;uint64_t recorded=0;uint32_t sizes[2]={0};
  size_t len=sizeof(recorded)+sizeof(sizes)+(sizeof(struct object_key)+sizeof(uint32_t))*(size_t)ni+
             (sizeof(struct name_key)+sizeof(uint32_t))*(size_t)nn;
- if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=0||st.st_nlink!=1||(st.st_mode&077)!=0||st.st_size!=(off_t)len||
-    controller_full_io(fd,&recorded,sizeof(recorded),0)||controller_full_io(fd,sizes,sizeof(sizes),0)||
-    recorded!=id||sizes[0]!=ni||sizes[1]!=nn){close(fd);return controller_error(ESTALE);}
+ if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=0||st.st_nlink!=1||(st.st_mode&077)!=0||st.st_size!=(off_t)len){
+  close(fd);return controller_error(ESTALE);
+ }
+ unsigned char *data=malloc(len);
+ if(!data){close(fd);return controller_error(ENOMEM);}
+ int rc=controller_full_io(fd,data,len,0);int e=errno;
+ if(close(fd)&&!rc){free(data);return -1;}
+ if(rc){free(data);return controller_error(e);}
+ const unsigned char *cursor=data;
+ memcpy(&recorded,cursor,sizeof(recorded));cursor+=sizeof(recorded);
+ memcpy(sizes,cursor,sizeof(sizes));cursor+=sizeof(sizes);
+ if(recorded!=id||sizes[0]!=ni||sizes[1]!=nn)goto invalid;
  struct object_key prev_i={0};
  struct name_key prev_n={0};
  for(uint32_t i=0;i<ni;i++){
   struct object_key k;uint32_t expected,actual;
-  if(controller_full_io(fd,&k,sizeof(k),0)||controller_full_io(fd,&expected,sizeof(expected),0)||
-     k.scope!=id||k.reserved||!k.ino||!expected||expected>63||
-     (i&&memcmp(&prev_i,&k,sizeof(k))>=0)||bpf_map_lookup_elem(c->rules,&k,&actual)||actual!=expected){
-   close(fd);return controller_error(ESTALE);
-  }
+  memcpy(&k,cursor,sizeof(k));cursor+=sizeof(k);
+  memcpy(&expected,cursor,sizeof(expected));cursor+=sizeof(expected);
+  if(k.scope!=id||k.reserved||!k.ino||!expected||expected>63||
+     (i&&memcmp(&prev_i,&k,sizeof(k))>=0)||bpf_map_lookup_elem(c->rules,&k,&actual)||actual!=expected)goto invalid;
   prev_i=k;
  }
  for(uint32_t i=0;i<nn;i++){
   struct name_key k;uint32_t expected,actual;
-  if(controller_full_io(fd,&k,sizeof(k),0)||controller_full_io(fd,&expected,sizeof(expected),0)||
-     k.parent.scope!=id||k.parent.reserved||!k.parent.ino||!k.name[0]||!memchr(k.name,0,sizeof(k.name))||
+  memcpy(&k,cursor,sizeof(k));cursor+=sizeof(k);
+  memcpy(&expected,cursor,sizeof(expected));cursor+=sizeof(expected);
+  if(k.parent.scope!=id||k.parent.reserved||!k.parent.ino||!k.name[0]||!memchr(k.name,0,sizeof(k.name))||
      !expected||expected>31||(i&&memcmp(&prev_n,&k,sizeof(k))>=0)||
-     bpf_map_lookup_elem(c->names,&k,&actual)||actual!=expected){
-   close(fd);return controller_error(ESTALE);
-  }
+     bpf_map_lookup_elem(c->names,&k,&actual)||actual!=expected)goto invalid;
   prev_n=k;
  }
- return close(fd);
+ free(data);return 0;
+invalid:
+ free(data);return controller_error(ESTALE);
 }
 static int controller_manifest_remove(struct brc_controller *c,uint64_t id){
  if(!id)return 0;
