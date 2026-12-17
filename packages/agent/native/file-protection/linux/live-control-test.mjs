@@ -198,8 +198,8 @@ sys.exit(0 if ok else 1)`;
   const r=await channel.call('run_command',{cwd:work,program:'/usr/bin/python3',argv:['-c',io,bulk,mode],timeout_ms:60000});
   assert.equal(r.structuredContent?.exitCode,0,JSON.stringify(r).slice(0,2000));
   const output=r.content.filter(c=>c.type==='text').map(c=>c.text).join('\n');
-  const line=output.split('\n').find(l=>l.startsWith('BRC_BULK_IO'));
-  assert.ok(line);console.log(line);
+  const line=output.match(/\bBRC_BULK_IO (allow|deny) workers=8 operations=16000 elapsed_ns=\d+/);
+  assert.ok(line&&line[1]===mode,JSON.stringify(r).slice(-3000));console.log(line[0]);
  }
  await ioTest('allow');
  const initial=await policy.admin({action:'add',kind:'folder',path:bulk,rights:{read:false,write:true,create:true,delete:true}});
