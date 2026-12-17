@@ -19,6 +19,6 @@ test "$(git -C "$work/libbpf" rev-parse HEAD)" = 3b4f0ef5a6fa247ce1958d909c0e85e
 make -C "$work/libbpf/src" -j2 BUILD_STATIC_ONLY=1 OBJDIR="$work/lib"
 make -C "$work/libbpf/src" install_headers DESTDIR="$work/headers"
 src=$1;shift
-clang -target bpf -mcpu=v3 -O2 -g -Wall -Werror -c "$src/../linux/protection.bpf.c" -o "$work/protection.bpf.o"
+clang -target bpf -O2 -g -Wall -Werror -c "$src/../linux/protection.bpf.c" -o "$work/protection.bpf.o"
 cc -O2 -Wall -Wextra -Werror -I"$work/headers/usr/include" "$src/shared-kernel-test.c" "$work/lib/libbpf.a" -lelf -lz -o "$work/test"
 "$work/test" "$work/protection.bpf.o" "$@"

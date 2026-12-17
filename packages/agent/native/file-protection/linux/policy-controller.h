@@ -95,7 +95,7 @@ static int controller_keys(int fd,size_t size,uint64_t id,int remove,uint32_t *c
     if(k.reserved){
      uint32_t mask=0;
      if(bpf_map_lookup_elem(fd,&k,&mask))goto done;
-     if(k.reserved==1&&k.ino&&mask&&!(mask&~11u))continue;
+     if(k.ino&&(k.reserved==0x101u||k.reserved==0x102u||k.reserved==0x108u)&&mask==(k.reserved&15u))continue;
      if(k.reserved==2&&!k.ino&&!k.dev&&mask<=1)continue;
      errno=ESTALE;goto done;
     }

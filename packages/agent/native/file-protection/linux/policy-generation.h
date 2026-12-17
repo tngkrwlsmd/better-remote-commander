@@ -29,8 +29,8 @@ struct brc_generation {
  struct brc_plan_name *names;
  unsigned ni,nn,inserted_i,inserted_n,seeded;
 };
-/* reserved=0 is the exact compiled manifest; reserved=1 is an observed
- * sticky file identity; reserved=2 is the preallocated generation health
+/* reserved=0 is the exact compiled manifest; reserved=0x100|right is
+ * an observed sticky file identity/right; reserved=2 is the preallocated generation health
  * word. The worker fails closed when that word is missing or nonzero. */
 static inline struct object_key generation_health_key(uint64_t id){
  return (struct object_key){.scope=id,.reserved=2};

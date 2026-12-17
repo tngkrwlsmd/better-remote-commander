@@ -41,7 +41,7 @@ done:{int e=errno;if(fd>=0)close(fd);errno=e;return rc;}
 }
 static int access_sample(void *opaque,void *data,size_t size){
  struct access_collector *c=opaque;struct brc_access_event e;
- if(size!=sizeof(e))return -EINVAL;
+ if(size!=sizeof(e)||c->count>=sizeof(c->batch)/sizeof(c->batch[0]))return -EINVAL;
  memcpy(&e,data,sizeof(e));
  if(!e.generation||!e.scope||!e.operation||e.operation>BRC_AUDIT_MPROTECT||
     !e.bits||e.bits>15||(e.decision!=0&&e.decision!=-EACCES))return -EINVAL;
@@ -55,6 +55,7 @@ static int access_collect(struct access_collector *c){
  uint32_t key=0;uint64_t lost=0;
  if(bpf_map_lookup_elem(c->losses,&key,&lost))return -1;
  if(lost!=c->lost){
+  if(c->count>=sizeof(c->batch)/sizeof(c->batch[0]))return audit_error(EIO);
   // Operation 0 records the cumulative kernel loss count in the ino field.
   struct timespec ts;if(clock_gettime(CLOCK_MONOTONIC,&ts))return -1;
   c->batch[c->count++]=(struct brc_access_event){.time_ns=(uint64_t)ts.tv_sec*1000000000ull+ts.tv_nsec,.ino=lost};

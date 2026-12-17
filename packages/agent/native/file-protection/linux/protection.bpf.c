@@ -65,7 +65,11 @@ static AI int object_flags(u64 scope,struct inode *inode,u32 *flags){
  if(!inode||GET(sb,inode,i_sb)||!sb||GET(key.dev,sb,s_dev)||GET(ino,inode,i_ino))return -EACCES;
  key.ino=ino;
  u32 *v=lookup(&rules,&key);*flags=v?*v:0;
- key.reserved=1;v=lookup(&rules,&key);if(v)*flags|=*v;
+ // Independent sticky keys make concurrent rights additions monotonic
+ // without relying on optional 32-bit BPF atomic instructions.
+ key.reserved=0x100|R;v=lookup(&rules,&key);if(v)*flags|=R;
+ key.reserved=0x100|W;v=lookup(&rules,&key);if(v)*flags|=W;
+ key.reserved=0x100|D;v=lookup(&rules,&key);if(v)*flags|=D;
  return 0;
 }
 static __attribute__((noinline)) int name_flags(u64 scope,struct dentry *d,struct dentry *parent,u32 *flags){
@@ -161,18 +165,18 @@ static __attribute__((noinline)) long track_one(void *map,u64 *scope,u64 *genera
  u32 *static_rule=lookup(&rules,&key);
  if(static_rule)mask&=~*static_rule;
  if(!mask)return 0;
- key.reserved=1;
- u32 *sticky=lookup(&rules,&key);
- if(!sticky){
-  if(!update(&rules,&key,&mask,1))return 0;
-  sticky=lookup(&rules,&key);
-  if(!sticky)goto uncertain;
+ #pragma clang loop unroll(full)
+ for(u32 bit=1;bit<=8;bit<<=1){
+  if(!(mask&bit))continue;
+  key.reserved=0x100|bit;
+  if(!lookup(&rules,&key)&&update(&rules,&key,&bit,1)&&!lookup(&rules,&key))goto uncertain;
  }
- __sync_fetch_and_or(sticky,mask);
  return 0;
-uncertain:
- __sync_fetch_and_or(valid,1u);
+uncertain:{
+ // All writers store the same value; no lost read-modify-write updates.
+ u32 failed=1;(void)update(&rules,&health,&failed,2);
  return 0;
+ }
 }
 static AI void track_move(struct dentry *source,struct dentry *target){
  struct move_context ctx={.source=source,.target=target};
