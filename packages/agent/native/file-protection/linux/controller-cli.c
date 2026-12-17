@@ -30,16 +30,16 @@ static int pin_get(const char *root,const char *name){
  if(n<0||(size_t)n>=sizeof(p))return controller_error(ENAMETOOLONG);
  return bpf_obj_get(p);
 }
-static int map_check(int fd,const char *name,uint32_t key,uint32_t value,uint32_t capacity,uint32_t *id){
+static int map_check(int fd,const char *name,uint32_t type,uint32_t key,uint32_t value,uint32_t capacity,uint32_t *id){
  struct bpf_map_info info={0};uint32_t len=sizeof(info);
  if(fd<0||bpf_obj_get_info_by_fd(fd,&info,&len))return -1;
- if(info.type!=BPF_MAP_TYPE_HASH||info.key_size!=key||info.value_size!=value||
+ if(info.type!=type||info.key_size!=key||info.value_size!=value||
     info.max_entries!=capacity||strncmp(info.name,name,sizeof(info.name))||!info.id)return controller_error(ESTALE);
  *id=info.id;return 0;
 }
 /* A missing link or a link attached to unrelated programs/maps is not healthy.
  * Root-only provisioning of the pinned program image is still a prerequisite. */
-static int links_check(const char *pins,const uint32_t ids[3]){
+static int links_check(const char *pins,const uint32_t ids[5]){
  const char *names[]={"brc_file_open","brc_file_permission","brc_file_truncate","brc_inode_create","brc_inode_mkdir",
   "brc_inode_mknod","brc_inode_symlink","brc_inode_unlink","brc_inode_rmdir","brc_inode_rename",
   "brc_inode_link","brc_inode_setattr","brc_mmap_file","brc_file_mprotect"};
@@ -57,14 +57,14 @@ static int links_check(const char *pins,const uint32_t ids[3]){
   pi.nr_map_ids=16;pi.map_ids=(uint64_t)(uintptr_t)map_ids;len=sizeof(pi);
   rc=bpf_obj_get_info_by_fd(prog,&pi,&len);e=errno;close(prog);
   if(rc)return controller_error(e);
-  if(pi.type!=BPF_PROG_TYPE_LSM||pi.nr_map_ids!=3)return controller_error(ESTALE);
+  if(pi.type!=BPF_PROG_TYPE_LSM||pi.nr_map_ids!=5)return controller_error(ESTALE);
   unsigned found=0;
   for(unsigned j=0;j<sizeof(names)/sizeof(*names);j++)
    if(!strncmp(pi.name,names[j],BPF_OBJ_NAME_LEN-1))found|=1u<<j;
   if(!found||(found&(found-1))||(seen&found))return controller_error(ESTALE);
   seen|=found;
-  for(unsigned j=0;j<3;j++){
-   int match=0;for(unsigned k=0;k<3;k++)if(map_ids[k]==ids[j])match=1;
+  for(unsigned j=0;j<5;j++){
+   int match=0;for(unsigned k=0;k<5;k++)if(map_ids[k]==ids[j])match=1;
    if(!match)return controller_error(ESTALE);
   }
  }
@@ -104,17 +104,20 @@ static int reopen(struct brc_controller *c,int state,int scope,int scopes,int ru
 int main(int argc,char **argv){
  if(getuid()!=0||geteuid()!=0||argc<5){fprintf(stderr,"root-local controller only\n");return 2;}
  const char *op=argv[1],*pins=argv[2];
- int state=-1,scope=-1,pin_dir=-1,scopes=-1,rules=-1,names=-1,runlock=-1,held=0,result=2;
+ int state=-1,scope=-1,pin_dir=-1,scopes=-1,rules=-1,names=-1,ac=-1,ae=-1,runlock=-1,held=0,result=2;
  struct brc_controller c={0};struct brc_generation plan={0};
  pin_dir=root_dir(pins,BPF_FS_MAGIC,1);
  state=root_dir(argv[3],0,1);
  scope=root_dir(argv[4],CGROUP2_SUPER_MAGIC,0);
  if(pin_dir<0||state<0||scope<0)goto done;
  scopes=pin_get(pins,"scopes");rules=pin_get(pins,"rules");names=pin_get(pins,"names");
- uint32_t ids[3];
- if(map_check(scopes,"scopes",sizeof(uint64_t),sizeof(uint64_t),32,&ids[0])||
-    map_check(rules,"rules",sizeof(struct object_key),sizeof(uint32_t),BRC_INODE_MAP_LIMIT,&ids[1])||
-    map_check(names,"names",sizeof(struct name_key),sizeof(uint32_t),BRC_NAME_LIMIT,&ids[2])||
+ ac=pin_get(pins,"audit_counts");ae=pin_get(pins,"audit_events");
+ uint32_t ids[5];
+ if(map_check(scopes,"scopes",BPF_MAP_TYPE_HASH,sizeof(uint64_t),sizeof(uint64_t),32,&ids[0])||
+    map_check(rules,"rules",BPF_MAP_TYPE_HASH,sizeof(struct object_key),sizeof(uint32_t),BRC_INODE_MAP_LIMIT,&ids[1])||
+    map_check(names,"names",BPF_MAP_TYPE_HASH,sizeof(struct name_key),sizeof(uint32_t),BRC_NAME_LIMIT,&ids[2])||
+    map_check(ac,"audit_counts",BPF_MAP_TYPE_ARRAY,4,8,7,&ids[3])||
+    map_check(ae,"audit_events",BPF_MAP_TYPE_RINGBUF,0,0,65536,&ids[4])||
     links_check(pins,ids))goto done;
  if(!strcmp(op,"run")){runlock=lifetime_lock(state);if(runlock<0)goto done;}
  if(controller_open(&c,state,scope,scopes,rules,names))goto done;
@@ -159,7 +162,7 @@ done:
  if(result==2)fprintf(stderr,"controller %s failed: %s\n",op,strerror(errno));
  if(held)controller_close(&c);
  generation_free(&plan);
- int fds[]={runlock,names,rules,scopes,scope,state,pin_dir};
+ int fds[]={runlock,ac,ae,names,rules,scopes,scope,state,pin_dir};
  for(unsigned i=0;i<sizeof(fds)/sizeof(*fds);i++)if(fds[i]>=0)close(fds[i]);
  return result;
 }

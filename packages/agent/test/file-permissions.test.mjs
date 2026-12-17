@@ -120,3 +120,27 @@ test('draft recovery persists revisions and refuses stale or changed targets',as
  assert.ok((await again.admin({action:'restore',kind:'file',expectedRevision:3,restoreRevision:2})).error);
  assert.equal((await again.admin({action:'list',kind:'file'})).revision,3);
 });
+
+test('managed policy serializes activation with real-work admission and refuses failed generations',async t=>{
+ const {ManagedFilePermissions}=await import('../dist/runtime/managed-file-permissions.js');
+ const {work,store}=await fixture(t),file=path.join(work,'managed.txt');
+ await fs.writeFile(file,'fixture');
+ let fail=false,healthy=true,release,entered;
+ const policy=new ManagedFilePermissions(store,{
+  async activate(snapshot){if(fail)throw Error('activation failed');return snapshot.revision;},
+  async verify(){if(!healthy)throw Error('worker unavailable');},
+  async call(){entered?.();await new Promise(r=>{release=r;});return 'result';}
+ });
+ assert.throws(()=>policy.assertWorkAvailable());
+ await policy.initialize();policy.assertWorkAvailable();
+ const started=new Promise(r=>{entered=r;});
+ const workCall=policy.dispatch('read_files',{path:file});await started;
+ assert.ok((await policy.admin({action:'add',kind:'file',path:file,rights:rights({read:false})})).error);
+ release();assert.equal(await workCall,'result');
+ fail=true;
+ const saved=await policy.admin({action:'add',kind:'file',path:file,rights:rights({read:false})});
+ assert.ok(saved.error);assert.throws(()=>policy.assertWorkAvailable());
+ const r=await policy.admin({action:'list',kind:'file'});assert.equal(r.rules.length,1);
+ fail=false;await policy.initialize();assert.equal(policy.lastActivation,r.revision);policy.assertWorkAvailable();
+ healthy=false;await assert.rejects(policy.dispatch('read_files',{path:file}));assert.throws(()=>policy.assertWorkAvailable());
+});

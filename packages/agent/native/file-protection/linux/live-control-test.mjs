@@ -10,8 +10,8 @@ import readline from 'node:readline';
 const exec=promisify(execFile);
 process.env.BRC_HOME='/control/live/relay-home';
 process.env.BRC_PLUGINS='none';
-const {FilePermissions,setFilePermissions}=await import('/brc/packages/agent/dist/runtime/file-permissions.js');
-const {AgentError}=await import('/brc/packages/agent/dist/runtime/errors.js');
+const {setFilePermissions}=await import('/brc/packages/agent/dist/runtime/file-permissions.js');
+const {ManagedFilePermissions}=await import('/brc/packages/agent/dist/runtime/managed-file-permissions.js');
 const {WsClient}=await import('/brc/packages/agent/dist/transport/ws-client.js');
 const {listTools}=await import('/brc/packages/agent/dist/dispatcher.js');
 const {buildRelay}=await import('/brc/packages/relay/dist/app.js');
@@ -83,25 +83,11 @@ async function activate(snapshot){
  return {inodes:plan.inodes,names:plan.names,compileMs:Math.round(compiled-started),
   applyMs:Math.round(applied-compiled),verifyMs:Math.round(verified-applied),launchMs:Math.round(performance.now()-verified)};
 }
-class ManagedFixturePolicy extends FilePermissions{
- ready=false;
- async initialize(){await activate(this.draftSnapshot());this.ready=true;}
- assertWorkAvailable(){
-  super.assertWorkAvailable();
-  if(!this.ready||!channel)throw new AgentError('FILE_PROTECTION_UNAVAILABLE','Protected worker not available');
- }
- async admin(req){
-  const mutation=!['list','browse'].includes(req.action);
-  if(!mutation)return super.admin(req);
-  const before=this.ready;
-  this.ready=false;
-  const reply=await super.admin(req);
-  if(reply.error){this.ready=before;return reply;}
-  try{this.lastActivation=await activate(this.draftSnapshot());this.ready=true;return reply;}
-  catch(e){console.error('guest policy activation failed',e);return {error:'Policy saved but kernel activation failed'};}
- }
-}
-const policy=new ManagedFixturePolicy('/control/live/owner-policy');
+const policy=new ManagedFilePermissions('/control/live/owner-policy',{
+ activate,
+ verify:async()=>{if(!channel||!generation)throw Error('worker unavailable');await control('status',generation);},
+ call:(name,args)=>channel.call(name,args)
+});
 const id=randomUUID(),password=randomBytes(24).toString('hex');
 const relay=buildRelay({port:0,host:'127.0.0.1',publicUrl:'http://127.0.0.1:3299',trustProxy:false,dbFile:':memory:',sessionSecret:randomBytes(32).toString('hex'),adminUser:'fixture',adminPassword:password,relayVersion:'test'},()=>{});
 let client;
@@ -110,11 +96,7 @@ try{
  await new Promise((r,j)=>{relay.http.once('error',j);relay.http.listen(0,'127.0.0.1',r);});
  const base='http://127.0.0.1:'+relay.http.address().port;
  const owner=relay.store.getUserByName('fixture').id,token=relay.store.issueDeviceToken(id,owner,'Live guest',process.platform);
- client=new WsClient({relayUrl:base,token,deviceId:id,name:'Live guest',agentVersion:'test',coreVersion:'test',tools:listTools(),filePermissions:policy,concurrency:1,callTool:async(name,args)=>{
-  policy.assertWorkAvailable();
-  await control('status',generation);
-  return channel.call(name,args);
- }});
+ client=new WsClient({relayUrl:base,token,deviceId:id,name:'Live guest',agentVersion:'test',coreVersion:'test',tools:listTools(),filePermissions:policy,concurrency:1,callTool:(name,args)=>policy.dispatch(name,args)});
  client.start();
  for(let i=0;i<200&&!relay.hub.get(id)?.filePermissions;i++)await new Promise(r=>setTimeout(r,50));
  assert.equal(relay.hub.get(id)?.filePermissions,true);
@@ -194,8 +176,7 @@ for p in children:
 print('BRC_BULK_IO',mode,'workers=8 operations=16000 elapsed_ns='+str(time.monotonic_ns()-start),flush=True)
 sys.exit(0 if ok else 1)`;
  async function ioTest(mode){
-  await control('status',generation);
-  const r=await channel.call('run_command',{cwd:work,program:'/usr/bin/python3',argv:['-c',io,bulk,mode],timeout_ms:60000});
+  const r=await policy.dispatch('run_command',{cwd:work,program:'/usr/bin/python3',argv:['-c',io,bulk,mode],timeout_ms:60000});
   assert.equal(r.structuredContent?.exitCode,0,JSON.stringify(r).slice(0,2000));
   const output=r.content.filter(c=>c.type==='text').map(c=>c.text).join('\n');
   const line=output.split('\n').find(l=>l.startsWith('BRC_BULK_IO'));
