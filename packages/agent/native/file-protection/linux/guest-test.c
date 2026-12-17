@@ -633,6 +633,7 @@ static int guest(void){
  int recovered_scopes=bpf_obj_get("/sys/fs/bpf/brc/scopes");
  if(recovered<0||recovered_names<0||recovered_scopes<0)die("recover pinned policy");
  if(scope_populated(scope_dir)!=0)die("recovery scope populated");
+ if(access("/brc-live-control-test.mjs",F_OK)==0)expect("live web policy changes through independent controller and persistent worker",run_external("/usr/bin/node","/brc-live-control-test.mjs",NULL),1);
  rule(recovered,scope,"/fixture/revoke/a",W|D);
  expect("recovered controller can apply policy after drain",access_worker(scope_dir,0),1);
  rule(recovered,scope,"/fixture/revoke/a",R|W|D);

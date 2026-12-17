@@ -77,6 +77,14 @@ drops to a dedicated UID/GID with no-new-privileges, and execs a trusted entry
 point with an explicit environment. The guest tests it with the real BRC
 dispatcher and background jobs. The caller must supply an immutable executable
 and trusted configuration; this is not yet a deployed worker service.
+A separate root-local controller executable opens the provisioned pinned maps
+and checks every expected LSM link and its map IDs before apply/status/run.
+The live guest test keeps the authenticated relay connection open while web
+add/update/remove requests compile and activate new generations, drain and
+replace the persistent unprivileged BRC dispatcher, and exercise actual file
+and shell access via the relay. Its injectable policy manager is a test
+adapter, not a default production activation switch. Boot provisioning,
+namespace/service isolation and dynamic identity tracking remain required.
 The recovery fixture also pins the LSM links and maps in guest-only bpffs,
 closes the controller handles, verifies protection is retained, reopens the
 maps and updates the drained scope. It cleans all pins at the end. A paired

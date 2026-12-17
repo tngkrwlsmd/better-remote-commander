@@ -14,6 +14,7 @@ root=$scratch/root
 mkdir -p "$root"
 clang -target bpf -O2 -g -Wall -Werror -c "$here/protection.bpf.c" -o "$root/protection.bpf.o"
 cc -O2 -Wall -Wextra -Werror "$here/guest-test.c" "$libbpf" -lelf -lz -o "$root/init"
+cc -O2 -Wall -Wextra -Werror "$here/controller-cli.c" "$libbpf" -lelf -lz -o "$root/brc-controller"
 copy_libs(){
  ldd "$1" | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' |
  while IFS= read -r p; do mkdir -p "$root$(dirname "$p")"; cp -L "$p" "$root$p"; done
@@ -37,6 +38,7 @@ fi
   find "$p/lib-dynload" -type f -name '*.so' 2>/dev/null | while IFS= read -r f; do copy_libs "$f"; done
  done
 copy_libs "$root/init"
+copy_libs "$root/brc-controller"
 mem=768
 if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  repo=$(CDPATH= cd -- "$BRC_TEST_AGENT_ROOT" && pwd)
@@ -48,6 +50,8 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  node_bin=$(command -v node); cp -L "$node_bin" "$root/usr/bin/node"; copy_libs "$node_bin"
  cp "$here/agent-test.mjs" "$root/brc-test.mjs"
  cp "$here/launch-agent-test.mjs" "$root/brc-launch-agent-test.mjs"
+ cp "$here/live-control-test.mjs" "$root/brc-live-control-test.mjs"
+ cp "$here/worker-rpc.mjs" "$root/brc-worker-rpc.mjs"
  cp "$here/policy-plan.mjs" "$root/brc-policy-plan.mjs"
  cp "$here/policy-compiler.mjs" "$root/brc-policy-compiler.mjs"
  mem=4096
@@ -74,6 +78,7 @@ if [ -n "${BRC_TEST_AGENT_ROOT:-}" ]; then
  grep -q 'BRC_ATOMIC_GENERATION_REPLACEMENT_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_SERIALIZED_CONTROLLER_CRASH_RECOVERY_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_EXACT_POLICY_MANIFEST_VERIFIED' "$scratch/guest.log"
+ grep -q 'BRC_LIVE_WEB_GENERATION_SWITCH_PASS' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_WORKER_LAUNCH_COMPLETE' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_LAUNCH_DISPATCHER_PASS' "$scratch/guest.log"
  grep -q 'BRC_NATIVE_AGENT_PASS 13' "$scratch/guest.log"

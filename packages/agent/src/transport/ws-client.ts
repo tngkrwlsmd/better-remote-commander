@@ -35,6 +35,8 @@ export interface WsClientOptions {
   onUnauthorized?: (code:number) => Promise<boolean>;
   /** Called after each successful connect (hello sent). */
   onConnected?: () => void;
+  /** Trusted local supervisor may supply its own policy store. Not a remote option. */
+  filePermissions?: FilePermissions;
   /** Max tool calls executing at once (default 4, env BRC_MAX_CONCURRENCY, hard cap 16). */
   concurrency?: number;
   /** Max calls waiting for a slot before BUSY is returned (default 32). */
@@ -64,11 +66,12 @@ export class WsClient {
   /** Plugin status reports + relay-driven plugin administration (protocol additions, v1-compatible). */
   private readonly plugins: PluginAdmin;
   private readonly privacy: PrivacyManager;
-  private readonly filePermissions=new FilePermissions();
+  private readonly filePermissions:FilePermissions;
   private fileAdminBusy=false;
 
   constructor(private readonly opts: WsClientOptions) {
     this.log = opts.log ?? (() => {});
+    this.filePermissions=opts.filePermissions??new FilePermissions();
     const wanted = Math.floor(opts.concurrency ?? (Number(process.env.BRC_MAX_CONCURRENCY) || 4));
     this.scheduler = new OperationScheduler(Math.min(MAX_CONCURRENCY_CAP, Math.max(1, wanted)), Math.max(0, opts.queueLimit ?? 32));
     this.wsUrl = WsClient.toWsUrl(opts.relayUrl);
