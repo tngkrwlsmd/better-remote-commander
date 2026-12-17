@@ -66,13 +66,14 @@ export function layout(title: string, body: string, kind: PageKind = 'narrow', l
 <main class="content ${kind}" id="main"><p class="err" role="status" data-session-warning hidden></p>${body}</main></div></div><script src="/assets/ui.js" defer></script></body></html>`;
 }
 
-export function loginPage(returnTo: string, error?: string, mfa = false): string {
+export function loginPage(returnTo: string, error?: string, mfa = false, invited=false): string {
   return layout('로그인', `<h1>로그인</h1><p class="muted">계정이나 인증 앱에 접근할 수 없다면 릴레이 관리자에게 문의하세요.</p>
+${invited ? '<p class="ok" role="status">초대가 확인되었습니다. 회원가입을 진행하세요.</p>' : ''}
 ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
 <form method="post" action="/auth/login"><input type="hidden" name="returnTo" value="${esc(returnTo)}">
 <label for="login-user">사용자 이름</label><input id="login-user" name="username" autocomplete="username" required autofocus>
 <label for="login-pass">비밀번호</label><input id="login-pass" name="password" type="password" autocomplete="current-password" required>
-${mfa ? '<label for="login-factor">인증번호 또는 복구 코드</label><input id="login-factor" name="factor" autocomplete="one-time-code" maxlength="32" required>' : ''}
+${mfa ? '<label for="login-factor">인증번호 또는 복구 코드 (이중 인증 설정 계정)</label><input id="login-factor" name="factor" autocomplete="one-time-code" maxlength="32">' : ''}
 <div class="row auth-actions"><button class="primary" type="submit">로그인</button>${process.env.BRC_INVITES_ENABLED==='1' ? '<a class="btn secondary" href="/signup?returnTo='+esc(encodeURIComponent(returnTo))+'">회원가입</a>' : ''}</div></form>`, 'auth', 'ko');
 }
 

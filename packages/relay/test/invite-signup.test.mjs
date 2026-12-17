@@ -1,14 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
-import {randomBytes} from 'node:crypto';
+import {randomBytes,createHash} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
+import {createInviteSchema} from '../dist/features/invite-signup.js';
 import {SecurityState,totp} from '../dist/auth/security.js';
 import {buildRelay} from '../dist/app.js';
 const pub='https://relay.example.test',priv='https://relay.example.test:8443';
 const listen=async s=>{s.listen(0,'127.0.0.1');await once(s,'listening');return 'http://127.0.0.1:'+s.address().port};
 const get=(base,path,cookie)=>fetch(base+path,{redirect:'manual',headers:cookie?{cookie}:{}});
 const post=(base,path,data,cookie,origin=pub)=>fetch(base+path,{method:'POST',redirect:'manual',headers:{origin,'content-type':'application/x-www-form-urlencoded',...(cookie?{cookie}:{})},body:new URLSearchParams(data)});
-test('invite-only signup is one-use, private-admin issued and owner scoped',async()=>{
+test('reusable invite links require private admin, same-origin exchange, and confirmed cancellation',async()=>{
  process.env.BRC_INVITES_ENABLED='1';
  const r=buildRelay({port:0,host:'127.0.0.1',publicUrl:pub,trustProxy:false,dbFile:':memory:',sessionSecret:'isolated-fixture-session-secret',adminUser:'owner',adminPassword:'fixture-owner-password',relayVersion:'test',privateAdminPort:0,privateAdminOrigin:priv},()=>{});
  try{
@@ -35,19 +37,53 @@ test('invite-only signup is one-use, private-admin issued and owner scoped',asyn
   assert.equal((await post(b,'/admin/invite',{csrf},undefined,priv)).status,302);
   const issue=await post(b,'/admin/invite',{csrf},cookie,priv);
   assert.equal(issue.status,200);
-  const code=(await issue.text()).match(/readonly value="([A-Za-z0-9_-]{32})"/)[1];
-  assert.equal((await post(a,'/signup',{code,username:'pilot',password:'fixture-pilot-password'},undefined,'https://other.example')).status,403);
-  assert.equal((await post(a,'/signup',{code,username:'OWNER',password:'fixture-pilot-password'})).status,400);
-  assert.equal((await post(a,'/signup',{code,username:'pilot',password:'fixture-pilot-password'})).status,303);
-  assert.equal((await post(a,'/signup',{code,username:'other',password:'fixture-pilot-password'})).status,400);
+  const html=await issue.text();
+  const link=html.match(/id="invite-url" readonly value="([^"]+)"/)[1];
+  assert.match(link,/^https:\/\/relay\.example\.test\/auth\/login#invite=[A-Za-z0-9_-]{32}$/);
+  const token=new URL(link).hash.slice(8),id=html.match(/\/admin\/invite\/cancel\?id=([a-f0-9]{32})/)[1];
+  assert.match(html,/data-copy="invite-url"/);assert.doesNotMatch(html,/만료 일시|일회용|24시간|사용 완료/);
+  assert.doesNotMatch(await(await get(a,'/signup')).text(),/name="(?:code|username)"/);
+  assert.equal((await post(a,'/auth/invite',{token},undefined,'https://other.example')).status,403);
+  assert.equal((await post(a,'/auth/invite',{token},cookie)).status,409);
+  const accept=async()=>{
+   const response=await post(a,'/auth/invite',{token});assert.equal(response.status,204);
+   const set=response.headers.get('set-cookie');assert.match(set,/HttpOnly/i);assert.match(set,/Secure/i);assert.match(set,/SameSite=Lax/i);
+   return set.split(';')[0];
+  };
+  const first=await accept(),second=await accept();
+  assert.match(await(await get(a,'/auth/login',first)).text(),/초대가 확인되었습니다/);
+  assert.doesNotMatch(await(await get(a,'/auth/login',first)).text(),/name="factor"[^>]*required/);
+  const signup=await(await get(a,'/signup',first)).text();
+  assert.match(signup,/name="username"/);assert.doesNotMatch(signup,/name="code"|name="token"/);
+  assert.ok(!signup.includes(token));
+  assert.equal((await post(a,'/signup',{username:'pilot',password:'fixture-pilot-password'},first,'https://other.example')).status,403);
+  assert.equal((await post(a,'/signup',{username:'OWNER',password:'fixture-pilot-password'},first)).status,400);
+  const joined=await post(a,'/signup',{username:'pilot',password:'fixture-pilot-password'},first);assert.equal(joined.status,303);assert.match(joined.headers.get('location'),/^\/auth\/login/);
+  r.store.db.prepare('UPDATE signup_invites SET created_at=?').run(Date.now()-365*86400000);
+  assert.equal((await post(a,'/signup',{username:'other',password:'fixture-pilot-password'},second)).status,303);
   const pilot=r.store.getUserByName('pilot');assert.ok(pilot);
-  let history=await(await get(b,'/admin/invite',cookie)).text();assert.match(history,/사용 완료/);assert.ok(!history.includes(code));
-  const issue2=await post(b,'/admin/invite',{csrf},cookie,priv);assert.equal(issue2.status,200);
-  const html2=await issue2.text(),code2=html2.match(/readonly value="([A-Za-z0-9_-]{32})"/)[1],id=html2.match(/name="id" value="([a-f0-9]{32})"/)[1];
-  assert.equal((await post(b,'/admin/invite/cancel',{csrf,id},cookie,priv)).status,403);
-  const cancel=await post(b,'/admin/invite/cancel',{csrf,id,password:'fixture-owner-password',factor:recovery[1]},cookie,priv);assert.equal(cancel.status,200);assert.match(await cancel.text(),/취소됨/);
-  assert.equal((await post(a,'/signup',{code:code2,username:'cancelled',password:'fixture-pilot-password'})).status,400);
-  history=await(await get(b,'/admin/invite',cookie)).text();assert.ok(!history.includes(code2));
+  const pending=await accept();
+  const history=await(await get(b,'/admin/invite',cookie)).text();assert.match(history,/2명/);assert.ok(!history.includes(token));
+  const confirmation=await(await get(b,'/admin/invite/cancel?id='+id,cookie)).text();
+  assert.match(confirmation,/정말 취소하시겠습니까/);assert.doesNotMatch(confirmation,/name="(?:password|factor)"/);
+  assert.match(confirmation,/name="csrf"/);assert.equal(r.store.db.prepare('SELECT COUNT(*) n FROM signup_invites').get().n,1);
+  assert.equal((await post(b,'/admin/invite/cancel',{id,confirm:'yes'},cookie,priv)).status,403);
+  assert.equal((await post(b,'/admin/invite/cancel',{csrf,id},cookie,priv)).status,400);
+  // Exhaust issuance budget; cancellation must still work and limit errors must be HTML.
+  for(let i=0;i<29;i++){
+   const issued=await post(b,'/admin/invite',{csrf},cookie,priv);
+   assert.equal(issued.status,i<9?200:409);
+   await issued.text();
+  }
+  const limited=await post(b,'/admin/invite',{csrf},cookie,priv);
+  assert.equal(limited.status,429);assert.equal(limited.headers.get('retry-after'),'60');
+  assert.match(limited.headers.get('content-type'),/text\/html/);
+  assert.match(await limited.text(),/요청 횟수 제한/);
+  const cancel=await post(b,'/admin/invite/cancel',{csrf,id,confirm:'yes'},cookie,priv);assert.equal(cancel.status,200);assert.match(await cancel.text(),/취소됨/);
+  assert.equal((await post(a,'/auth/invite',{token})).status,400);
+  assert.equal((await post(a,'/signup',{username:'cancelled',password:'fixture-pilot-password'},pending)).status,400);
+  assert.ok(r.store.getUserByName('pilot'));assert.ok(r.store.getUserByName('other'));
+  assert.equal(r.store.db.prepare('SELECT signup_count FROM signup_invite_history WHERE id=?').get(id).signup_count,2);
   const y=await post(a,'/auth/login',{username:'pilot',password:'fixture-pilot-password',returnTo:'/brc'});
   assert.equal(y.status,302);
   const pc=y.headers.get('set-cookie').split(';')[0];
@@ -56,6 +92,55 @@ test('invite-only signup is one-use, private-admin issued and owner scoped',asyn
   assert.equal((await post(b,'/admin/invite',{csrf:pilotCsrf},pc,priv)).status,403);
   assert.equal((await get(a,'/brc',pc)).status,200);
   assert.equal((await get(a,'/arc/manage',pc)).status,200);
+  assert.equal((await post(b,'/admin/invite/cancel',{csrf:pilotCsrf,id,confirm:'yes'},pc,priv)).status,403);
+  const activeIds=r.store.db.prepare('SELECT h.id FROM signup_invite_history h JOIN signup_invites a ON a.code_hash=h.code_hash ORDER BY h.id').all().map(x=>x.id);
+  assert.equal(activeIds.length,9);
+  const del='/admin/invite/delete',fields={csrf,id,confirm:'yes'};
+  const adminHistory=await(await get(b,'/admin/invite',cookie)).text();
+  assert.match(adminHistory,/기록 삭제/);assert.match(adminHistory,/취소 기록 전체 삭제/);
+  assert.equal((await get(b,del+'?id='+id,cookie)).status,200);
+  assert.equal((await get(b,del+'?id='+activeIds[0],cookie)).status,404);
+  assert.equal((await post(b,del,{...fields,id:activeIds[0]},cookie,priv)).status,404);
+  assert.equal((await post(b,del,{...fields,all:'yes'},cookie,priv)).status,400);
+  assert.equal((await post(b,del,{id,confirm:'yes'},cookie,priv)).status,403);
+  assert.equal((await post(b,del,{csrf,id},cookie,priv)).status,400);
+  assert.equal((await post(a,del,fields,cookie,pub)).status,403);
+  assert.equal((await post(b,del,{...fields,csrf:pilotCsrf},pc,priv)).status,403);
+  assert.equal((await post(b,del,fields,cookie,'https://other.example')).status,403);
+  const single=await post(b,del,fields,cookie,priv);assert.equal(single.status,200);
+  assert.match(await single.text(),/취소된 초대 기록 1개를 삭제했습니다/);
+  assert.equal(r.store.db.prepare('SELECT id FROM signup_invite_history WHERE id=?').get(id),undefined);
+  assert.equal((await post(a,'/auth/invite',{token})).status,400);
+  for(const closed of activeIds.slice(0,2))assert.equal((await post(b,'/admin/invite/cancel',{csrf,id:closed,confirm:'yes'},cookie,priv)).status,200);
+  assert.equal((await get(b,del+'?all=yes',cookie)).status,200);
+  const bulk=await post(b,del,{csrf,all:'yes',confirm:'yes'},cookie,priv);assert.equal(bulk.status,200);
+  assert.match(await bulk.text(),/취소된 초대 기록 2개를 삭제했습니다/);
+  assert.equal(r.store.db.prepare('SELECT COUNT(*) n FROM signup_invite_history').get().n,7);
+  assert.equal(r.store.db.prepare('SELECT COUNT(*) n FROM signup_invites').get().n,7);
+  assert.ok(r.store.getUserByName('pilot'));assert.ok(r.store.getUserByName('other'));
+  assert.equal(r.store.db.prepare("SELECT COUNT(*) n FROM security_events WHERE event='signup_invite_history_deleted'").get().n,2);
+  assert.equal(r.store.db.prepare("SELECT COUNT(*) n FROM security_events WHERE event='signup_invite_revoked'").get().n,3);
   process.env.BRC_INVITES_ENABLED='0';assert.equal((await get(a,'/signup')).status,404);
  }finally{delete process.env.BRC_INVITES_ENABLED;r.http.closeAllConnections();r.privateHttp.closeAllConnections();await r.close();}
+});
+
+test('invite migration preserves history, only extends previously active links and removes expiry columns',()=>{
+ const db=new DatabaseSync(':memory:');
+ try{
+  db.exec("CREATE TABLE signup_invites(code_hash TEXT PRIMARY KEY,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL) STRICT; CREATE TABLE signup_invite_history(id TEXT PRIMARY KEY,code_hash TEXT NOT NULL UNIQUE,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,used_at INTEGER,revoked_at INTEGER) STRICT");
+  const now=1000000;
+  const hash=raw=>createHash('sha256').update(raw).digest('hex');
+  const put=(id,expiry,used,revoked,active)=>{
+   const digest=hash(id);
+   db.prepare('INSERT INTO signup_invite_history VALUES(?,?,?,?,?,?)').run(id,digest,1,expiry,used,revoked);
+   if(active)db.prepare('INSERT INTO signup_invites VALUES(?,?,?)').run(digest,1,expiry);
+  };
+  put('active',now+1,null,null,true);put('expired',now-1,null,null,true);
+  put('used',now+1,now-1,null,false);put('revoked',now+1,null,now-1,false);
+  createInviteSchema(db,now);createInviteSchema(db,now+99999999);
+  assert.deepEqual(db.prepare('SELECT code_hash FROM signup_invites').all().map(r=>r.code_hash),[hash('active')]);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM signup_invite_history').get().n,4);
+  assert.equal(db.prepare("SELECT signup_count FROM signup_invite_history WHERE id='used'").get().signup_count,1);
+  for(const t of ['signup_invites','signup_invite_history'])assert.ok(!db.prepare('PRAGMA table_info('+t+')').all().some(r=>['expires_at','used_at'].includes(r.name)));
+ }finally{db.close();}
 });

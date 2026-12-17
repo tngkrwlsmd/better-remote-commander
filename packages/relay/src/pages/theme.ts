@@ -31,6 +31,7 @@ button[disabled]{opacity:.5;cursor:not-allowed}
 .stat{position:relative;padding-top:20px}.stat:before{content:"";position:absolute;left:18px;top:0;width:44px;height:3px;border-radius:0 0 4px 4px;background:var(--brand)}
 .stat strong{display:block;font-size:28px;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
 .device-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.client-access-grid>.panel{margin:0;overflow-wrap:anywhere}.client-access-grid .access-selection{margin:12px 0 4px}.client-access-grid .access-device-list label{display:flex;align-items:center;gap:8px;min-height:32px;margin:2px 0;cursor:pointer}.client-access-grid .access-device-list input{flex:0 0 16px}
 .device{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;box-shadow:var(--shadow);min-width:0}
 .device-top{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}.device-top>div{min-width:0;flex:1}
 .device p{margin:6px 0}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}.actions button{min-height:34px;padding:6px 11px}
