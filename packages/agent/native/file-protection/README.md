@@ -76,6 +76,12 @@ The native NTFS identity helper uses a volume serial and 128-bit file ID from
 an actual open handle. CI checks real hardlinks, renames with a retained handle,
 replacement at the original name, and directory junctions. The helper is
 user-mode only and is not yet connected to the minifilter resolver.
+The WDK scope component adds process-object reference tracking, actual creator
+inheritance, capacity rejection, drain-before-stop and a passive-level opened
+file ID query. CI compiles the component and tests the shared table in user
+mode. No driver has registered these callbacks in a Windows kernel. A trusted
+launcher, protected callback lifetime, async/paging attribution and a race-safe
+pre-create resolver still need to be integrated.
 
 Remaining: trusted process attribution, race-safe identity and target-name
 resolution, minifilter registration and lifetime management, paging and

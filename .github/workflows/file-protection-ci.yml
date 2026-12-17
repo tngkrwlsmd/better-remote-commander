@@ -108,6 +108,8 @@ jobs:
           $env:PATH = "$llvm;$env:PATH"
           & clang-cl.exe /nologo /c /GS- /Zl /kernel /D_AMD64_ /DAMD64 /DNTDDI_VERSION=0x0A000000 /D_WIN32_WINNT=0x0A00 "/I$inc/km" "/I$inc/shared" "/I$inc/km/crt" "/I$inc/ucrt" "$src/minifilter-events.c" "/Fo$tmp/minifilter-events.obj"
           if ($LASTEXITCODE -ne 0) { throw 'WDK callback compile failed' }
+          & clang-cl.exe /nologo /c /GS- /Zl /kernel /D_AMD64_ /DAMD64 /DNTDDI_VERSION=0x0A000000 /D_WIN32_WINNT=0x0A00 "/I$inc/km" "/I$inc/shared" "/I$inc/km/crt" "/I$inc/ucrt" "$src/kernel-scope.c" "/Fo$tmp/kernel-scope.obj"
+          if ($LASTEXITCODE -ne 0) { throw 'WDK scope and identity component compile failed' }
           @('LIBRARY KERNEL32.dll','EXPORTS','ExitProcess','GetStdHandle','WriteFile') | Set-Content -Encoding ascii "$tmp/kernel32.def"
           & llvm-dlltool.exe -m i386:x86-64 -d "$tmp/kernel32.def" -l "$tmp/kernel32.lib"
           if ($LASTEXITCODE -ne 0) { throw 'Import library build failed' }
@@ -136,10 +138,15 @@ jobs:
           call "$vcvars" >nul
           if errorlevel 1 exit /b 1
           cl.exe /nologo /std:c11 /W4 /WX /O2 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 "$src\file-identity-test.c" /Fo:"$tmp\file-identity-test.obj" /Fe:"$tmp\file-identity-test.exe" /link kernel32.lib
+          if errorlevel 1 exit /b 1
+          cl.exe /nologo /std:c11 /W4 /WX /O2 "$src\process-scope-test.c" /Fo:"$tmp\process-scope-test.obj" /Fe:"$tmp\process-scope-test.exe"
           exit /b %ERRORLEVEL%
           "@ | Set-Content -LiteralPath $build -Encoding ascii
           & cmd.exe /d /c $build
           if ($LASTEXITCODE -ne 0) { throw 'Windows native identity test build failed' }
+          $scopeOutput = & "$tmp/process-scope-test.exe"
+          if ($LASTEXITCODE -ne 0 -or $scopeOutput -notcontains 'BRC_WINDOWS_SCOPE_PASS 19/19') { $scopeOutput; throw 'Native scope table test failed' }
+          $scopeOutput
           $fixture = Join-Path $tmp 'identity-fixture'
           $folder = Join-Path $fixture 'folder'
           New-Item -ItemType Directory -Path $folder -Force | Out-Null
