@@ -99,7 +99,11 @@ static int empty_directory(int dir,int state){
  errno=0;
  while((e=readdir(d))){
   if(!strcmp(e->d_name,".")||!strcmp(e->d_name,".."))continue;
-  if(state&&(!strcmp(e->d_name,"lock")||!strcmp(e->d_name,"run.lock")))continue;
+  if(state&&(!strcmp(e->d_name,"lock")||!strcmp(e->d_name,"run.lock")||!strcmp(e->d_name,"broker.lock"))){
+   struct stat st;
+   if(fstatat(dir,e->d_name,&st,AT_SYMLINK_NOFOLLOW)||!audit_stat_valid(&st)||st.st_size!=0){rc=EPERM;break;}
+   errno=0;continue;
+  }
   if(state&&audit_name(e->d_name)){
    if(audit_validate(dir,e->d_name,0)){rc=errno;break;}
    errno=0;continue;

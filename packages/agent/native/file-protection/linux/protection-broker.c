@@ -4,6 +4,7 @@
  * Development/isolated-test entry point, not a default agent installer. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -71,6 +72,21 @@ static int broker_lock(const char *dir){
   nanosleep(&pause,NULL);
  }
  close(fd);errno=EBUSY;return -1;
+}
+/* Never adopt or delete unknown pins. Only a genuinely empty dedicated
+ * directory can be provisioned; the controller independently checks state,
+ * scope, filesystem type and every pin. */
+static int pins_empty(const char *path){
+ int fd=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+ if(fd<0)return -1;
+ DIR *d=fdopendir(fd);if(!d){close(fd);return -1;}
+ struct dirent *e;int empty=1;errno=0;
+ while((e=readdir(d))){
+  if(strcmp(e->d_name,".")&&strcmp(e->d_name,"..")){empty=0;break;}
+ }
+ int error=errno;closedir(d);
+ if(error){errno=error;return -1;}
+ return empty;
 }
 static int remove_stale_socket(const struct sockaddr_un *addr,uid_t owner){
  struct stat s;
@@ -253,8 +269,9 @@ static void reap(pid_t children[MAX_CHILDREN]){
 }
 int main(int argc,char **argv){
  // socket-directory controller pins state scope control-uid worker-uid
- // worker-gid worker-executable worker-cwd worker-entry
- if(argc!=12||getuid()!=0||geteuid()!=0)return 2;
+ // worker-gid worker-executable worker-cwd worker-entry [trusted-bpf-image]
+ // An explicit image enables fresh provisioning, never replacement of pins.
+ if((argc!=12&&argc!=13)||getuid()!=0||geteuid()!=0)return 2;
  uint64_t control,worker,gid;
  if(number(argv[6],&control)||number(argv[7],&worker)||number(argv[8],&gid)||
     control>=UINT32_MAX||worker>=UINT32_MAX||gid>=UINT32_MAX||control==worker||argv[10][0]!='/')return 2;
@@ -264,6 +281,7 @@ int main(int argc,char **argv){
    fprintf(stderr,"broker rejected untrusted configured path slot %u\n",indices[i]);return 2;
   }
  }
+ if(argc==13&&!trusted(argv[12],0,0)){fprintf(stderr,"broker rejected untrusted BPF image\n");return 2;}
  struct broker b={argv[2],argv[3],argv[4],argv[5],argv[7],argv[8],argv[9],argv[10],argv[11],(uid_t)control};
  struct sockaddr_un addr={.sun_family=AF_UNIX};
  int n=snprintf(addr.sun_path,sizeof(addr.sun_path),"%s/control.sock",argv[1]);
@@ -271,11 +289,20 @@ int main(int argc,char **argv){
  struct stat existing;
  umask(077);
  int lock=broker_lock(argv[1]);if(lock<0){perror("broker lifetime lock");return 2;}
+ // A different socket directory must not bypass exclusive state ownership.
+ int state_lock=broker_lock(b.state);
+ if(state_lock<0){perror("broker state lifetime lock");close(lock);return 2;}
  // Reject unrecognized paths or live older listeners before any recovery.
- if(remove_stale_socket(&addr,b.control)){perror("broker socket recovery");close(lock);return 2;}
+ if(remove_stale_socket(&addr,b.control)){perror("broker socket recovery");return 2;}
+ if(argc==13){
+  int empty=pins_empty(b.pins);
+  if(empty<0||(empty==1&&controller(&b,"provision",argv[12],NULL,-1))){
+   fprintf(stderr,"broker fresh provisioning rejected\n");return 2;
+  }
+ }
  // Recover a durable transaction and empty the dedicated scope before
  // publishing the listening socket. No new peer can race boot recovery.
- if(controller(&b,"recover",NULL,NULL,-1)){fprintf(stderr,"broker startup recovery rejected\n");close(lock);return 2;}
+ if(controller(&b,"recover",NULL,NULL,-1)){fprintf(stderr,"broker startup recovery rejected\n");return 2;}
  int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
  if(listener<0){close(lock);return 2;}
  if(bind(listener,(struct sockaddr*)&addr,sizeof(addr))){close(listener);close(lock);return 2;}
@@ -303,7 +330,7 @@ int main(int argc,char **argv){
   pid_t parent=getpid(),child=fork();
   if(child==0){
    close(listener);
-   if(parent_guard(parent)||fcntl(lock,F_SETFD,0)||setpgid(0,0))_exit(125);
+   if(parent_guard(parent)||fcntl(lock,F_SETFD,0)||fcntl(state_lock,F_SETFD,0)||setpgid(0,0))_exit(125);
    struct sigaction d={0};d.sa_handler=SIG_DFL;sigemptyset(&d.sa_mask);
    sigaction(SIGTERM,&d,NULL);sigaction(SIGINT,&d,NULL);
    serve(&b,sock);close(sock);_exit(0);
@@ -328,6 +355,6 @@ int main(int argc,char **argv){
  if(!lstat(addr.sun_path,&existing)&&existing.st_dev==own.st_dev&&existing.st_ino==own.st_ino){
   if(unlink(addr.sun_path))result=2;
  }else result=2;
- close(lock);
+ close(state_lock);close(lock);
  return result;
 }

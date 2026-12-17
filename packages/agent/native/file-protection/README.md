@@ -147,6 +147,13 @@ path ancestry, and recovers the dedicated scope before opening its socket. A
 real guest crash/restart test kills the broker while a worker descendant is
 running and verifies the old scope is empty and the policy remains committed.
 This is not continuous enforcement during an uncatchable broker outage.
+The broker accepts an optional root-trusted BPF image for first startup:
+it provisions only an empty pin directory using the existing controller,
+rejects unknown state and partial pins without deleting them, and acquires
+an additional lifetime lock in the state directory so another socket cannot
+bypass exclusive ownership. The diskless guest verifies the real first
+provisioning, refusal, restart and cleanup. This is a service startup
+primitive, not a systemd installer or machine-boot integration.
 The live guest test keeps the authenticated relay connection open while web
 add/update/remove requests compile and activate new generations, drain and
 replace the persistent unprivileged BRC dispatcher, and exercise actual file
@@ -215,8 +222,16 @@ compilation, owner renames and replacement paths. The pre-create probes are boun
 FILE_OPEN on the fixture volume is additionally rechecked by its actual opened
 file ID in post-create, before returning the handle. The guest fixture creates
 hardlinks outside the registered root to verify protected alias refusal and
-ordinary alias access. Post-create cancellation cannot undo a destructive open
-or metadata modification, and does not certify a production-wide race-safe resolver. Unsupported
+ordinary alias access. Existing-target destructive creates on the selected volume now also probe
+actual object IDs before modifying data; non-destructive open-or-create
+checks the ID before delivering an existing handle. Opened-object non-paging
+I/O and set-information checks include aliases outside the fixture root on
+the selected volume. The isolated tests cover protected alias truncation,
+overwrite, delete-on-close, deletion, rename and inherited-handle I/O,
+along with ordinary alias access and rename. Post-create cancellation cannot
+undo a destructive open or metadata modification, and a pre-create probe is
+not atomic with the filesystem mutation. These tests do not certify a
+production-wide race-safe resolver. Unsupported
 information classes, name tunneling and concurrent namespace changes remain
 outside its certified coverage.
 The fixture additionally checks non-paging read/write requests against actual

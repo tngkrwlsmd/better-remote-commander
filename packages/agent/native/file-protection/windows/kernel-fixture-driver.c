@@ -183,21 +183,25 @@ static FLT_PREOP_CALLBACK_STATUS pre_create(PFLT_CALLBACK_DATA data,PCFLT_RELATE
  ULONG mask=path_mask(&info->Name,&directory);
  BOOLEAN fixture=within(&Root,&info->Name);
  BOOLEAN same_volume=fixture_volume(&info->Name);
- if(fixture){
+ PFLT_IO_PARAMETER_BLOCK io=data->Iopb;
+ if(!io->Parameters.Create.SecurityContext){FltReleaseFileNameInformation(info);return deny(data);}
+ ULONG desired=io->Parameters.Create.SecurityContext->DesiredAccess;
+ ULONG disposition=io->Parameters.Create.Options>>24,options=io->Parameters.Create.Options&0xffffffu;
+ // Resolve aliases on the selected volume before operations that can
+ // modify an existing object before post-create verification is possible.
+ BOOLEAN destructive=disposition==FILE_SUPERSEDE||disposition==FILE_OVERWRITE||
+    disposition==FILE_OVERWRITE_IF||(options&FILE_DELETE_ON_CLOSE);
+ if(fixture||(same_volume&&destructive)){
   s=probe_existing(objects,&info->Name,&mask,&directory);
   if(!NT_SUCCESS(s)&&s!=STATUS_OBJECT_NAME_NOT_FOUND&&s!=STATUS_OBJECT_PATH_NOT_FOUND&&s!=STATUS_NO_SUCH_FILE){
    FltReleaseFileNameInformation(info);return deny(data);
   }
  }
  FltReleaseFileNameInformation(info);
- PFLT_IO_PARAMETER_BLOCK io=data->Iopb;
- if(!io->Parameters.Create.SecurityContext)return deny(data);
- ULONG desired=io->Parameters.Create.SecurityContext->DesiredAccess;
- ULONG disposition=io->Parameters.Create.Options>>24,options=io->Parameters.Create.Options&0xffffffu;
  // An opened, non-destructive handle has an authoritative file ID. Always
  // validate it before delivering the handle, even if the name is an alias
  // outside the registered fixture root. Never claim to undo a truncation.
- BOOLEAN verify_open=same_volume&&disposition==FILE_OPEN&&!(options&FILE_DELETE_ON_CLOSE);
+ BOOLEAN verify_open=same_volume&&(disposition==FILE_OPEN||disposition==FILE_OPEN_IF)&&!(options&FILE_DELETE_ON_CLOSE);
  if(verify_open)*context=UlongToPtr(1);
  if(!mask)return (fixture||verify_open)?FLT_PREOP_SUCCESS_WITH_CALLBACK:FLT_PREOP_SUCCESS_NO_CALLBACK;
  if(options&FILE_DIRECTORY_FILE)directory=1;
@@ -253,10 +257,10 @@ static FLT_PREOP_CALLBACK_STATUS pre_read_write(PFLT_CALLBACK_DATA data,PCFLT_RE
  PFLT_FILE_NAME_INFORMATION info=NULL;
  NTSTATUS s=FltGetFileNameInformation(data,FLT_FILE_NAME_NORMALIZED|FLT_FILE_NAME_QUERY_DEFAULT,&info);
  if(!NT_SUCCESS(s))return deny(data);
- BOOLEAN fixture=within(&Root,&info->Name);
+ BOOLEAN same_volume=fixture_volume(&info->Name);
  int dir=0;ULONG mask=path_mask(&info->Name,&dir);
  FltReleaseFileNameInformation(info);
- if(!fixture)return FLT_PREOP_SUCCESS_NO_CALLBACK;
+ if(!same_volume)return FLT_PREOP_SUCCESS_NO_CALLBACK;
  FILE_ID_INFORMATION id={0};
  if(!NT_SUCCESS(BrcQueryOpenedFileId(objects,&id)))return deny(data);
  mask|=identity_mask(&id);
@@ -307,7 +311,7 @@ static FLT_PREOP_CALLBACK_STATUS pre_set_information(PFLT_CALLBACK_DATA data,PCF
  if(!NT_SUCCESS(s))return deny(data);
  int dir=0;
  ULONG source_mask=path_mask(&src->Name,&dir);
- if(within(&Root,&src->Name)){
+ if(fixture_volume(&src->Name)){
   FILE_ID_INFORMATION id={0};
   if(!NT_SUCCESS(BrcQueryOpenedFileId(objects,&id))){FltReleaseFileNameInformation(src);return deny(data);}
   source_mask|=identity_mask(&id);
@@ -334,7 +338,7 @@ static FLT_PREOP_CALLBACK_STATUS pre_set_information(PFLT_CALLBACK_DATA data,PCF
   if(!NT_SUCCESS(s))return deny(data);
   ULONG rights=replace?(BRC_CREATE|BRC_WRITE|BRC_DELETE):BRC_CREATE;
   ULONG destination_mask=path_mask(&dst->Name,&dir);
-  if(within(&Root,&dst->Name)){
+  if(within(&Root,&dst->Name)||(replace&&fixture_volume(&dst->Name))){
    s=probe_existing(objects,&dst->Name,&destination_mask,&dir);
    if(!NT_SUCCESS(s)&&s!=STATUS_OBJECT_NAME_NOT_FOUND&&s!=STATUS_OBJECT_PATH_NOT_FOUND&&s!=STATUS_NO_SUCH_FILE){
     FltReleaseFileNameInformation(dst);return deny(data);

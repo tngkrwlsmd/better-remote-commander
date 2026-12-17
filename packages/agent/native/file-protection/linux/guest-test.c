@@ -160,10 +160,10 @@ static void audit_tests(void){
  close(dir);if(rmdir(p))die("audit directory cleanup");
  printf("BRC_CONTROL_AUDIT_ROTATION_PASS\n");
 }
-static pid_t launch_broker(const char *pins,const char *state,const char *scope){
+static pid_t launch_broker(const char *socket_dir,const char *pins,const char *state,const char *scope){
  pid_t p=fork();if(p<0)die("broker fork");
  if(!p){
-  execl("/brc-broker","/brc-broker","/brc-broker-socket","/brc-controller",pins,state,scope,"10002","10001","10001","/usr/bin/node","/fixture/live-worker","/brc-worker-rpc.mjs",NULL);
+  execl("/brc-broker","/brc-broker",socket_dir,"/brc-controller",pins,state,scope,"10002","10001","10001","/usr/bin/node","/fixture/live-worker","/brc-worker-rpc.mjs","/protection.bpf.o",NULL);
   _exit(99);
  }
  return p;
@@ -188,15 +188,38 @@ static void broker_tests(void){
  if(mkdir(pins,0700)||mkdir(state,0700)||mkdir(scope,0755)||mkdir("/brc-broker-socket",0711)||mkdir("/fixture/live-worker",0755)||mkdir("/brc-broker-control",0700)||chown("/brc-broker-control",10002,10002))die("broker fixture directories");
  file("/fixture/live-worker/one","one-fixture");file("/fixture/live-worker/two","two-fixture");
  own_fixture("/fixture/live-worker");
- char *provision[]={"/brc-controller","provision",(char*)pins,(char*)state,(char*)scope,"/protection.bpf.o",NULL};
  char *retire[]={"/brc-controller","retire",(char*)pins,(char*)state,(char*)scope,NULL};
- if(run_cli(provision))die("broker provision");
  const char *sock="/brc-broker-socket/control.sock";
- pid_t broker=launch_broker(pins,state,scope);
+ // Fresh startup must never overwrite unrelated state or incomplete pins.
+ const char *unknown="/control/broker-test/unexpected";
+ file(unknown,"preserve");
+ int s0;
+ pid_t refused=launch_broker("/brc-broker-socket",pins,state,scope);
+ if(waitpid(refused,&s0,0)!=refused)die("unknown-state startup wait");
+ expect("fresh broker rejects unknown state",WIFEXITED(s0)&&WEXITSTATUS(s0)==2?0:-1,1);
+ expect("unknown state preserved",access(unknown,F_OK),1);
+ expect("no socket on failed provisioning",access(sock,F_OK)<0&&errno==ENOENT?0:-1,1);
+ if(unlink(unknown))die("remove synthetic unknown state");
+ const char *partial="/sys/fs/bpf/brc-broker-test/unexpected";
+ if(mkdir(partial,0700))die("synthetic incomplete pins");
+ refused=launch_broker("/brc-broker-socket",pins,state,scope);
+ if(waitpid(refused,&s0,0)!=refused)die("partial pin startup wait");
+ expect("broker refuses incomplete pin set",WIFEXITED(s0)&&WEXITSTATUS(s0)==2?0:-1,1);
+ expect("unknown pin directory preserved",access(partial,F_OK),1);
+ if(rmdir(partial))die("remove synthetic incomplete pins");
+ pid_t broker=launch_broker("/brc-broker-socket",pins,state,scope);
  await_broker(broker,sock);
- pid_t duplicate=launch_broker(pins,state,scope);int duplicate_status;
+ expect("fresh broker provisions real LSM links",access("/sys/fs/bpf/brc-broker-test/link0",F_OK),1);
+ puts("BRC_BROKER_FRESH_PROVISION_PASS");
+ pid_t duplicate=launch_broker("/brc-broker-socket",pins,state,scope);int duplicate_status;
  if(waitpid(duplicate,&duplicate_status,0)!=duplicate)die("duplicate broker wait");
  expect("second broker cannot take active socket or scope",WIFEXITED(duplicate_status)&&WEXITSTATUS(duplicate_status)==2?0:-1,1);
+ if(mkdir("/brc-broker-alt",0711))die("alternate socket directory");
+ duplicate=launch_broker("/brc-broker-alt",pins,state,scope);
+ if(waitpid(duplicate,&duplicate_status,0)!=duplicate)die("alternate broker wait");
+ expect("alternate socket cannot bypass shared state lock",WIFEXITED(duplicate_status)&&WEXITSTATUS(duplicate_status)==2?0:-1,1);
+ expect("alternate socket not exposed",access("/brc-broker-alt/control.sock",F_OK)<0&&errno==ENOENT?0:-1,1);
+ if(unlink("/brc-broker-alt/broker.lock")||rmdir("/brc-broker-alt"))die("alternate socket cleanup");
  // A root peer is deliberately not the configured control identity.
  // The filesystem allows root to connect, so this checks SO_PEERCRED.
  int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
@@ -217,7 +240,7 @@ static void broker_tests(void){
  expect("broker socket removed",access(sock,F_OK)<0&&errno==ENOENT?0:-1,1);
  if(!passed)die("broker control integration");
  // Start a new broker and a genuinely active worker with a descendant.
- broker=launch_broker(pins,state,scope);await_broker(broker,sock);
+ broker=launch_broker("/brc-broker-socket",pins,state,scope);await_broker(broker,sock);
  control=fork();if(control<0)die("crash control fork");
  if(!control){
   if(setgroups(0,NULL)||setgid(10002)||setuid(10002)||prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0))_exit(98);
@@ -235,7 +258,7 @@ static void broker_tests(void){
  if(kill(broker,SIGKILL)||waitpid(broker,&s,0)!=broker||!WIFSIGNALED(s))die("broker crash injection");
  expect("crashed broker leaves socket for validated recovery",access(sock,F_OK),1);
  // Startup must recover persisted state and drain old workers before listen.
- broker=launch_broker(pins,state,scope);await_broker(broker,sock);
+ broker=launch_broker("/brc-broker-socket",pins,state,scope);await_broker(broker,sock);
  expect("restart drains old worker and descendants before admission",scope_populated(scfd),1);
  close(scfd);
  if(waitpid(control,&s,0)!=control||!WIFEXITED(s)||WEXITSTATUS(s))die("crash control exit");
@@ -248,7 +271,7 @@ static void broker_tests(void){
  if(unlink(marker)||unlink("/brc-broker-socket/broker.lock"))die("broker crash fixture cleanup");
  printf("BRC_BROKER_CRASH_RESTART_PASS\n");
  if(run_cli(retire))die("broker retire");
- char path[256];const char *files[]={"lock","run.lock","audit.log","audit.lock","access.log","access.lock","access.old"};
+ char path[256];const char *files[]={"lock","run.lock","broker.lock","audit.log","audit.lock","access.log","access.lock","access.old"};
  for(unsigned i=0;i<sizeof(files)/sizeof(*files);i++){
   snprintf(path,sizeof(path),"%s/%s",state,files[i]);
   if(unlink(path)&&errno!=ENOENT)die("broker state cleanup");

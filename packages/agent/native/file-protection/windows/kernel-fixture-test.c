@@ -173,7 +173,9 @@ static int launch_fixture(WCHAR **argv){
  SECURITY_ATTRIBUTES sa={sizeof(sa),NULL,TRUE};
  int rc=2;DWORD exit_code=2;
  for(unsigned i=0;i<4;i++){
-  join(p,root,(i%2)?L"public\\a.txt":L"private\\a.txt");
+  if(i<2){
+   if(swprintf_s(p,32768,L"%ls-external\\%ls.txt",root,i?L"ordinary":L"private")<0)goto done;
+  }else join(p,root,(i%2)?L"public\\a.txt":L"private\\a.txt");
   h[i]=CreateFileW(p,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,&sa,OPEN_EXISTING,i>=2?FILE_FLAG_OVERLAPPED:0,NULL);
   if(h[i]==INVALID_HANDLE_VALUE)goto done;
  }
@@ -296,9 +298,18 @@ int wmain(int argc,WCHAR **argv){
  if(swprintf_s(p,32768,L"%ls-external\\private.txt",argv[1])<0)return 2;
  check("external alias read denied by actual opened ID",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
  check("external alias write denied by actual opened ID",open_error(p,GENERIC_WRITE,OPEN_EXISTING,0)==ERROR_ACCESS_DENIED);
+ check("external alias open-or-create denied by opened ID",open_error(p,GENERIC_READ,OPEN_ALWAYS,0)==ERROR_ACCESS_DENIED);
+ check("external alias truncate denied before modification",open_error(p,GENERIC_WRITE,TRUNCATE_EXISTING,0)==ERROR_ACCESS_DENIED);
+ check("external alias overwrite denied before modification",open_error(p,GENERIC_WRITE,CREATE_ALWAYS,0)==ERROR_ACCESS_DENIED);
+ check("external alias delete-on-close denied",open_error(p,DELETE,OPEN_EXISTING,FILE_FLAG_DELETE_ON_CLOSE)==ERROR_ACCESS_DENIED);
+ check("external alias delete denied",!DeleteFileW(p)&&GetLastError()==ERROR_ACCESS_DENIED);
+ if(swprintf_s(q,32768,L"%ls-external\\moved.txt",argv[1])<0)return 2;
+ check("external alias rename denied",!MoveFileExW(p,q,MOVEFILE_WRITE_THROUGH)&&GetLastError()==ERROR_ACCESS_DENIED);
  if(swprintf_s(p,32768,L"%ls-external\\ordinary.txt",argv[1])<0)return 2;
  check("external ordinary alias read allowed",open_error(p,GENERIC_READ,OPEN_EXISTING,0)==0);
  check("external ordinary alias write allowed",open_error(p,GENERIC_WRITE,OPEN_EXISTING,0)==0);
+ check("external ordinary alias rename allowed",MoveFileExW(p,q,MOVEFILE_WRITE_THROUGH));
+ check("external ordinary alias rename back allowed",MoveFileExW(q,p,MOVEFILE_WRITE_THROUGH));
  if(argc==8){
   HANDLE h[4];
   for(unsigned i=0;i<4;i++)h[i]=(HANDLE)(ULONG_PTR)_wcstoui64(argv[i+3],NULL,16);
@@ -313,10 +324,10 @@ int wmain(int argc,WCHAR **argv){
   copy=NULL;
   check("worker can duplicate its own ordinary file handle",DuplicateHandle(GetCurrentProcess(),h[1],GetCurrentProcess(),&copy,0,FALSE,DUPLICATE_SAME_ACCESS));
   if(copy)CloseHandle(copy);
-  check("inherited protected synchronous read denied",handle_io(h[0],FALSE,FALSE)==ERROR_ACCESS_DENIED);
-  check("inherited protected synchronous write denied",handle_io(h[0],TRUE,FALSE)==ERROR_ACCESS_DENIED);
-  check("inherited ordinary synchronous read allowed",handle_io(h[1],FALSE,FALSE)==0);
-  check("inherited ordinary synchronous write allowed",handle_io(h[1],TRUE,FALSE)==0);
+  check("inherited external protected synchronous read denied",handle_io(h[0],FALSE,FALSE)==ERROR_ACCESS_DENIED);
+  check("inherited external protected synchronous write denied",handle_io(h[0],TRUE,FALSE)==ERROR_ACCESS_DENIED);
+  check("inherited external ordinary synchronous read allowed",handle_io(h[1],FALSE,FALSE)==0);
+  check("inherited external ordinary synchronous write allowed",handle_io(h[1],TRUE,FALSE)==0);
   check("inherited protected asynchronous read denied",handle_io(h[2],FALSE,TRUE)==ERROR_ACCESS_DENIED);
   check("inherited protected asynchronous write denied",handle_io(h[2],TRUE,TRUE)==ERROR_ACCESS_DENIED);
   check("inherited ordinary asynchronous read allowed",handle_io(h[3],FALSE,TRUE)==0);
