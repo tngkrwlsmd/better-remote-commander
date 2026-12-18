@@ -7,6 +7,7 @@ if (process.platform !== 'win32') process.umask(0o077);
 import { buildRelay, loadConfig } from './app.js';
 import { installMaintenanceControl } from './maintenance.js';
 import { startArcAuth,startArcNavigationBridge } from './features/arc-auth.js';
+import { createArcUserSyncOutbox } from './features/arc-user-sync.js';
 import { createMuMuNavigator,createBoundMuMuNavigator } from './features/mumu-navigation.js';
 import { finishRemovedAccounts } from './features/account-lifecycle.js';
 import { dirname,join } from 'node:path';
@@ -29,7 +30,7 @@ if((isolated&&legacyPath)||(!isolated&&navPath)||(Boolean(navPath)!==Boolean(bin
 const relay = buildRelay(cfg, log);
 let arcAuth:ReturnType<typeof startArcAuth>|undefined;
 if(isolated&&navPath&&bindingPath){
-  try{arcAuth=startArcNavigationBridge(navPath,createBoundMuMuNavigator(relay.hub,relay.store,bindingPath,true));arcAuth.on('error',()=>log('error','ARC navigation socket unavailable'));}
+  try{arcAuth=startArcNavigationBridge(navPath,createBoundMuMuNavigator(relay.hub,relay.store,bindingPath,true),createArcUserSyncOutbox(relay.store.db));arcAuth.on('error',()=>log('error','ARC navigation socket unavailable'));}
   catch{log('error','ARC navigation socket unavailable');}
 }else if(legacyPath){
   try{arcAuth=startArcAuth(relay.store.db,legacyPath,new URL(cfg.publicUrl).origin+"/arc/mcp",createMuMuNavigator(relay.hub,relay.store,new URL(cfg.publicUrl).origin+"/arc/mcp",join(dirname(legacyPath),"mumu-navigation.json")),()=>{const id=relay.store.getUserByName(cfg.adminUser)?.id;if(id)finishRemovedAccounts(relay.store.db,id);});arcAuth.on("error",()=>log("error","ARC authorization socket unavailable"));}

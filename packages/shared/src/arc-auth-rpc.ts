@@ -2,9 +2,9 @@ import { request, createServer, type Server } from 'node:http';
 import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
 import { createConnection } from 'node:net';
 
-export type ArcAuthOperation = 'ping'|'access'|'oauthUsed'|'apiKey'|'deviceToken'|'device'|'devices'|'allDevices'|'mumuNavigate'|'boundNavigate'|'unregisterReady'|'unregister';
+export type ArcAuthOperation = 'ping'|'access'|'oauthUsed'|'apiKey'|'deviceToken'|'device'|'devices'|'allDevices'|'mumuNavigate'|'boundNavigate'|'unregisterReady'|'unregister'|'arcUsersPending'|'arcUserAck';
 export type ArcAuthQuery = {op:ArcAuthOperation; args:string[]};
-const lengths:Record<ArcAuthOperation,number>={ping:0,access:1,oauthUsed:1,apiKey:1,deviceToken:1,device:2,devices:1,allDevices:0,mumuNavigate:3,boundNavigate:3,unregisterReady:0,unregister:3};
+const lengths:Record<ArcAuthOperation,number>={ping:0,access:1,oauthUsed:1,apiKey:1,deviceToken:1,device:2,devices:1,allDevices:0,mumuNavigate:3,boundNavigate:3,unregisterReady:0,unregister:3,arcUsersPending:0,arcUserAck:2};
 export function validArcAuthQuery(v:unknown):v is ArcAuthQuery {
   if(!v||typeof v!=='object')return false;
   const q=v as ArcAuthQuery;
@@ -15,6 +15,7 @@ export function validArcAuthQuery(v:unknown):v is ArcAuthQuery {
     return action==='ack'?/^unreg_[A-Za-z0-9_-]{43}$/.test(credential):
       (action==='status'||action==='begin')&&/^arc_dev_[A-Za-z0-9_-]{43}$/.test(credential);
   }
+  if(q.op==='arcUserAck')return /^[A-Za-z0-9_-]{8,128}$/.test(q.args[0])&&['synced','conflict','rejected'].includes(q.args[1]);
   if(q.op==='boundNavigate')return q.args.every(x=>typeof x==='string')&&/^[A-Za-z0-9_-]{1,80}$/.test(q.args[0])&&/^[A-Za-z0-9_-]{1,80}$/.test(q.args[1])&&['home','recents','probe_home','probe_recents'].includes(q.args[2]);
   return q.args.every(x=>typeof x==='string'&&x.length>0&&x.length<=256) &&
     (!['access','oauthUsed','apiKey','deviceToken','mumuNavigate'].includes(q.op)||/^[a-f0-9]{64}$/.test(q.args[0])) &&

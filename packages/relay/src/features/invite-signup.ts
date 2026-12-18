@@ -4,6 +4,7 @@ import { createHash,randomBytes } from 'node:crypto';
 import type { SqliteStore } from '../store/sqlite.js';
 import { layout,esc } from '../pages/html.js';
 import { when } from '../pages/console.js';
+import { createArcUserSyncSchema,enqueueArcUserSync } from './arc-user-sync.js';
 
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
 const MAX_USERS=20,MAX_INVITES=10;
@@ -41,6 +42,7 @@ type Options={app:Express;store:SqliteStore;publicOrigin:string;operatorOnly:Req
 export function registerInviteSignup(o:Options):void{
  const {app,store}=o;
  createInviteSchema(store.db);
+ createArcUserSyncSchema(store.db);
  const available:RequestHandler=(_q,r,n)=>enabled()?n():r.sendStatus(404);
  type Invite={id:string;created_at:number;signup_count:number;revoked_at:number|null;active:number};
  const adminPage=(res:Response,code?:string,status=200,notice='')=>{
@@ -136,7 +138,8 @@ export function registerInviteSignup(o:Options):void{
   store.db.exec('BEGIN IMMEDIATE');
   try {
    if(!inviteActive(store,code)||count(store,'users')>=MAX_USERS||store.db.prepare('SELECT id FROM users WHERE lower(username)=?').get(username)){store.db.exec('ROLLBACK');return render(req,res,400,'사용할 수 없는 초대 링크 또는 사용자 이름입니다.',returnTo);}
-   store.createUser(username,password);
+   const created=store.createUser(username,password);
+   enqueueArcUserSync(store.db,created);
    if(store.db.prepare('UPDATE signup_invite_history SET signup_count=signup_count+1 WHERE code_hash=? AND revoked_at IS NULL').run(hash(code)).changes!==1)throw Error('invite_history_missing');
    store.db.exec('COMMIT');
   }catch{store.db.exec('ROLLBACK');return render(req,res,503,'가입할 수 없습니다.',returnTo);}

@@ -183,7 +183,7 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
  process.umask(0o077);
  const socket=process.env.ARC_AUTH_SOCKET,dbPath=process.env.ARC_AUTH_DB,navigationSocket=process.env.ARC_NAVIGATION_SOCKET;
  if(Boolean(socket)===Boolean(dbPath))throw Error('Configure exactly one ARC authority');
- let query,web,authorityStore,receiptTimer;
+ let query,web,authorityStore,receiptTimer,stopUserSync=()=>{};
  const navIds=new Set((process.env.ARC_NAVIGATION_DEVICE_IDS??'').split(',').filter(Boolean));
  if(navigationSocket&&(!dbPath||!navIds.size||navIds.size>16||[...navIds].some(id=>!(/^[A-Za-z0-9_-]{1,80}$/.test(id)))))throw Error('Explicit ARC navigation device IDs required');
  if(dbPath){
@@ -211,6 +211,12 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
   const navigate=bridge?createArcNavigation(authorityStore.db,publicBase+'/arc/mcp',(owner,device,action)=>bridge('boundNavigate',owner,device,action)):undefined;
   const authority=createArcAuthority(authorityStore.db,publicBase+'/arc/mcp',navigate);
   query=async(op,...args)=>authority({op,args});
+  if(bridge){
+   try{
+    const {startArcUserSync}=await import('../../packages/relay/dist/features/arc-user-sync.js');
+    stopUserSync=startArcUserSync(authorityStore.db,bridge,{intervalMs:Number(process.env.ARC_USER_SYNC_INTERVAL_MS??2000)}).stop;
+   }catch{console.error('ARC user sync unavailable');}
+  }
  }else query=arcAuthClient(socket);
  const catalog=JSON.parse(readFileSync(new URL('./android-tools.json',import.meta.url),'utf8'));
  const {WebSocketServer}=createRequire(import.meta.url)('ws');
@@ -227,7 +233,7 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
  async function stop(){
   if(stopping)return;stopping=true;console.log('ARC shutting down: draining requests');
   const timer=setTimeout(()=>{console.error('ARC shutdown deadline exceeded');process.exit(1);},8500);
-  try{stopControl();stopStatus();await relay.close();clearInterval(receiptTimer);authorityStore?.close();audit.close();clearTimeout(timer);console.log('ARC shutdown complete');process.exit(0);}
+  try{stopControl();stopStatus();stopUserSync();await relay.close();clearInterval(receiptTimer);authorityStore?.close();audit.close();clearTimeout(timer);console.log('ARC shutdown complete');process.exit(0);}
   catch{clearTimeout(timer);console.error('ARC shutdown failed');process.exit(1);}
  }
  process.on('SIGTERM',stop);process.on('SIGINT',stop);
