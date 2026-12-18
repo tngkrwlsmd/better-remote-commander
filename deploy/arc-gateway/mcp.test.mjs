@@ -16,6 +16,29 @@ const base='https://arc.example.test';
 const catalog=JSON.parse(readFileSync(new URL('./android-tools.json',import.meta.url),'utf8'));
 const listen=s=>new Promise(r=>s.listen(0,'127.0.0.1',()=>r(s.address().port)));
 const close=s=>new Promise(r=>{s.close(r);s.closeAllConnections?.();});
+test('ARC discovery metadata accepts GET and HEAD without widening MCP access',async()=>{
+ const hub={list:()=>[],resolve:()=>null,invoke:async()=>{throw Error('unexpected invocation');},attach:()=>{}};
+ const relay=createArcRelay({dbPath:':memory:',publicBase:base,catalog,reverseHub:hub});
+ const origin='http://127.0.0.1:'+await listen(relay.server);
+ try{
+  const expected={resource:base+'/arc/mcp',authorization_servers:[base],scopes_supported:['mcp:tools'],resource_name:'Android Remote Control (ARC)'};
+  for(const path of ['/.well-known/oauth-protected-resource/arc/mcp','/arc','/arc/']){
+   const get=await fetch(origin+path);
+   assert.equal(get.status,200);assert.deepEqual(await get.json(),expected);
+   const head=await fetch(origin+path,{method:'HEAD'});
+   assert.equal(head.status,200,path);
+   for(const header of ['content-type','cache-control'])assert.equal(head.headers.get(header),get.headers.get(header));
+   assert.equal(await head.text(),'');
+   const post=await fetch(origin+path,{method:'POST'});
+   assert.equal(post.status,405);assert.equal(post.headers.get('allow'),'GET, HEAD');
+  }
+  assert.equal((await fetch(origin+'/health')).status,200);
+  assert.equal((await fetch(origin+'/health',{method:'HEAD'})).status,405);
+  assert.equal((await fetch(origin+'/arc/mcp')).status,401);
+  assert.equal((await fetch(origin+'/.well-known/oauth-protected-resource')).status,404);
+ }finally{await relay.close();}
+});
+
 test('single ARC endpoint lists, selects and explicitly routes both devices, while isolating OAuth owners and sessions',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'arc-multiplex-')),dbPath=join(dir,'db.sqlite');
  const db=new DatabaseSync(dbPath);

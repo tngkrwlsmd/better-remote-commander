@@ -94,7 +94,8 @@ export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,revers
   }
   if(draining)return json(res,503,{error:'relay_draining',message:'Request was not dispatched; retry after maintenance'},{'Retry-After':'5',Connection:'close'});
   if(path===metadataPath||path==='/arc'||path==='/arc/'){
-   if(req.method!=='GET')return json(res,405,{error:'method_not_allowed'},{Allow:'GET'});
+   if(req.method!=='GET'&&req.method!=='HEAD')return json(res,405,{error:'method_not_allowed'},{Allow:'GET, HEAD'});
+   // node:http omits the body for HEAD while preserving the GET response headers.
    return json(res,200,{resource:route.audience,authorization_servers:[base],scopes_supported:[SCOPE],resource_name:'Android Remote Control (ARC)'});
   }
   if(path!=='/arc/mcp')return json(res,404,{error:'not_found'});
