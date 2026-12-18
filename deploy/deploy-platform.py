@@ -122,9 +122,16 @@ def arc_host_port(state):
     """Validate the actual container's host binding (including restoration of legacy images)."""
     if state.get('HostConfig', {}).get('NetworkMode') == 'host':
         return 8889
-    bindings = state.get('NetworkSettings', {}).get('Ports', {}).get('8889/tcp')
+    ports = state.get('NetworkSettings', {}).get('Ports', {})
+    bindings = None
+    for internal in ('3000/tcp', '8889/tcp'):
+        candidate_bindings = ports.get(internal)
+        if candidate_bindings is not None:
+            if bindings is not None:
+                raise Refused('ARC must expose a single internal port')
+            bindings = candidate_bindings
     if not isinstance(bindings, list) or len(bindings) != 1:
-        raise Refused('ARC internal TCP 8889 must have exactly one host binding')
+        raise Refused('ARC internal TCP 3000/8889 must have exactly one host binding')
     binding = bindings[0]
     if not isinstance(binding, dict) or binding.get('HostIp') != '127.0.0.1':
         raise Refused('ARC port must be published on host loopback only')

@@ -135,17 +135,18 @@ class Deployment(unittest.TestCase):
 
     def test_arc_host_port_detects_old_new_and_rejects_public_bindings(self):
         self.assertEqual(d.arc_host_port({'HostConfig':{'NetworkMode':'host'}}),8889)
-        for port in ('8889','8789'):
-            fixture={'NetworkSettings':{'Ports':{'8889/tcp':[{'HostIp':'127.0.0.1','HostPort':port}]}}}
-            self.assertEqual(d.arc_host_port(fixture),int(port))
+        for internal in ('3000/tcp','8889/tcp'):
+            for port in ('8889','8789'):
+                fixture={'NetworkSettings':{'Ports':{internal:[{'HostIp':'127.0.0.1','HostPort':port}]}}}
+                self.assertEqual(d.arc_host_port(fixture),int(port))
         for bindings in (None,[],[{'HostIp':'0.0.0.0','HostPort':'8789'}],[{'HostIp':'127.0.0.1','HostPort':'8790'}],[{'HostIp':'127.0.0.1','HostPort':'8789'}]*2):
             with self.subTest(bindings=bindings),self.assertRaises(d.Refused):
                 d.arc_host_port({'NetworkSettings':{'Ports':{'8889/tcp':bindings}}})
 
     def test_arc_readiness_uses_running_container_host_port(self):
-        for port in ('8889','8789'):
+        for internal, port in (('3000/tcp','8789'),('8889/tcp','8889'),('8889/tcp','8789')):
             seen=[]
-            state={'Image':'verified','State':{'Health':{'Status':'healthy'}},'NetworkSettings':{'Ports':{'8889/tcp':[{'HostIp':'127.0.0.1','HostPort':port}]}}}
+            state={'Image':'verified','State':{'Health':{'Status':'healthy'}},'NetworkSettings':{'Ports':{internal:[{'HostIp':'127.0.0.1','HostPort':port}]}}}
             class Response:
                 def __init__(self,status):self.status=status
                 def __enter__(self):return self
