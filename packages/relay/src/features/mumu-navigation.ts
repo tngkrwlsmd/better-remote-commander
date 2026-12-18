@@ -29,10 +29,9 @@ function readBinding(path:string,device:string):Binding|undefined {
 
 /** Owner-configured, exact device binding; never accept a client-supplied host, path or command. */
 export function createMuMuNavigator(hub:DeviceHub,store:SqliteStore,audience:string,configPath:string){
-  const busy=new Set<string>();
+  const navigate=createBoundMuMuNavigator(hub,store,configPath);
   return async (hash:string,arcId:string,action:string)=>{
-    const binding=readBinding(configPath,arcId);
-    if(!binding)return null;
+    if(!readBinding(configPath,arcId))return null;
     if(!/^[a-f0-9]{64}$/.test(hash)||!id(arcId)||!['home','recents','probe_home','probe_recents'].includes(action))return error('Invalid MuMu navigation request.');
     const db=store.db;
     const row=db.prepare("SELECT t.user_id,t.client_id,t.resource,t.scopes,t.expires_at,t.revoked FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.kind='access' AND t.resource=?").get(hash,audience);
@@ -53,6 +52,18 @@ export function createMuMuNavigator(hub:DeviceHub,store:SqliteStore,audience:str
     }
     if(!store.getUser(userId))return error('MuMu navigation is not authorized.');
     if(!db.prepare('SELECT 1 FROM arc_reverse_devices WHERE device_id=? AND user_id=? AND enabled=1').get(arcId,userId))return error('MuMu navigation is not authorized.');
+    return navigate(userId,arcId,action,clientId);
+  };
+}
+
+/** Host side of the split bridge. The private socket is the service boundary;
+ * there is no ARC data, credential hash, path, host ID or command input. */
+export function createBoundMuMuNavigator(hub:DeviceHub,store:SqliteStore,configPath:string){
+  const busy=new Set<string>();
+  return async (userId:string,arcId:string,action:string,clientId='arc-service')=>{
+    const binding=readBinding(configPath,arcId);
+    if(!binding)return null;
+    if(!id(userId)||!id(arcId)||!['home','recents','probe_home','probe_recents'].includes(action)||!store.getUser(userId))return error('MuMu navigation is not authorized.');
     const host=hub.get(binding.hostDeviceId),registration=store.getDevice(binding.hostDeviceId);
     if(!host||host.ownerId!==userId||!host.info.platform.startsWith('win32')||!registration||registration.user_id!==userId||registration.paused)return error('Bound MuMu host is offline, paused or not authorized.');
     if(busy.has(binding.hostDeviceId))return error('Bound MuMu host navigation is busy.');

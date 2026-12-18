@@ -123,7 +123,7 @@ export function sidebar(title: string, lang:'en'|'ko'='en',ctx?:import('./worksp
   const ko:Record<string,string>={'WORKSPACE':'작업 공간','INTEGRATIONS':'연동','ACCESS':'접근 관리','Overview':'BRC · 내 컴퓨터','ARC devices':'ARC · 내 Android 기기','Devices':'컴퓨터 목록','Privacy':'개인정보보호','Recent activity':'MCP 호출 기록','Pair a device':'컴퓨터 등록','Plugin marketplace':'플러그인 마켓','Skill library':'스킬 라이브러리','Private links':'비공개 링크','OAuth clients':'OAuth 클라이언트','API keys':'API 키','Admin navigation':'관리 메뉴','Security':'보안'};
   const tr=(value:string)=>lang==='ko'?(ko[value]??value):value;
   const skillsOn = process.env.BRC_SKILLS === '1';
-  const menu = (ctx?.console?ADMIN_NAV:NAV).map((g) => `<div class="nav-head">${tr(g.heading)}</div>` + g.items.filter((i) => (!i.skills || skillsOn) && (i.href!=='/admin/invite'||process.env.BRC_INVITES_ENABLED==='1') && (i.href!=='/admin/arc'||process.env.BRC_ARC_ADMIN==='1')).map((i) => {
+  const menu = (ctx?.console?ADMIN_NAV:NAV).map((g) => `<div class="nav-head">${tr(g.heading)}</div>` + g.items.filter((i) => (!i.skills || skillsOn) && (i.href!=='/admin/invite'||process.env.BRC_INVITES_ENABLED==='1') && (i.href!=='/admin/arc'||process.env.BRC_ARC_ADMIN==='1') && (process.env.BRC_ARC_ISOLATED!=='1'||!['/arc/manage','/admin/arc'].includes(i.href))).map((i) => {
     const on = ctx?.console? (ctx.path===i.href || (i.href!=='/admin' && ctx.path.startsWith(i.href+'/'))):i.titles.includes(title);
     return `<a class="nav-link${on ? ' active' : ''}" href="${i.href}"${on ? ' aria-current="page"' : ''}>${svg(i.icon)}${tr(i.label)}</a>`;
   }).join('')).join('');

@@ -33,7 +33,7 @@ test('single ARC ingress serves independent MFA login, registration, keys, OAuth
   assert.equal((await post('/arc/auth/login',{username:'owner',password:'fixture-password',factor:recovery[0]},undefined,'https://attacker.example')).status,403);
   const login=await post('/arc/auth/login',{username:'owner',password:'fixture-password',factor:recovery[0],returnTo:'/arc/manage'});
   assert.equal(login.status,302);assert.match(login.headers.get('set-cookie'),/^arc_session=.+Path=\/arc;.*HttpOnly.*Secure/);
-  const cookie=login.headers.get('set-cookie').split(';')[0],manage=await (await get('/arc/manage',cookie)).text();
+  const cookie=login.headers.get('set-cookie').split(';')[0],manage=await (await get('/arc/manage?register=1',cookie)).text();
   assert.match(manage,/Android Remote Control \(ARC\)/);assert.doesNotMatch(manage,/Better Remote Commander|href="\/auth\//);
   const csrf=manage.match(/name="csrf" value="([^"]+)"/)[1];
   assert.equal((await post('/arc/manage',{action:'issue',name:'Phone',csrf:'invalid'},cookie)).status,403);

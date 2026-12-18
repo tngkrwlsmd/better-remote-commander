@@ -7,3 +7,12 @@ import { createArcAuthority } from 'brc-shared/arc-authority';
 export function startArcAuth(db:DatabaseSync,path:string,audience:string,navigate?:(hash:string,device:string,action:string)=>Promise<unknown>,onUnregisterComplete?:()=>void) {
   return serveArcAuth(path,createArcAuthority(db,audience,navigate,onUnregisterComplete));
 }
+
+/** Independent ARC can only ask BRC to perform a configured host navigation. */
+export function startArcNavigationBridge(path:string,navigate:(owner:string,device:string,action:string)=>Promise<unknown>){
+ return serveArcAuth(path,q=>{
+  if(q.op==='ping')return true;
+  if(q.op!=='boundNavigate')throw Error('unsupported bridge query');
+  return navigate(q.args[0],q.args[1],q.args[2]);
+ });
+}

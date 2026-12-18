@@ -1,0 +1,75 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createHash,randomBytes} from 'node:crypto';
+import {SqliteStore} from '../dist/store/sqlite.js';
+import {buildRelay} from '../dist/app.js';
+import {createReverseSchema,redeemArcCode,issueArcCode} from '../dist/features/arc-owner.js';
+import {createArcNavigation,createArcAuthority} from 'brc-shared/arc-authority';
+import {arcAuthClient,validArcAuthQuery} from 'brc-shared/arc-auth-rpc';
+import {startArcNavigationBridge} from '../dist/features/arc-auth.js';
+import {createBoundMuMuNavigator} from '../dist/features/mumu-navigation.js';
+const origin='https://separated.example.test',hash=s=>createHash('sha256').update(s).digest('hex');
+test('split MuMu bridge receives only ARC-authorized owner/device/action and BRC verifies host ownership',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'arc-boundary-'));
+ const arc=new SqliteStore(':memory:'),brc=new SqliteStore(':memory:');
+ const user=brc.createUser('owner','fixture-password').id,other=brc.createUser('other','fixture-other').id;
+ const old=brc.db.prepare('SELECT * FROM users WHERE id=?').get(user);
+ arc.db.prepare('INSERT INTO users VALUES(?,?,?,?)').run(old.id,old.username,old.password_hash,old.created_at);
+ const outsider=arc.createUser('outsider','fixture-password').id;
+ createReverseSchema(arc.db);
+ const dev=redeemArcCode(arc.db,issueArcCode(arc.db,user,'MuMu','phone'));
+ const token='arc_at_'+randomBytes(32).toString('base64url'),foreign='arc_at_'+randomBytes(32).toString('base64url');
+ const mint=(t,u,client)=>arc.db.prepare("INSERT INTO tokens(token_hash,kind,client_id,user_id,scopes,resource,expires_at,created_at) VALUES(?,'access',?,?,'mcp:tools',?,?,?)").run(hash(t),client,u,origin+'/arc/mcp',Date.now()+60000,Date.now());
+ mint(token,user,'c');mint(foreign,outsider,'foreign');
+ const config=join(dir,'mu.json');writeFileSync(config,JSON.stringify([{arcDeviceId:dev.device_id,hostDeviceId:'host',scriptPath:'C:\\ARC\\navigation.ps1'.replaceAll('\\\\','\\')}]));
+ let calls=0,owner=user,paused=0;
+ const hub={get:id=>id==='host'?{ownerId:owner,info:{platform:'win32/x64',name:'PC'},tools:[{name:'run_command'}]}:undefined,call:async(_id,tool,args)=>{assert.equal(tool,'run_command');calls++;return {content:[],structuredContent:{exitCode:0,commandExecuted:true,stdout:'ARC_MUMU_NAV_OK '+args.argv.at(-1)}};}};
+ const hostStore={db:brc.db,operationRisk:{start:()=>undefined,finish:()=>{}},getUser:id=>brc.getUser(id),getDevice:id=>id==='host'?{user_id:owner,paused}:null,audit:()=>{},touchDevice:()=>{}};
+ const socket=join(dir,'navigation.sock'),server=startArcNavigationBridge(socket,createBoundMuMuNavigator(hub,hostStore,config));await once(server,'listening');
+ try{
+  const client=arcAuthClient(socket);
+  await assert.rejects(()=>client('allDevices'));
+  await assert.rejects(()=>client('access',hash(token)));
+  assert.equal(validArcAuthQuery({op:'boundNavigate',args:[user,dev.device_id,'shell']}),false);
+  const nav=createArcNavigation(arc.db,origin+'/arc/mcp',(id,device,action)=>client('boundNavigate',id,device,action));
+  assert.equal((await nav(hash('unknown'),dev.device_id,'home')).isError,true);
+  assert.equal((await nav(hash(foreign),dev.device_id,'home')).isError,true);
+  arc.db.prepare("INSERT INTO oauth_clients VALUES('c',NULL,'{}',?)").run(Date.now());
+  arc.db.prepare("INSERT INTO security_client_access VALUES('c','read',NULL)").run();
+  assert.equal((await nav(hash(token),dev.device_id,'home')).isError,true);
+  arc.db.prepare("UPDATE security_client_access SET mode='full',device_ids='[]'").run();
+  assert.equal((await nav(hash(token),dev.device_id,'home')).isError,true);
+  arc.db.prepare("UPDATE security_client_access SET device_ids=?").run(JSON.stringify(['arc:'+dev.device_id]));
+  assert.equal((await nav(hash(token),dev.device_id,'probe_home')).ready,true);
+  assert.equal(calls,0);
+  owner=other;assert.equal((await nav(hash(token),dev.device_id,'home')).isError,true);
+  owner=user;paused=1;assert.equal((await nav(hash(token),dev.device_id,'home')).isError,true);paused=0;
+  assert.match((await nav(hash(token),dev.device_id,'home')).content[0].text,/verified via MuMu/);assert.equal(calls,1);
+  arc.db.prepare("UPDATE arc_reverse_devices SET enabled=0").run();
+  assert.equal((await nav(hash(token),dev.device_id,'recents')).isError,true);assert.equal(calls,1);
+  assert.equal(brc.db.prepare("SELECT 1 FROM sqlite_master WHERE name='arc_reverse_devices'").get(),undefined);
+ }finally{await new Promise(resolve=>server.close(resolve));arc.close();brc.close();rmSync(dir,{recursive:true,force:true});}
+});
+test('isolated BRC rejects ARC management and OAuth, retains BRC functions',async()=>{
+ const previous=process.env.BRC_ARC_ISOLATED;process.env.BRC_ARC_ISOLATED='1';
+ let relay;
+ try{
+  relay=buildRelay({port:0,host:'127.0.0.1',publicUrl:origin,trustProxy:false,dbFile:':memory:',sessionSecret:'fixture-session-secret',adminUser:'owner',adminPassword:'fixture-password',relayVersion:'test'},()=>{});
+  relay.http.listen(0,'127.0.0.1');await once(relay.http,'listening');
+  const base='http://127.0.0.1:'+relay.http.address().port;
+  for(const path of ['/arc','/arc/manage','/arc/enroll','/admin/arc','/.well-known/oauth-authorization-server/arc','/.well-known/oauth-protected-resource/arc/mcp'])assert.equal((await fetch(base+path,{redirect:'manual'})).status,404,path);
+  assert.equal((await fetch(base+'/health')).status,200);
+  const resource=await(await fetch(base+'/.well-known/oauth-protected-resource/mcp')).json();assert.equal(resource.resource,origin+'/mcp');
+  const a=await fetch(base+'/device/unregister/status',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer arc_dev_'+randomBytes(32).toString('base64url')},body:JSON.stringify({kind:'arc'})});assert.equal(a.status,401);
+  const redir='https://client.example.test/cb';
+  const reg=await fetch(base+'/register',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({client_name:'fixture',redirect_uris:[redir],token_endpoint_auth_method:'none'})});assert.equal(reg.status,201);
+  const client=await reg.json(),verifier=randomBytes(32).toString('base64url');
+  const q=new URLSearchParams({response_type:'code',client_id:client.client_id,redirect_uri:redir,code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',scope:'mcp:tools',resource:origin+'/arc/mcp'});
+  const auth=await fetch(base+'/authorize?'+q,{redirect:'manual'});
+  assert.notEqual(auth.status,200);assert.doesNotMatch(auth.headers.get('location')??'',/auth\/login/);
+ }finally{await relay?.close();if(previous===undefined)delete process.env.BRC_ARC_ISOLATED;else process.env.BRC_ARC_ISOLATED=previous;}
+});

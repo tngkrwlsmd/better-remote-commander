@@ -1,6 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { accountState, clientServiceAccess } from './service-auth-state.js';
 import { validArcAuthQuery, type ArcAuthQuery } from './arc-auth-rpc.js';
+import { validateOAuthAccess,type AccessRecord } from './oauth-access.js';
+import { allowedDevice,parseClientAccess } from './client-access.js';
 import { handleDeviceUnregister } from './device-unregister.js';
 
 /** Narrow ARC authorization queries. Database ownership belongs to the caller. */
@@ -47,4 +49,29 @@ export function createArcAuthority(db:DatabaseSync,audience:string,navigate?:(ha
       case 'allDevices':return db.prepare('SELECT device_id,name,user_id,enabled,token_hash FROM arc_reverse_devices WHERE user_id IN (SELECT id FROM users) LIMIT 2001').all().map(row=>accountState(db,String(row.user_id))==='active'?row:{...row,enabled:0});
     }
   };
+}
+
+
+// The split service validates ARC credentials and device policy before dispatching
+// only the already-authorized owner, device ID and fixed action to the BRC host.
+export function createArcNavigation(db:DatabaseSync,audience:string,dispatch:(owner:string,device:string,action:string)=>Promise<unknown>){
+ const authority=createArcAuthority(db,audience);
+ const denied=()=>({isError:true,content:[{type:'text',text:'MuMu navigation is not authorized.'}]});
+ return async(hash:string,device:string,action:string)=>{
+  if(!validArcAuthQuery({op:'mumuNavigate',args:[hash,device,action]}))return denied();
+  const record=authority({op:'access',args:[hash]}) as {row:AccessRecord;policy:{mode:unknown;device_ids:unknown}}|null;
+  const access=validateOAuthAccess(record?.row,audience);
+  let owner:string;
+  if(access){
+   const policy=parseClientAccess(record!.policy);
+   if(!access.scopes.includes('mcp:tools')||policy.mode!=='full'||!allowedDevice(policy,'arc',device))return denied();
+   owner=access.userId;
+  }else{
+   const key=authority({op:'apiKey',args:[hash]}) as {userId:string}|null;
+   if(!key||typeof key.userId!=='string')return denied();
+   owner=key.userId;
+  }
+  if(!authority({op:'device',args:[owner,device]}))return denied();
+  return dispatch(owner,device,action);
+ };
 }

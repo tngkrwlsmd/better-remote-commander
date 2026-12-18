@@ -71,7 +71,7 @@ export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketS
  const base=new URL(publicBase).origin;
  const issuer=arcOAuthIssuer(publicBase,oauthIssuer);
  const hostNavigate=query&&navigationEnabled?async(b,name,args,authorization,invokeNative)=>{
-   if(!navigationEnabled())return null;
+   if(!navigationEnabled(b.deviceId))return null;
    const action=name==='android_press_home'?'home':name==='android_press_recents'?'recents':null;
    if(!action)return null;
    if(Object.keys(args).length!==0)return {isError:true,content:[{type:'text',text:'Invalid navigation arguments.'}]};
@@ -181,9 +181,11 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
  const publicBase=process.env.ARC_PUBLIC_ORIGIN;
  if(!publicBase)throw Error('ARC_PUBLIC_ORIGIN required');
  process.umask(0o077);
- const socket=process.env.ARC_AUTH_SOCKET,dbPath=process.env.ARC_AUTH_DB;
+ const socket=process.env.ARC_AUTH_SOCKET,dbPath=process.env.ARC_AUTH_DB,navigationSocket=process.env.ARC_NAVIGATION_SOCKET;
  if(Boolean(socket)===Boolean(dbPath))throw Error('Configure exactly one ARC authority');
  let query,web,authorityStore;
+ const navIds=new Set((process.env.ARC_NAVIGATION_DEVICE_IDS??'').split(',').filter(Boolean));
+ if(navigationSocket&&(!dbPath||!navIds.size||navIds.size>16||[...navIds].some(id=>!(/^[A-Za-z0-9_-]{1,80}$/.test(id)))))throw Error('Explicit ARC navigation device IDs required');
  if(dbPath){
   const secretPath=process.env.ARC_SESSION_SECRET_FILE;
   if(!secretPath||!lstatSync(secretPath).isFile()||(lstatSync(secretPath).mode&0o077)!==0)throw Error('Private ARC session secret file required');
@@ -199,17 +201,19 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
   }finally{check.close();}
   const {SqliteStore}=await import('../../packages/relay/dist/store/sqlite.js');
   const {createArcWebAuthority}=await import('../../packages/relay/dist/arc-web.js');
-  const {createArcAuthority}=await import('brc-shared/arc-authority');
+  const {createArcAuthority,createArcNavigation}=await import('brc-shared/arc-authority');
   authorityStore=new SqliteStore(dbPath);
   web=createArcWebAuthority(authorityStore,publicBase,readFileSync(secretPath,'utf8').trim()).app;
-  const authority=createArcAuthority(authorityStore.db,publicBase+'/arc/mcp');
+  const bridge=navigationSocket?arcAuthClient(navigationSocket):undefined;
+  const navigate=bridge?createArcNavigation(authorityStore.db,publicBase+'/arc/mcp',(owner,device,action)=>bridge('boundNavigate',owner,device,action)):undefined;
+  const authority=createArcAuthority(authorityStore.db,publicBase+'/arc/mcp',navigate);
   query=async(op,...args)=>authority({op,args});
  }else query=arcAuthClient(socket);
  const catalog=JSON.parse(readFileSync(new URL('./android-tools.json',import.meta.url),'utf8'));
  const {WebSocketServer}=createRequire(import.meta.url)('ws');
  process.umask(0o077);
  const audit=createArcAudit(process.env.ARC_AUDIT_DB??'/run/arc-status/arc-audit.sqlite');
- const relay=createArcRelay({publicBase,oauthIssuer:dbPath?publicBase+'/arc':process.env.ARC_OAUTH_ISSUER,unregisterEnabled:!!dbPath||process.env.ARC_UNREGISTER_ROUTE==='1',catalog,WebSocketServer,audit,query,web,navigationEnabled:socket?()=>existsSync(join(dirname(socket),"mumu-navigation.json")):undefined});
+ const relay=createArcRelay({publicBase,oauthIssuer:dbPath?publicBase+'/arc':process.env.ARC_OAUTH_ISSUER,unregisterEnabled:!!dbPath||process.env.ARC_UNREGISTER_ROUTE==='1',catalog,WebSocketServer,audit,query,web,navigationEnabled:socket?()=>existsSync(join(dirname(socket),"mumu-navigation.json")):navigationSocket?id=>navIds.has(id):undefined});
  const {server,hub}=relay;
  const stopStatus=publishArcStatus(undefined,hub);
  server.once('close',stopStatus);

@@ -100,6 +100,11 @@ export interface Relay { http: HttpServer; privateHttp?: HttpServer; hub: Device
 
 export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) => void): Relay {
   const store = new SqliteStore(cfg.dbFile);
+  const isolated=process.env.BRC_ARC_ISOLATED==='1';
+  if(isolated){
+    for(const table of ['arc_reverse_devices','arc_enrollment_codes','arc_account_pending'])if(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)&&store.db.prepare('SELECT 1 FROM '+table+' LIMIT 1').get()){store.close();throw Error('ARC migration and detachment required');}
+    if(store.db.prepare("SELECT 1 FROM tokens WHERE resource LIKE '%/arc/mcp' LIMIT 1").get()||store.db.prepare("SELECT 1 FROM api_keys WHERE service='arc' LIMIT 1").get()){store.close();throw Error('ARC credential detachment required');}
+  }
   const activityStreams = new ActivityStreams(store);
   const admin = store.upsertUser(cfg.adminUser, cfg.adminPassword);
   const security = new SecurityState(store.db, cfg.sessionSecret);
@@ -134,6 +139,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     next();
   });
 
+  if(isolated)app.use((req,res,next)=>/^\/(?:arc(?:\/|$)|admin\/arc(?:\/|$)|\.well-known\/oauth-(?:authorization-server|protected-resource)\/arc(?:\/|$))/i.test(req.path)?res.status(404).json({error:'not_found'}):next());
   app.get('/health', (_req,res)=>res.json({ok:true}));
   app.get('/ready', (_req,res)=>res.status(draining?503:200).json({ready:!draining}));
   app.use((_req,res,next)=>{
@@ -197,7 +203,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.use('/register', limit('register', 10, 100));
   app.use('/token', limit('token', 60, 600));
   app.use('/revoke', limit('revoke', 30, 300));
-  registerUnregisterRoutes(app,store.db,limit('device_unregister',120,1200),(kind,id)=>{if(kind==='brc')hub.get(id)?.socket.close(4410,'registration removal pending');},()=>{finishRemovedAccounts(store.db,admin.id);});
+  registerUnregisterRoutes(app,store.db,limit('device_unregister',120,1200),(kind,id)=>{if(kind==='brc')hub.get(id)?.socket.close(4410,'registration removal pending');},()=>{finishRemovedAccounts(store.db,admin.id);},isolated?'brc':undefined);
   app.use('/device/start', limit('device_start', 10, 100));
   app.use('/device/poll', limit('device_poll', 180, 1200, true));
   const crossSite = (req: Request) => {
@@ -218,7 +224,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
       res.type('html').send(pages.consentPage(pendingId, client.client_name ?? client.client_id, client.redirect_uris?.[0] ?? '', scopes, sessions.csrfToken(res.req))),
     issuer: cfg.publicUrl,
     resource: oauthResource('/mcp'),
-    allowedResources: ['/mcp', '/arc/mcp'].map(oauthResource),
+    allowedResources: (isolated?['/mcp']:['/mcp','/arc/mcp']).map(oauthResource),
   });
 
   // Publish OAuth metadata explicitly so ChatGPT sees the current MCP OAuth 2.1 contract.
@@ -726,7 +732,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.get('/admin', operatorOnly, (_req,res)=>{
     const users=store.db.prepare('SELECT COUNT(*) AS n FROM users').get() as {n:number};
     const clients=store.db.prepare('SELECT COUNT(*) AS n FROM oauth_clients').get() as {n:number};
-    res.type('html').send(dashboard(users.n,brcInventory(),arcInventory(store.db),clients.n));
+    res.type('html').send(dashboard(users.n,brcInventory(),isolated?[]:arcInventory(store.db),clients.n,isolated));
   });
   app.get('/admin/accounts',operatorOnly,(_req,res)=>{
     const users=store.db.prepare('SELECT id,username,created_at FROM users ORDER BY username').all() as unknown as {id:string;username:string;created_at:number}[];
@@ -798,12 +804,12 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.get('/admin/brc/confirm',operatorOnly,(req,res)=>adminDeviceAction(req,res));
   app.post('/admin/brc/confirm',operatorOnly,requireCsrf,(req,res)=>adminDeviceAction(req,res));
 
-  registerArcOwnerRoutes({app,db:store.db,currentUser,requireLogin,requireCsrf,rateLimit:limit('arc_owner',30,120),crossSite,publicUrl:cfg.publicUrl});
+  if(!isolated) registerArcOwnerRoutes({app,db:store.db,currentUser,requireLogin,requireCsrf,rateLimit:limit('arc_owner',30,120),crossSite,publicUrl:cfg.publicUrl});
   registerInviteSignup({app,store,publicOrigin:publicUrl.origin,operatorOnly,requireCsrf,rateLimit:limit('signup',5,30),linkRateLimit:limit('signup_link',20,120),issueRateLimit:limit('signup_issue',30,120,false,'/admin/invite'),cancelRateLimit:limit('signup_cancel',30,120,false,'/admin/invite'),deleteRateLimit:limit('signup_history_delete',30,120,false,'/admin/invite'),currentUser,audit:event});
   /* ---------- Administrator security ---------- */
   const requireSecurityAdmin = (req: Request, res: Response, next: NextFunction) =>
     currentUser(req) === admin.id ? next() : res.status(403).type('html').send(pages.messagePage('접근 거부', '관리자 로그인이 필요합니다.', false));
-  if (process.env.BRC_ARC_ADMIN === '1') registerArcAdminRoutes({
+  if (!isolated && process.env.BRC_ARC_ADMIN === '1') registerArcAdminRoutes({
     app,db:store.db,requireLogin,requireAdmin:requireSecurityAdmin,requireCsrf,
     rateLimit:limit('arc_admin',20,100),crossSite,csrf:req=>sessions.csrfToken(req),
     audit:event
@@ -929,7 +935,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   const renderAccess = (req:Request,res:Response,notice='',status=200) => res.status(status).type('html').send(accessPage(
     store.listClients().map(c => {
       const name=(JSON.parse(c.metadata) as {client_name?:string}).client_name ?? c.client_id;
-      const services=clientServices(store.db,c.client_id,publicUrl.origin);
+      const services=clientServices(store.db,c.client_id,publicUrl.origin).filter(s=>!isolated||s==='brc');
       return services.length?services.map(service=>({id:c.client_id,name,service,policy:clientServiceAccess(store.db,c.client_id,service),devices:policyDevices(service)}))
         :[{id:c.client_id,name,service:null,policy:null,devices:[]}];
     }).flat(),sessions.csrfToken(req),notice));
@@ -941,7 +947,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const user=store.getUser(admin.id);
     if(!user||!verifyPassword(String(req.body?.password??''),user.password_hash)){setupFailures.fail(key);event('access_policy_password_failed',req.ip??'',false);return renderAccess(req,res,'관리자 비밀번호가 올바르지 않습니다.',403);}
     const id=String(req.body?.client_id??''),mode=req.body?.mode,service=req.body?.service;
-    if(!store.getClient(id)||!['read','full'].includes(mode)||!['brc','arc'].includes(service)||!clientServices(store.db,id,publicUrl.origin).includes(service))return renderAccess(req,res,'클라이언트 또는 접근 수준을 확인하세요.',400);
+    if((isolated&&service!=='brc')||!store.getClient(id)||!['read','full'].includes(mode)||!['brc','arc'].includes(service)||!clientServices(store.db,id,publicUrl.origin).includes(service))return renderAccess(req,res,'클라이언트 또는 접근 수준을 확인하세요.',400);
     // The visible checkboxes are the complete allowlist, even if every device is checked.
     if(req.body?.device_scope!==undefined)return renderAccess(req,res,'페이지를 새로고침한 후 다시 저장하세요.',400);
     const raw=req.body?.device_ids;
@@ -1010,7 +1016,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.post('/auth/apikeys',requireLogin,requireCsrf,limit('apikey_create',10,30),(req,res)=>{
     if(crossSite(req))return res.sendStatus(403);
     const service=String(req.body.service??'brc'),days=String(req.body.days??'30');
-    if((service!=='brc'&&service!=='arc')||!['30','90','365','0'].includes(days))return res.sendStatus(400);
+    if((isolated&&service!=='brc')||(service!=='brc'&&service!=='arc')||!['30','90','365','0'].includes(days))return res.sendStatus(400);
     const userId=currentUser(req)!,name=String(req.body.name??'').trim().slice(0,80)||'api-key';
     const {raw}=store.createApiKey(userId,name,service,days==='0'?null:Date.now()+Number(days)*86400000);
     event('api_key_created_'+service,req.ip??'',true,currentUser(req)!);
@@ -1019,7 +1025,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   const revokeKey=(adminMode:boolean)=>(req:Request,res:Response)=>{
     if(crossSite(req))return res.sendStatus(403);
     const service=String(req.body.service??'brc');
-    if(service!=='brc'&&service!=='arc')return res.sendStatus(400);
+    if((isolated&&service!=='brc')||(service!=='brc'&&service!=='arc'))return res.sendStatus(400);
     const userId=adminMode?String(req.body.user_id??''):currentUser(req)!,prefix=String(req.body.prefix??'');
     if(!userId||!store.managedApiKeys(userId).some(k=>k.prefix===prefix&&k.service===service))return res.sendStatus(404);
     store.revokeApiKey(userId,prefix,service);
