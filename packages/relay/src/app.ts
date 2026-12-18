@@ -732,7 +732,8 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.get('/admin', operatorOnly, (_req,res)=>{
     const users=store.db.prepare('SELECT COUNT(*) AS n FROM users').get() as {n:number};
     const clients=store.db.prepare('SELECT COUNT(*) AS n FROM oauth_clients').get() as {n:number};
-    res.type('html').send(dashboard(users.n,brcInventory(),isolated?[]:arcInventory(store.db),clients.n,isolated));
+    const keys=store.db.prepare('SELECT COUNT(*) AS n FROM api_keys'+(isolated?" WHERE service='brc'":'')).get() as {n:number};
+    res.set('Cache-Control','no-store').type('html').send(dashboard(users.n,brcInventory(),isolated?[]:arcInventory(store.db),clients.n,isolated,keys.n,security.failures(),security.recent(eventFilter({period:'24h'})).slice(0,5)));
   });
   app.get('/admin/accounts',operatorOnly,(_req,res)=>{
     const users=store.db.prepare('SELECT id,username,created_at FROM users ORDER BY username').all() as unknown as {id:string;username:string;created_at:number}[];

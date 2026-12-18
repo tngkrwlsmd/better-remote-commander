@@ -209,7 +209,7 @@ test('ARC admin console is operator only and manages accounts, devices, clients,
   assert.equal(adminManagePopover,'<a href="/arc/admin">관리자 콘솔</a><a href="/arc/auth/logout">로그아웃</a>');
   const dash=await get('/arc/admin',adminCookie);assert.equal(dash.status,200);
   assert.match(dash.text,/<div class="shell" data-workspace="operator">/);
-  assert.match(dash.text,/<div class="crumb">관리자 콘솔 \/ <strong>관리자 대시보드<\/strong><\/div>/);
+  assert.match(dash.text,/<div class="crumb">관리자 콘솔 \/ <strong>대시보드<\/strong><\/div>/);
   assert.match(dash.text,/<a class="btn secondary" href="https:\/\/standalone\.example\.test\/admin">BRC<\/a><a class="btn secondary" href="\/arc\/admin">ARC<\/a>/);
   assert.match(dash.text,/<a href="\/arc\/manage">사용자 작업 공간<\/a>/);
   const dashPopover=dash.text.match(/<div class="account-popover">([\s\S]*?)<\/div>/)[1];
@@ -217,7 +217,11 @@ test('ARC admin console is operator only and manages accounts, devices, clients,
   assert.equal(dashPopover,'<a href="/arc/manage">사용자 작업 공간</a><a href="/arc/auth/logout">로그아웃</a>');
   assert.match(dash.text,/<summary class="btn secondary">admin <span class="pill ok">관리자<\/span><\/summary>/);
   for(const href of ['/arc/admin/accounts','/arc/admin/devices','/arc/admin/clients','/arc/admin/apikeys','/arc/admin/security'])assert.ok(dash.text.includes('href="'+href+'"'),href);
-  assert.match(dash.text,/관리자 대시보드/);assert.ok(dash.text.includes('사용자 계정'));forbidden(dash.text);
+  assert.match(dash.text,/<h1>대시보드<\/h1>/);
+  assert.match(dash.text,/<div class="grid admin-stats section"><a class="panel stat" href="\/arc\/admin\/accounts"><span class="muted">사용자 계정<\/span><strong>2<\/strong><\/a><a class="panel stat" href="\/arc\/admin\/devices"><span class="muted">ARC 등록 기기<\/span><strong>0<\/strong><\/a><a class="panel stat" href="\/arc\/admin\/clients"><span class="muted">OAuth 클라이언트<\/span><strong>0<\/strong><\/a><a class="panel stat" href="\/arc\/admin\/apikeys"><span class="muted">전체 API 키<\/span><strong>0<\/strong><\/a><\/div>/);
+  assert.match(dash.text,/<div class="device-grid section"><div class="panel"><div class="section-head"><h2>ARC 기기 현황<\/h2><a href="\/arc\/admin\/devices">전체 보기<\/a><\/div><p>온라인 0대 · 오프라인 0대<\/p><p>등록 활성 0대 · 비활성 0대<\/p><\/div><div class="panel"><div class="section-head"><h2>보안 요약<\/h2><a href="\/arc\/admin\/security">전체 보기<\/a><\/div><p class="ok">최근 24시간 확인이 필요한 차단 \/ 실패 기록 0건<\/p><div class="table-wrap"><table><thead><tr><th>시간 \(KST\)<\/th><th>이벤트<\/th><th>IP<\/th><th>결과<\/th><\/tr><\/thead>/);
+  assert.doesNotMatch(dash.text,/관리자 대시보드/);
+  forbidden(dash.text);
   // accounts
   const accounts=await get('/arc/admin/accounts',adminCookie);assert.equal(accounts.status,200);
   assert.match(accounts.text,/member/);assert.match(accounts.text,/일반 사용자/);assert.match(accounts.text,/href="\/arc\/admin\/accounts\/confirm\?id=/);forbidden(accounts.text);

@@ -70,7 +70,7 @@ const ARC_NAV: { heading: string; items: { href: string; label: string; icon: Ic
 
 const ARC_ADMIN_NAV: { heading: string; items: { href: string; label: string; icon: IconName; titles: string[] }[] }[] = [
   { heading: '운영', items: [
-    { href: '/arc/admin', label: '대시보드', icon: 'overview', titles: ['관리자 대시보드'] },
+    { href: '/arc/admin', label: '대시보드', icon: 'overview', titles: ['대시보드'] },
     { href: '/arc/admin/accounts', label: '사용자 계정', icon: 'users', titles: ['사용자 계정'] },
     { href: '/arc/admin/devices', label: 'ARC 기기 관리', icon: 'devices', titles: ['ARC 기기 관리', 'ARC 기기 등록 해제'] },
   ] },
@@ -254,7 +254,7 @@ const adminStat = (label: string, n: number, href: string) => '<a class="panel s
 export function arcAdminDashboardPage(o: { users: number; clients: number; keys: number; devices: number; online: number; offline: number; unknown: number; enabled: number; failures: number; events: SecurityEvent[] }): string {
   const stateMap: Record<string, string> = { unreviewed: '미확인', check: '보안 점검', suspicious: '의심 접근' };
   const evRows = o.events.slice(0, 5).map((e) => '<tr><td>' + esc(formatKst(e.ts)) + '</td><td>' + esc(labelEvent(e.event)) + '</td><td>' + esc(e.ip) + '</td><td class="' + (e.ok ? 'ok' : 'err') + '">' + (e.ok ? '성공' : (stateMap[e.review] ?? '차단 / 실패')) + '</td></tr>');
-  return arcLayout('관리자 대시보드', '<h1>관리자 대시보드</h1>' +
+  return arcLayout('대시보드', '<h1>대시보드</h1>' +
     '<div class="grid admin-stats section">' + adminStat('사용자 계정', o.users, '/arc/admin/accounts') + adminStat('ARC 등록 기기', o.devices, '/arc/admin/devices') + adminStat('OAuth 클라이언트', o.clients, '/arc/admin/clients') + adminStat('전체 API 키', o.keys, '/arc/admin/apikeys') + '</div>' +
     '<div class="device-grid section"><div class="panel"><div class="section-head"><h2>ARC 기기 현황</h2><a href="/arc/admin/devices">전체 보기</a></div><p>온라인 ' + o.online + '대 · 오프라인 ' + o.offline + '대' + (o.unknown ? ' · 미확인 ' + o.unknown + '대' : '') + '</p><p>등록 활성 ' + o.enabled + '대 · 비활성 ' + (o.devices - o.enabled) + '대</p></div>' +
     '<div class="panel"><div class="section-head"><h2>보안 요약</h2><a href="/arc/admin/security">전체 보기</a></div><p class="' + (o.failures ? 'err' : 'ok') + '">최근 24시간 확인이 필요한 차단 / 실패 기록 ' + o.failures + '건</p>' +

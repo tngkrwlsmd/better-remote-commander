@@ -1,4 +1,6 @@
 import { formatKst } from './time.js';
+import { labelEvent } from '../auth/security-event-labels.js';
+import type { SecurityEvent } from '../auth/security.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { layout,esc } from './html.js';
 import { readFileSync,statSync } from 'node:fs';
@@ -29,10 +31,15 @@ export function arcInventory(db:DatabaseSync):ArcInventory[]{
 const stat=(label:string,n:number,href:string)=>'<a class="panel stat" href="'+href+'"><span class="muted">'+label+'</span><strong>'+n+'</strong></a>';
 export const pill=(ok:boolean,on:string,off:string)=>'<span class="pill '+(ok?'ok':'muted')+'"><span class="dot"></span>'+(ok?on:off)+'</span>';
 export const table=(headers:string[],rows:string[])=>'<div class="panel table-wrap admin-table"><table><thead><tr>'+headers.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+(rows.join('')||'<tr><td colspan="'+headers.length+'">등록 정보가 없습니다.</td></tr>')+'</tbody></table></div>';
-export function dashboard(users:number,brc:Brc[],arc:ArcInventory[],clients:number,isolated=false){
- const online=brc.filter(d=>d.online).length,active=arc.filter(d=>d.enabled).length;
- const arcOnline=arc.filter(d=>d.online===true).length,arcOffline=arc.filter(d=>d.online===false).length;
- return layout('대시보드','<h1>대시보드</h1><div class="grid admin-stats section">'+stat('사용자 계정',users,'/admin/accounts')+stat('BRC 등록 기기',brc.length,'/admin/brc')+(isolated?'':stat('ARC 등록 기기',arc.length,'/admin/arc'))+stat('OAuth 클라이언트',clients,'/auth/clients')+'</div><div class="device-grid section"><div class="panel"><div class="section-head"><h2>BRC 기기 현황</h2><a href="/admin/brc">전체 보기</a></div><p>온라인 '+online+'대</p><p>오프라인 '+(brc.length-online)+'대</p></div>'+(isolated?'':'<div class="panel"><div class="section-head"><h2>ARC 기기 현황</h2><a href="/admin/arc">전체 보기</a></div><p>온라인 '+arcOnline+'대 · 오프라인 '+arcOffline+'대'+(arc.length-arcOnline-arcOffline?' · 미확인 '+(arc.length-arcOnline-arcOffline)+'대':'')+'</p><p>등록 활성 '+active+'대 · 비활성 '+(arc.length-active)+'대</p></div>')+'</div>','wide');
+const securitySummary=(failures:number,events:SecurityEvent[])=>{
+ const stateMap:Record<string,string>={unreviewed:'미확인',check:'보안 점검',suspicious:'의심 접근'};
+ const rows=events.slice(0,5).map(e=>'<tr><td>'+esc(when(e.ts))+'</td><td>'+esc(labelEvent(e.event))+'</td><td>'+esc(e.ip)+'</td><td class="'+(e.ok?'ok':'err')+'">'+(e.ok?'성공':(stateMap[e.review]??'차단 / 실패'))+'</td></tr>');
+ return '<div class="panel"><div class="section-head"><h2>보안 요약</h2><a href="/auth/security">전체 보기</a></div><p class="'+(failures?'err':'ok')+'">최근 24시간 확인이 필요한 차단 / 실패 기록 '+failures+'건</p><div class="table-wrap"><table><thead><tr><th>시간 (KST)</th><th>이벤트</th><th>IP</th><th>결과</th></tr></thead><tbody>'+(rows.join('')||'<tr><td colspan="4">보안 이벤트가 없습니다.</td></tr>')+'</tbody></table></div></div>';
+};
+export function dashboard(users:number,brc:Brc[],arc:ArcInventory[],clients:number,isolated=false,keys=0,failures=0,events:SecurityEvent[]=[]){
+ const online=brc.filter(d=>d.online).length,active=brc.filter(d=>!d.paused).length;
+ const arcOnline=arc.filter(d=>d.online===true).length,arcOffline=arc.filter(d=>d.online===false).length,arcActive=arc.filter(d=>d.enabled).length;
+ return layout('대시보드','<h1>대시보드</h1><div class="grid admin-stats section">'+stat('사용자 계정',users,'/admin/accounts')+stat('BRC 등록 기기',brc.length,'/admin/brc')+(isolated?'':stat('ARC 등록 기기',arc.length,'/admin/arc'))+stat('OAuth 클라이언트',clients,'/auth/clients')+stat('전체 API 키',keys,'/admin/apikeys')+'</div><div class="device-grid section"><div class="panel"><div class="section-head"><h2>BRC 기기 현황</h2><a href="/admin/brc">전체 보기</a></div><p>온라인 '+online+'대 · 오프라인 '+(brc.length-online)+'대</p><p>등록 활성 '+active+'대 · 비활성 '+(brc.length-active)+'대</p></div>'+(isolated?'':'<div class="panel"><div class="section-head"><h2>ARC 기기 현황</h2><a href="/admin/arc">전체 보기</a></div><p>온라인 '+arcOnline+'대 · 오프라인 '+arcOffline+'대'+(arc.length-arcOnline-arcOffline?' · 미확인 '+(arc.length-arcOnline-arcOffline)+'대':'')+'</p><p>등록 활성 '+arcActive+'대 · 비활성 '+(arc.length-arcActive)+'대</p></div>')+securitySummary(failures,events)+'</div>','wide');
 }
 const manage=(root:string,id:string,action:string,label:string,danger=false)=>'<a class="btn secondary'+(danger?' danger':'')+'" href="'+root+'?id='+esc(encodeURIComponent(id))+'&amp;action='+action+'">'+label+'</a>';
 export function accountTable(users:{id?:string;username:string;created_at:number;operator:boolean;state?:string}[]){
