@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomBytes,createHash} from 'node:crypto';
-import {SqliteStore} from '../dist/store/sqlite.js';
+import {SqliteStore,verifyPassword} from '../dist/store/sqlite.js';
+import {SecurityState,totp} from '../dist/auth/security.js';
 import {createReverseSchema,issueArcCode,redeemArcCode} from '../dist/features/arc-owner.js';
 import {createAccountSchema} from '../dist/features/arc-account.js';
-import {copyArcRegistrations} from '../dist/features/arc-migration.js';
+import {copyArcRegistrations,prepareArcOwners} from '../dist/features/arc-migration.js';
 import {createArcAuthority} from 'brc-shared/arc-authority';
 import {handleDeviceUnregister} from 'brc-shared/device-unregister';
 
@@ -61,4 +62,27 @@ test('migration fails atomically for unknown owner, mismatch or legacy receipt',
   assert.throws(()=>copyArcRegistrations(f.old.db,f.arc.db,f.map),/unclassified_recent_removal_receipts/);
   assert.equal(f.arc.db.prepare('SELECT COUNT(*) AS n FROM arc_reverse_devices').get().n,0);
  }finally{f.old.close();f.arc.close();}
+});
+
+test('retain password verifier, provision fresh ARC MFA before device migration',()=>{
+ const old=new SqliteStore(':memory:'),arc=new SqliteStore(':memory:');
+ try{
+  for(const {db} of [old,arc]){createReverseSchema(db);createAccountSchema(db);}
+  const password='fixture-retained-password',from=old.createUser('legacy-owner',password).id,to='independent-arc-owner';
+  const oldSecurity=new SecurityState(old.db,'old-fixture-secret'),newSecurity=new SecurityState(arc.db,'distinct-fixture-secret');
+  const seed=randomBytes(20),freshSeed=randomBytes(20);
+  const counter=Math.floor(Date.now()/30000);
+  assert.ok(oldSecurity.enable(from,seed,totp(seed,counter)));
+  const oldDevice=redeemArcCode(old.db,issueArcCode(old.db,from,'Android','phone'));
+  const map=new Map([[from,to]]);
+  assert.deepEqual(prepareArcOwners(old.db,arc.db,map),{accounts:1,mfaResetRequired:1});
+  assert.ok(verifyPassword(password,arc.getUser(to).password_hash));
+  assert.equal(newSecurity.enabled(to),false);
+  assert.throws(()=>copyArcRegistrations(old.db,arc.db,map),/arc_mfa_reset_required/);
+  assert.equal(arc.db.prepare('SELECT COUNT(*) AS n FROM arc_reverse_devices').get().n,0);
+  assert.ok(newSecurity.enable(to,freshSeed,totp(freshSeed,counter)));
+  assert.equal(copyArcRegistrations(old.db,arc.db,map).devices,1);
+  assert.equal(createArcAuthority(arc.db,'https://example.test/arc/mcp')({op:'deviceToken',args:[hash(oldDevice.token)]}).user_id,to);
+  assert.throws(()=>prepareArcOwners(old.db,arc.db,map),/arc_owner_already_exists/);
+ }finally{old.close();arc.close();}
 });
