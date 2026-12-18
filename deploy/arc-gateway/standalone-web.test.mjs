@@ -99,6 +99,9 @@ test('standalone ARC shell UI ports BRC layout and user management pages without
   const manage=await get('/arc/manage');assert.equal(manage.status,200);
   assert.match(manage.text,/<div class="shell" data-workspace="user">/);
   assert.match(manage.text,/class="sidebar"/);assert.match(manage.text,/class="topbar"/);assert.match(manage.text,/class="account-menu"/);
+  const managePopover=manage.text.match(/<div class="account-popover">([\s\S]*?)<\/div>/)[1];
+  assert.doesNotMatch(managePopover,/내 보안|security\/personal/);
+  assert.equal(managePopover,'<a href="/arc/auth/logout">로그아웃</a>');
   assert.match(manage.text,/<summary class="btn secondary">owner<\/summary>/);
   assert.match(manage.text,/<a class="nav-link active" href="\/arc\/manage" aria-current="page">/);
   assert.match(manage.text,/href="\/arc\/auth\/apikeys"/);
@@ -201,11 +204,17 @@ test('ARC admin console is operator only and manages accounts, devices, clients,
   const adminManage=await get('/arc/manage',adminCookie);assert.equal(adminManage.status,200);
   assert.match(adminManage.text,/<a class="btn secondary" href="https:\/\/standalone\.example\.test\/brc">BRC<\/a><a class="btn secondary" href="\/arc\/manage">ARC<\/a>/);
   assert.match(adminManage.text,/<a href="\/arc\/admin">관리자 콘솔<\/a>/);
+  const adminManagePopover=adminManage.text.match(/<div class="account-popover">([\s\S]*?)<\/div>/)[1];
+  assert.doesNotMatch(adminManagePopover,/내 보안|security\/personal/);
+  assert.equal(adminManagePopover,'<a href="/arc/admin">관리자 콘솔</a><a href="/arc/auth/logout">로그아웃</a>');
   const dash=await get('/arc/admin',adminCookie);assert.equal(dash.status,200);
   assert.match(dash.text,/<div class="shell" data-workspace="operator">/);
   assert.match(dash.text,/<div class="crumb">관리자 콘솔 \/ <strong>관리자 대시보드<\/strong><\/div>/);
   assert.match(dash.text,/<a class="btn secondary" href="https:\/\/standalone\.example\.test\/admin">BRC<\/a><a class="btn secondary" href="\/arc\/admin">ARC<\/a>/);
   assert.match(dash.text,/<a href="\/arc\/manage">사용자 작업 공간<\/a>/);
+  const dashPopover=dash.text.match(/<div class="account-popover">([\s\S]*?)<\/div>/)[1];
+  assert.doesNotMatch(dashPopover,/내 보안|security\/personal/);
+  assert.equal(dashPopover,'<a href="/arc/manage">사용자 작업 공간</a><a href="/arc/auth/logout">로그아웃</a>');
   assert.match(dash.text,/<summary class="btn secondary">admin <span class="pill ok">관리자<\/span><\/summary>/);
   for(const href of ['/arc/admin/accounts','/arc/admin/devices','/arc/admin/clients','/arc/admin/apikeys','/arc/admin/security'])assert.ok(dash.text.includes('href="'+href+'"'),href);
   assert.match(dash.text,/관리자 대시보드/);assert.ok(dash.text.includes('사용자 계정'));forbidden(dash.text);

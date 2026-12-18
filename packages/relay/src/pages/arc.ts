@@ -104,7 +104,7 @@ export function arcLayout(title: string, body: string, kind: PageKind = 'narrow'
   const sidebar = `<aside class="sidebar"><div class="logo"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4" width="8" height="8" rx="2"/><rect x="13" y="4" width="7.5" height="7.5" rx="2"/><rect x="3.5" y="13" width="8" height="7.5" rx="2"/><path d="m14 17 2 2 4-5"/></svg></span><div><strong>Android Remote Control (ARC)</strong><small>${operatorMode ? '관리자 콘솔' : 'ARC 릴레이'}</small></div></div><nav class="nav" aria-label="${operatorMode ? '관리자 콘솔 메뉴' : 'ARC 메뉴'}">${menu}</nav></aside>`;
   const username = ctx?.username ?? '';
   const account = username
-    ? `<details class="account-menu"><summary class="btn secondary">${esc(username)}${operatorMode ? ' <span class="pill ok">관리자</span>' : ''}</summary><div class="account-popover">${ctx?.operator ? (operatorMode ? '<a href="/arc/manage">사용자 작업 공간</a>' : '<a href="/arc/admin">관리자 콘솔</a>') : ''}<a href="/arc/auth/security/personal">내 보안</a><a href="/arc/auth/logout">로그아웃</a></div></details>`
+    ? `<details class="account-menu"><summary class="btn secondary">${esc(username)}${operatorMode ? ' <span class="pill ok">관리자</span>' : ''}</summary><div class="account-popover">${ctx?.operator ? (operatorMode ? '<a href="/arc/manage">사용자 작업 공간</a>' : '<a href="/arc/admin">관리자 콘솔</a>') : ''}<a href="/arc/auth/logout">로그아웃</a></div></details>`
     : '<a class="btn secondary" href="/arc/auth/logout">로그아웃</a>';
   const publicOrigin = ctx?.publicOrigin ?? '';
   const brcAdminOrigin = ctx?.brcAdminOrigin || publicOrigin;
