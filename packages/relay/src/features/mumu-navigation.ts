@@ -7,7 +7,7 @@ import { invokeTool } from '../mcp/invoke.js';
 import { validateOAuthAccess, type AccessRecord } from 'brc-shared/oauth-access';
 import { allowedDevice } from 'brc-shared/client-access';
 
-type Binding = {arcDeviceId:string;hostDeviceId:string;scriptPath:string};
+type Binding = {arcDeviceId:string;hostDeviceId:string;scriptPath:string;arcOwnerId?:string;brcOwnerId?:string};
 const id = (x:unknown):x is string => typeof x==='string' && /^[A-Za-z0-9_-]{1,80}$/.test(x);
 const error = (text:string) => ({isError:true,content:[{type:'text',text}]});
 function readBinding(path:string,device:string):Binding|undefined {
@@ -19,6 +19,7 @@ function readBinding(path:string,device:string):Binding|undefined {
   const seen=new Set<string>();
   for(const x of entries){
     if(!x||!id(x.arcDeviceId)||!id(x.hostDeviceId)||seen.has(x.arcDeviceId)||
+       ((x.arcOwnerId!==undefined||x.brcOwnerId!==undefined)&&(!id(x.arcOwnerId)||!id(x.brcOwnerId)))||
        typeof x.scriptPath!=='string'||x.scriptPath.length>240||
        !/^[A-Za-z]:\\[^<>:"|?*\r\n]+\.ps1$/i.test(x.scriptPath)||
        win32.normalize(x.scriptPath)!==x.scriptPath)throw Error('Invalid MuMu navigation binding');
@@ -58,19 +59,21 @@ export function createMuMuNavigator(hub:DeviceHub,store:SqliteStore,audience:str
 
 /** Host side of the split bridge. The private socket is the service boundary;
  * there is no ARC data, credential hash, path, host ID or command input. */
-export function createBoundMuMuNavigator(hub:DeviceHub,store:SqliteStore,configPath:string){
+export function createBoundMuMuNavigator(hub:DeviceHub,store:SqliteStore,configPath:string,isolated=false){
   const busy=new Set<string>();
   return async (userId:string,arcId:string,action:string,clientId='arc-service')=>{
     const binding=readBinding(configPath,arcId);
     if(!binding)return null;
-    if(!id(userId)||!id(arcId)||!['home','recents','probe_home','probe_recents'].includes(action)||!store.getUser(userId))return error('MuMu navigation is not authorized.');
+    if(!id(userId)||!id(arcId)||!['home','recents','probe_home','probe_recents'].includes(action))return error('MuMu navigation is not authorized.');
+    const hostOwner=isolated?(binding.arcOwnerId===userId?binding.brcOwnerId:undefined):userId;
+    if(!hostOwner||!store.getUser(hostOwner))return error('MuMu navigation is not authorized.');
     const host=hub.get(binding.hostDeviceId),registration=store.getDevice(binding.hostDeviceId);
-    if(!host||host.ownerId!==userId||!host.info.platform.startsWith('win32')||!registration||registration.user_id!==userId||registration.paused)return error('Bound MuMu host is offline, paused or not authorized.');
+    if(!host||host.ownerId!==hostOwner||!host.info.platform.startsWith('win32')||!registration||registration.user_id!==hostOwner||registration.paused)return error('Bound MuMu host is offline, paused or not authorized.');
     if(busy.has(binding.hostDeviceId))return error('Bound MuMu host navigation is busy.');
     if(action.startsWith('probe_'))return {ready:true};
     busy.add(binding.hostDeviceId);
     try{
-      const outcome=await invokeTool(hub,store,{userId,clientId:'arc-navigation:'+clientId},'run_command',{
+      const outcome=await invokeTool(hub,store,{userId:hostOwner,clientId:'arc-navigation:'+clientId},'run_command',{
         deviceId:binding.hostDeviceId,program:'powershell.exe',
         argv:['-NoProfile','-NonInteractive','-File',binding.scriptPath,'-Action',action],
         cwd:win32.dirname(binding.scriptPath),timeout_ms:18000,maxOutputChars:1500

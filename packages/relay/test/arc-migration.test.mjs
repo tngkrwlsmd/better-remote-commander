@@ -5,7 +5,7 @@ import {SqliteStore,verifyPassword} from '../dist/store/sqlite.js';
 import {SecurityState,totp} from '../dist/auth/security.js';
 import {createReverseSchema,issueArcCode,redeemArcCode} from '../dist/features/arc-owner.js';
 import {createAccountSchema} from '../dist/features/arc-account.js';
-import {copyArcRegistrations,prepareArcOwners} from '../dist/features/arc-migration.js';
+import {copyArcRegistrations,prepareArcOwners,detachArcSource} from '../dist/features/arc-migration.js';
 import {createArcAuthority} from 'brc-shared/arc-authority';
 import {handleDeviceUnregister} from 'brc-shared/device-unregister';
 
@@ -84,5 +84,31 @@ test('retain password verifier, provision fresh ARC MFA before device migration'
   assert.equal(copyArcRegistrations(old.db,arc.db,map).devices,1);
   assert.equal(createArcAuthority(arc.db,'https://example.test/arc/mcp')({op:'deviceToken',args:[hash(oldDevice.token)]}).user_id,to);
   assert.throws(()=>prepareArcOwners(old.db,arc.db,map),/arc_owner_already_exists/);
+ }finally{old.close();arc.close();}
+});
+
+
+test('detach only after exact comparison, with explicit anonymous receipt discard',()=>{
+ const old=new SqliteStore(':memory:'),arc=new SqliteStore(':memory:');
+ try{
+  for(const {db} of [old,arc]){createReverseSchema(db);createAccountSchema(db);}
+  const from=old.createUser('owner','fixture-password').id,to='arc-owner';
+  const map=new Map([[from,to]]),now=Date.now(),audience='https://example.test/arc/mcp';
+  prepareArcOwners(old.db,arc.db,map,now);
+  const device=redeemArcCode(old.db,issueArcCode(old.db,from,'Phone','phone'));
+  old.issueDeviceToken('windows',from,'BRC PC','win32');
+  old.db.prepare("INSERT INTO device_unregister(id,requested_at,completed_at) VALUES(?,?,?)").run('anonymous',now,now);
+  old.db.prepare("INSERT INTO tokens(token_hash,kind,client_id,user_id,scopes,resource,expires_at,created_at) VALUES(?,'access','legacy',?,'mcp:tools',?,?,?)").run(hash('fixture-arc-token'),from,audience,now+60000,now);
+  assert.equal(copyArcRegistrations(old.db,arc.db,map,now,true).devices,1);
+  assert.throws(()=>detachArcSource(old.db,arc.db,map,audience,0,now),/unclassified_receipt_count_changed/);
+  arc.db.prepare("UPDATE arc_reverse_devices SET name='Changed'").run();
+  assert.throws(()=>detachArcSource(old.db,arc.db,map,audience,1,now),/arc_destination_changed/);
+  assert.equal(old.db.prepare('SELECT COUNT(*) AS n FROM arc_reverse_devices').get().n,1);
+  arc.db.prepare("UPDATE arc_reverse_devices SET name='Phone'").run();
+  assert.equal(detachArcSource(old.db,arc.db,map,audience,1,now).discardedUnclassifiedReceipts,1);
+  assert.equal(old.db.prepare('SELECT COUNT(*) AS n FROM arc_reverse_devices').get().n,0);
+  assert.equal(old.db.prepare('SELECT COUNT(*) AS n FROM tokens').get().n,0);
+  assert.equal(old.db.prepare('SELECT COUNT(*) AS n FROM devices').get().n,1);
+  assert.equal(createArcAuthority(arc.db,audience)({op:'deviceToken',args:[hash(device.token)]}).user_id,to);
  }finally{old.close();arc.close();}
 });

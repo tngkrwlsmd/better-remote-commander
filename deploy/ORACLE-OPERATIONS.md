@@ -133,3 +133,28 @@ ARC 전용 등록 해제 API는 개발 단계에서 `ARC_UNREGISTER_ROUTE=1`로 
 독립 ARC OAuth 전환은 신규 OAuth 동의 방식으로 준비합니다. 소스 스냅샷에서 ARC 기기 등록·ARC API 키·미완료 등록 요청·서비스가 확정된 등록 해제 영수증만 새 ARC 저장소로 옮기는 오프라인 함수를 제공합니다. 사용자 ID는 운영자가 검증한 명시적 매핑이 필요하며, 계정 제한 상태를 유지해야 합니다. BRC 기기·OAuth 토큰·브라우저 세션은 복사하지 않습니다. 별도 오프라인 계정 준비 함수는 기존 로그인 비밀번호를 유지하기 위해 ARC 소유자의 비밀번호 검증 해시만 복사하고 MFA 비밀키·복구 코드는 복사하지 않습니다. 기존 MFA 계정은 새 ARC MFA를 등록하지 않으면 등록 데이터 이전이 거부됩니다. 전체 이전과 검증을 마치기 전에는 새 저장소를 서비스에 연결하지 않습니다. 기존 서비스 식별자가 없는 최근 완료 영수증이 있으면 이전을 중지합니다. 이 함수는 개발 검증용이며 실제 운영 저장소에는 호출하거나 적용하지 않았습니다.
 
 ARC 전용 발급 서버 모듈은 발급자 `/arc`, 메타데이터 `/.well-known/oauth-authorization-server/arc`, 엔드포인트 `/arc/authorize`, `/arc/token`, `/arc/register`, `/arc/revoke`를 사용하고 리소스는 `/arc/mcp`만 허용합니다. 새 토큰 접두사는 `arc_at_` / `arc_rt_`입니다. 독립 로그인·동의 UI와 권한 관리 및 게이트웨이 기동을 통합하기 전에는 운영 메타데이터를 변경하지 않습니다.
+
+## 독립 ARC 권한 서버로 이전 (기존 통합 구성에서)
+
+기존 통합 배포와 달리 새 예제는 ARC가 자체 SQLite 인증 DB, OAuth 발급자, 브라우저 세션 및 MFA를 사용합니다. BRC에는 Android 등록과 OAuth 권한 데이터를 남기지 않습니다. 두 서비스 사이에는 MuMu 탐색 전용 소켓만 유지하며, BRC 전용 바인딩 파일은 ARC 컨테이너에 마운트하지 않습니다. 해당 연동이 없는 설치에서는 양쪽 탐색 환경 변수·볼륨을 모두 생략합니다.
+
+```mermaid
+flowchart LR
+    U["공용 HTTPS"] -->|BRC 기본 경로| B["BRC :8788"]
+    U -->|"/arc 및 ARC OAuth 메타데이터"| A["ARC :8789"]
+    B <--> BD[("BRC 인증 DB")]
+    A <--> AD[("ARC 인증 DB")]
+    A -->|제한된 홈·최근 앱 요청| B
+    B -->|고정 스크립트| W["승인된 MuMu 호스트"]
+```
+
+- 기존 Android 앱이 서비스별 등록 해제 경로를 사용할 수 있는지 먼저 확인합니다. 업그레이드되지 않은 기기는 새 구성이 일반 등록 해제와 호환되지 않을 수 있습니다.
+- 운영 전환 승인 후 공통 배포 잠금 아래 진행합니다. 실제 설정·이미지·Watchdog·Funnel 및 DB의 무결성 확인이 된 백업을 보호합니다. 아래 명령은 빌드된 릴레이 패키지의 `node dist/arc-migrate.js` 명령을 뜻하며, **운영 중인 DB가 아닌 격리된 오프라인 사본**에서 실행합니다. 소스 사본은 `normalize-offline-copy`로 스키마를 정규화합니다.
+- 권한 0600의 JSON 매핑 파일 `[[ "기존_소유자_ID", "독립_ARC_소유자_ID" ]]`과 권한 0600의 독립 세션 비밀 파일, 권한 0700의 대상 디렉터리를 준비합니다.
+- `prepare SOURCE TARGET MAP SECRET`로 대상 계정과 기존 비밀번호 검증값을 준비합니다. 기존 MFA 사용자는 직접 터미널에서 `enroll-mfa TARGET SECRET ARC_OWNER_ID`를 실행하여 새 인증기를 등록하고 복구 코드를 보관합니다. 이 과정의 비밀과 코드는 작업 로그에 저장하지 않습니다.
+- 양쪽 변경 요청과 연결을 정상 종료하고 최신 일관된 DB 사본을 확보합니다. `copy SOURCE TARGET MAP reject`로 등록을 이전합니다. 기원이 불명확한 완료 영수증의 폐기가 별도 승인된 경우에만 마지막 인자를 `discard-completed`로 변경합니다.
+- 검증된 원본 백업과 별도인 BRC 후보 사본에 `detach-offline-copy SOURCE TARGET MAP ARC_RESOURCE APPROVED_RECEIPT_COUNT`를 실행합니다. 실제 기기·토큰·계정 정보가 정확히 일치하지 않으면 이전이 실패하고 삭제는 롤백됩니다. 대상 DB는 먼저 운영에 연결하지 않습니다.
+- MuMu 바인딩마다 `arcDeviceId`, `hostDeviceId`, `scriptPath`, `arcOwnerId`, `brcOwnerId`를 명시합니다. 서로 다른 계정이더라도 등록된 매핑 및 BRC 호스트 소유권이 일치해야 합니다.
+- 후보 DB 파일과 설정을 적용하고 BRC 및 ARC를 시작합니다. 공개 경로 `/`는 8788, `/arc`, `/.well-known/oauth-protected-resource/arc/mcp`, `/.well-known/oauth-authorization-server/arc`는 8789로 연결합니다. 이전의 `/arc/enroll`, `/arc/manage` 개별 전달 규칙은 제거하고 BRC 비공개 관리 경로는 유지합니다. 기존 인증 클라이언트는 ARC에 새로 OAuth 연결합니다.
+- 새 OAuth 클라이언트의 접근 허용은 운영자가 ARC DB에서 `grant-client TARGET ARC_OWNER_ID CLIENT_ID ARC_RESOURCE read|full [DEVICE_ID...]`로 명시한 기기에만 부여합니다. 빈 기기 목록은 접근 금지입니다. 운영자의 명시적 승인 없이 전체 기기 권한을 부여하지 않습니다.
+- 새 MFA 로그인, 기기 재연결, 각 서비스의 토큰 상호 거부, 실사용 MuMu 탐색, 기존 BRC 연결, 공개 경로, Watchdog 및 복구 가능성을 확인합니다. 장애 발생 시 신규 쓰기를 차단한 후 두 서비스와 Funnel 설정을 함께 복구합니다. 전환 후 새 데이터가 발생했다면 기존 DB를 일방적으로 덮어쓰지 않습니다.

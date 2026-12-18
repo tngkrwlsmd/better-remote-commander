@@ -21,15 +21,14 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
     volumes:
-      - ${ARC_STATUS_DIR:?set ARC_STATUS_DIR}:/run/arc-status:ro
-      - ${ARC_AUTH_DIR:?set ARC_AUTH_DIR}:/run/arc-auth:rw
+      - ${ARC_NAVIGATION_DIR:?set ARC_NAVIGATION_DIR}:/run/arc-navigation:rw
+      - ${BRC_ARC_BINDINGS_FILE:?set BRC_ARC_BINDINGS_FILE}:/run/brc-mumu-bindings.json:ro
     environment:
-      BRC_ARC_ADMIN: "1"
+      BRC_ARC_ISOLATED: "1"
       BRC_PRIVATE_ADMIN_PORT: "3001"
       BRC_PRIVATE_ADMIN_ORIGIN: "https://admin.example.invalid:8443"
-      BRC_ARC_REVERSE: "1"
       BRC_MAINTENANCE_SOCKET: /tmp/relay-maintenance.sock
-      BRC_ARC_AUTH_SOCKET: /run/arc-auth/auth.sock
-      BRC_ARC_AUDIT_DB: /run/arc-status/arc-audit.sqlite
+      BRC_ARC_NAVIGATION_SOCKET: /run/arc-navigation/navigation.sock
+      BRC_ARC_NAVIGATION_BINDINGS: /run/brc-mumu-bindings.json
       BRC_INVITES_ENABLED: "1"
       BRC_SECURITY_ALERT_WEBHOOK: ${BRC_SECURITY_ALERT_WEBHOOK:-}

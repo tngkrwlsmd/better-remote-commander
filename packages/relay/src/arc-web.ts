@@ -91,16 +91,17 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
  const keys=(req:Request,res:Response,raw?:string)=>{
   const list=store.managedApiKeys(currentUser(req)!).filter(k=>k.service==='arc');
   const cards=list.map(k=>'<div class="panel"><strong>'+esc(k.name)+'</strong><p>'+esc(k.prefix)+' · '+(k.revoked?'폐기됨':k.expires_at&&k.expires_at<=Date.now()?'만료':'활성')+'</p>'+(!k.revoked?form(KEYS,hidden('action','revoke')+hidden('prefix',k.prefix)+'<button class="danger">폐기</button>'):'')+'</div>').join('');
-  return res.type('html').send(arcLayout('ARC API 키','<h1>ARC API 키</h1>'+(raw?'<p>이 키는 한 번만 표시됩니다.</p><input id="new-key" readonly value="'+esc(raw)+'"><button data-copy="new-key">복사</button>':'')+form(KEYS,hidden('action','create')+'<label>키 이름<input name="name" maxlength="80" required></label><button class="primary">발급</button>')+cards+menu));
+  return res.type('html').send(arcLayout('ARC API 키','<h1>ARC API 키</h1>'+(raw?'<p>이 키는 한 번만 표시됩니다.</p><input id="new-key" readonly value="'+esc(raw)+'"><button data-copy="new-key">복사</button>':'')+form(KEYS,hidden('action','create')+'<label>키 이름<input name="name" maxlength="80" required></label><label>유효 기간<select name="days"><option value="30">30일</option><option value="90" selected>90일</option><option value="365">365일</option><option value="0">만료 없음</option></select></label><button class="primary">발급</button>')+cards+menu));
  };
  app.get(KEYS,requireLogin,(req,res)=>keys(req,res));
  app.post(KEYS,requireLogin,requireCsrf,limit(10,30),(req,res)=>{
   const user=currentUser(req)!;
   if(req.body?.action==='revoke'&&typeof req.body.prefix==='string'){store.revokeApiKey(user,req.body.prefix,'arc');return res.redirect(303,KEYS);}
   const name=typeof req.body?.name==='string'?req.body.name.trim():'';
-  if(req.body?.action!=='create'||!name||name.length>80)return res.sendStatus(400);
+  const days=String(req.body?.days??'90');
+  if(req.body?.action!=='create'||!name||name.length>80||!['30','90','365','0'].includes(days))return res.sendStatus(400);
   if(store.managedApiKeys(user).filter(k=>k.service==='arc'&&!k.revoked&&(!k.expires_at||k.expires_at>Date.now())).length>=20)return res.sendStatus(409);
-  return keys(req,res,store.createApiKey(user,name,'arc',Date.now()+90*86400000).raw);
+  return keys(req,res,store.createApiKey(user,name,'arc',days==='0'?null:Date.now()+Number(days)*86400000).raw);
  });
  app.use((_req,res)=>res.status(404).json({error:'not_found'}));
  app.use((err:unknown,_req:Request,res:Response,_next:NextFunction)=>{if(res.headersSent)return;const status=(err as {status?:number})?.status;res.status(status===413?413:status===400?400:503).json({error:'request_unavailable'});});

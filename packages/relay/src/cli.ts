@@ -23,10 +23,16 @@ const log = (level: string, msg: string) => {
   (level === 'error' || level === 'warn' ? console.error : console.log)(line);
 };
 
+const isolated=process.env.BRC_ARC_ISOLATED==='1';
+const legacyPath=process.env.BRC_ARC_AUTH_SOCKET,navPath=process.env.BRC_ARC_NAVIGATION_SOCKET,bindingPath=process.env.BRC_ARC_NAVIGATION_BINDINGS;
+if((isolated&&legacyPath)||(!isolated&&navPath)||(Boolean(navPath)!==Boolean(bindingPath)))throw Error('Invalid ARC socket boundary configuration');
 const relay = buildRelay(cfg, log);
 let arcAuth:ReturnType<typeof startArcAuth>|undefined;
-if(process.env.BRC_ARC_AUTH_SOCKET){
-  try{arcAuth=process.env.BRC_ARC_ISOLATED==='1'?startArcNavigationBridge(process.env.BRC_ARC_AUTH_SOCKET,createBoundMuMuNavigator(relay.hub,relay.store,join(dirname(process.env.BRC_ARC_AUTH_SOCKET),'mumu-navigation.json'))):startArcAuth(relay.store.db,process.env.BRC_ARC_AUTH_SOCKET,new URL(cfg.publicUrl).origin+"/arc/mcp",createMuMuNavigator(relay.hub,relay.store,new URL(cfg.publicUrl).origin+"/arc/mcp",join(dirname(process.env.BRC_ARC_AUTH_SOCKET),"mumu-navigation.json")),()=>{const id=relay.store.getUserByName(cfg.adminUser)?.id;if(id)finishRemovedAccounts(relay.store.db,id);});arcAuth.on("error",()=>log("error","ARC authorization socket unavailable"));}
+if(isolated&&navPath&&bindingPath){
+  try{arcAuth=startArcNavigationBridge(navPath,createBoundMuMuNavigator(relay.hub,relay.store,bindingPath,true));arcAuth.on('error',()=>log('error','ARC navigation socket unavailable'));}
+  catch{log('error','ARC navigation socket unavailable');}
+}else if(legacyPath){
+  try{arcAuth=startArcAuth(relay.store.db,legacyPath,new URL(cfg.publicUrl).origin+"/arc/mcp",createMuMuNavigator(relay.hub,relay.store,new URL(cfg.publicUrl).origin+"/arc/mcp",join(dirname(legacyPath),"mumu-navigation.json")),()=>{const id=relay.store.getUserByName(cfg.adminUser)?.id;if(id)finishRemovedAccounts(relay.store.db,id);});arcAuth.on("error",()=>log("error","ARC authorization socket unavailable"));}
   catch{log("error","ARC authorization socket unavailable");}
 }
 relay.http.listen(cfg.port, cfg.host, () => {

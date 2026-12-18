@@ -25,12 +25,15 @@ services:
     environment:
       ARC_RELAY_BIND: "0.0.0.0"
       ARC_PUBLIC_ORIGIN: ${ARC_PUBLIC_ORIGIN:?set ARC_PUBLIC_ORIGIN}
-      ARC_AUTH_SOCKET: /run/arc-auth/auth.sock
-      # Enable only after the authorization owner provides the ARC unregister RPC.
-      ARC_UNREGISTER_ROUTE: "0"
+      ARC_AUTH_DB: /run/arc-data/authority.sqlite
+      ARC_SESSION_SECRET_FILE: /run/arc-secret/session-secret
+      ARC_NAVIGATION_SOCKET: /run/arc-navigation/navigation.sock
+      ARC_NAVIGATION_DEVICE_IDS: ${ARC_NAVIGATION_DEVICE_IDS:?set ARC_NAVIGATION_DEVICE_IDS}
       ARC_MAINTENANCE_SOCKET: /tmp/relay-maintenance.sock
     volumes:
-      - ${ARC_AUTH_DIR:?set ARC_AUTH_DIR}:/run/arc-auth:ro
+      - ${ARC_DATA_DIR:?set ARC_DATA_DIR}:/run/arc-data:rw
+      - ${ARC_SECRET_FILE:?set ARC_SECRET_FILE}:/run/arc-secret/session-secret:ro
+      - ${ARC_NAVIGATION_DIR:?set ARC_NAVIGATION_DIR}:/run/arc-navigation:ro
       - ${ARC_STATUS_DIR:?set ARC_STATUS_DIR}:/run/arc-status:rw
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8889/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
