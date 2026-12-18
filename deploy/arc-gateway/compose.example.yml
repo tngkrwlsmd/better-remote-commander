@@ -6,7 +6,7 @@ services:
     image: arc-relay-local:git-REPLACE_WITH_VERIFIED_REVISION
     pull_policy: never
     ports:
-      - "127.0.0.1:8889:8889"
+      - "127.0.0.1:8789:8889"
     restart: unless-stopped
     stop_grace_period: 60s
     tmpfs:

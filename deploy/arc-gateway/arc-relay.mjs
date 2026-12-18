@@ -22,6 +22,19 @@ export function arcBindAddress(env=process.env) {
   if(address!=='127.0.0.1'&&address!=='0.0.0.0')throw Error('Invalid ARC_RELAY_BIND');
   return address;
 }
+// The legacy shared issuer remains the default until a separately verified
+// ARC authority is available. The protected resource stays /arc/mcp in both modes.
+export function arcOAuthIssuer(publicBase, configured) {
+  const base=new URL(publicBase).origin;
+  if(configured===undefined)return base;
+  if(typeof configured!=='string'||!configured)throw Error('Invalid ARC_OAUTH_ISSUER');
+  const issuer=new URL(configured);
+  if(issuer.protocol!=='https:'||issuer.origin!==base||issuer.username||issuer.password||issuer.search||issuer.hash||!['/','/arc'].includes(issuer.pathname))
+    throw Error('Invalid ARC_OAUTH_ISSUER');
+  const canonical=issuer.pathname==='/'?base:base+'/arc';
+  if(configured!==canonical)throw Error('ARC_OAUTH_ISSUER must be canonical');
+  return canonical;
+}
 const SCOPE = 'mcp:tools';
 const sha = value => createHash('sha256').update(value).digest('hex');
 function json(res,status,body,headers={}) {
@@ -53,8 +66,9 @@ export async function verifyToken(dbPath,audience,auth,now=Date.now(),query,used
 
 }
 
-export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={},audit,query,navigationEnabled}){
+export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={},audit,query,navigationEnabled}){
  const base=new URL(publicBase).origin;
+ const issuer=arcOAuthIssuer(publicBase,oauthIssuer);
  const hostNavigate=query&&navigationEnabled?async(b,name,args,authorization,invokeNative)=>{
    if(!navigationEnabled())return null;
    const action=name==='android_press_home'?'home':name==='android_press_recents'?'recents':null;
@@ -96,7 +110,7 @@ export function createArcRelay({dbPath,publicBase,catalog,WebSocketServer,revers
   if(path===metadataPath||path==='/arc'||path==='/arc/'){
    if(req.method!=='GET'&&req.method!=='HEAD')return json(res,405,{error:'method_not_allowed'},{Allow:'GET, HEAD'});
    // node:http omits the body for HEAD while preserving the GET response headers.
-   return json(res,200,{resource:route.audience,authorization_servers:[base],scopes_supported:[SCOPE],resource_name:'Android Remote Control (ARC)'});
+   return json(res,200,{resource:route.audience,authorization_servers:[issuer],scopes_supported:[SCOPE],resource_name:'Android Remote Control (ARC)'});
   }
   if(path!=='/arc/mcp')return json(res,404,{error:'not_found'});
   void mcp(req,res,route).catch(()=>{if(!res.headersSent)json(res,500,{error:'relay_error'});else res.destroy();});
@@ -136,7 +150,7 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
  const {WebSocketServer}=createRequire(import.meta.url)('ws');
  process.umask(0o077);
  const audit=createArcAudit(process.env.ARC_AUDIT_DB??'/run/arc-status/arc-audit.sqlite');
- const relay=createArcRelay({publicBase,catalog,WebSocketServer,audit,query,navigationEnabled:()=>existsSync(join(dirname(socket),"mumu-navigation.json"))});
+ const relay=createArcRelay({publicBase,oauthIssuer:process.env.ARC_OAUTH_ISSUER,catalog,WebSocketServer,audit,query,navigationEnabled:()=>existsSync(join(dirname(socket),"mumu-navigation.json"))});
  const {server,hub}=relay;
  const stopStatus=publishArcStatus(undefined,hub);
  server.once('close',stopStatus);

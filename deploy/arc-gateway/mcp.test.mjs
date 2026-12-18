@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {createArcRelay,arcBindAddress} from './arc-relay.mjs';
+import {createArcRelay,arcBindAddress,arcOAuthIssuer} from './arc-relay.mjs';
 test('ARC bind defaults to loopback and rejects unexpected addresses',()=>{
  assert.equal(arcBindAddress({}),'127.0.0.1');
  assert.equal(arcBindAddress({ARC_RELAY_BIND:'0.0.0.0'}),'0.0.0.0');
@@ -36,6 +36,25 @@ test('ARC discovery metadata accepts GET and HEAD without widening MCP access',a
   assert.equal((await fetch(origin+'/health',{method:'HEAD'})).status,405);
   assert.equal((await fetch(origin+'/arc/mcp')).status,401);
   assert.equal((await fetch(origin+'/.well-known/oauth-protected-resource')).status,404);
+ }finally{await relay.close();}
+});
+
+test('ARC issuer may be separated without changing its protected resource',async()=>{
+ for(const invalid of ['',base+'/',base+'/arc/',base+'/mcp',base+'/arc?next=1','http://arc.example.test/arc','https://other.example.test/arc','https://name@arc.example.test/arc'])
+  assert.throws(()=>arcOAuthIssuer(base,invalid));
+ assert.equal(arcOAuthIssuer(base),base);
+ assert.equal(arcOAuthIssuer(base,base+'/arc'),base+'/arc');
+ const hub={list:()=>[],resolve:()=>null,invoke:async()=>{throw Error('unexpected invocation');},attach:()=>{}};
+ const relay=createArcRelay({publicBase:base,oauthIssuer:base+'/arc',catalog,reverseHub:hub});
+ const origin='http://127.0.0.1:'+await listen(relay.server);
+ try{
+  const path='/.well-known/oauth-protected-resource/arc/mcp';
+  const metadata=await (await fetch(origin+path)).json();
+  assert.equal(metadata.resource,base+'/arc/mcp');
+  assert.deepEqual(metadata.authorization_servers,[base+'/arc']);
+  assert.equal((await fetch(origin+path,{method:'HEAD'})).status,200);
+  assert.equal((await fetch(origin+'/arc/mcp')).status,401);
+  assert.equal((await fetch(origin+'/.well-known/oauth-protected-resource/mcp')).status,404);
  }finally{await relay.close();}
 });
 

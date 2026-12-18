@@ -125,6 +125,44 @@ class Deployment(unittest.TestCase):
         for invalid in (new,old+'    ports:\n',old+'    network_mode: host\n'):
             with self.assertRaises(d.Refused):d.arc_bridge_config(invalid)
 
+    def test_arc_host_port_migration_preserves_config_and_rejects_unknowns(self):
+        old='services:\n  phone:\n    image: old\n    ports:\n      - "127.0.0.1:8889:8889"\n    environment:\n      ARC_AUTH_SOCKET: /run/arc-auth/auth.sock\n'
+        new=d.arc_host_port_config(old)
+        self.assertEqual(new,old.replace('127.0.0.1:8889:8889','127.0.0.1:8789:8889'))
+        for invalid in (new,old.replace('127.0.0.1','0.0.0.0'),old.replace('    environment:','      - "8787:8889"\n    environment:'),old+'    network_mode: host\n'):
+            with self.subTest(invalid=invalid),self.assertRaises(d.Refused):
+                d.arc_host_port_config(invalid)
+
+    def test_arc_host_port_detects_old_new_and_rejects_public_bindings(self):
+        self.assertEqual(d.arc_host_port({'HostConfig':{'NetworkMode':'host'}}),8889)
+        for port in ('8889','8789'):
+            fixture={'NetworkSettings':{'Ports':{'8889/tcp':[{'HostIp':'127.0.0.1','HostPort':port}]}}}
+            self.assertEqual(d.arc_host_port(fixture),int(port))
+        for bindings in (None,[],[{'HostIp':'0.0.0.0','HostPort':'8789'}],[{'HostIp':'127.0.0.1','HostPort':'8790'}],[{'HostIp':'127.0.0.1','HostPort':'8789'}]*2):
+            with self.subTest(bindings=bindings),self.assertRaises(d.Refused):
+                d.arc_host_port({'NetworkSettings':{'Ports':{'8889/tcp':bindings}}})
+
+    def test_arc_readiness_uses_running_container_host_port(self):
+        for port in ('8889','8789'):
+            seen=[]
+            state={'Image':'verified','State':{'Health':{'Status':'healthy'}},'NetworkSettings':{'Ports':{'8889/tcp':[{'HostIp':'127.0.0.1','HostPort':port}]}}}
+            class Response:
+                def __init__(self,status):self.status=status
+                def __enter__(self):return self
+                def __exit__(self,*args):pass
+            def urlopen(url,timeout):
+                seen.append(url)
+                return Response(401 if url.endswith('/arc/mcp') else 200)
+            with patch.object(d,'inspect',return_value=state),patch.object(d.urllib.request,'urlopen',side_effect=urlopen):
+                d.ready('arc','verified')
+            self.assertEqual(seen,[f'http://127.0.0.1:{port}'+path for path in ('/health','/ready','/arc/mcp')])
+
+    def test_arc_target_port_collision_is_refused(self):
+        with patch.object(d.socket,'socket') as socket:
+            socket.return_value.__enter__.return_value.bind.side_effect=OSError('busy')
+            with self.assertRaisesRegex(d.Refused,'8789 is not available'):
+                d.check_arc_port_free()
+
     def test_refuses_changed_container_before_stop(self):
         with patch.object(d,'inspect',return_value={'Id':'replacement'}),patch.object(d,'docker') as docker:
             with self.assertRaises(d.Refused):d.safe_stop('container','','old')
@@ -180,14 +218,18 @@ class Deployment(unittest.TestCase):
                 self.assertTrue(unknown.exists())
 
     def test_success_and_guarded_rollback(self):
-        for fail,bridge in ((False,False),(True,False),(False,True),(True,True)):
-            with self.subTest(fail=fail,bridge=bridge),tempfile.TemporaryDirectory() as tmp:
+        for fail,bridge,move_port in ((False,False,False),(True,False,False),(False,True,False),(True,True,False),(False,False,True),(True,False,True)):
+            with self.subTest(fail=fail,bridge=bridge,move_port=move_port),tempfile.TemporaryDirectory() as tmp:
                 path=Path(tmp)/'compose.yml'
                 original=b'services:\n  phone:\n    image: old\n'
                 if bridge:original+=b'    network_mode: host\n    environment:\n      ARC_AUTH_SOCKET: /run/arc-auth/auth.sock\n'
+                if move_port:original+=b'    ports:\n      - "127.0.0.1:8889:8889"\n    environment:\n      ARC_AUTH_SOCKET: /run/arc-auth/auth.sock\n'
                 path.write_bytes(original)
                 old={'Id':'old-container','Image':'old-id','State':{'Running':True}}
                 new={'Id':'new-container','Image':'new-id','State':{'Running':True}}
+                if move_port:
+                    old['NetworkSettings']={'Ports':{'8889/tcp':[{'HostIp':'127.0.0.1','HostPort':'8889'}]}}
+                    new['NetworkSettings']={'Ports':{'8889/tcp':[{'HostIp':'127.0.0.1','HostPort':'8789'}]}}
                 current=[old]
                 calls=[]
                 def replace(*args):
@@ -195,19 +237,21 @@ class Deployment(unittest.TestCase):
                     calls.append(current[0]['Image'])
                 def verify(service,image):
                     if fail and image=='new-id':raise d.Refused('failed health')
-                with patch.object(d,'SERVICES',{'arc':('fixture','phone','fixture',path,0,'/mcp')}),patch.object(d,'BACKUPS',Path(tmp)/'backups'),patch.object(d.os,'geteuid',return_value=0),patch.object(d,'git',return_value=''),patch.object(d,'verify_release_inputs'),patch.object(d,'locked',side_effect=lambda _:nullcontext()),patch.object(d,'assess',return_value=('new','new-id',old,original.decode(),[])),patch.object(d,'inspect',side_effect=lambda *a:current[0]),patch.object(d,'safe_stop') as stop,patch.object(d,'save_logs'),patch.object(d,'backup_db'),patch.object(d,'compose',side_effect=replace),patch.object(d,'ready',side_effect=verify):
+                with patch.object(d,'SERVICES',{'arc':('fixture','phone','fixture',path,0,'/mcp')}),patch.object(d,'BACKUPS',Path(tmp)/'backups'),patch.object(d.os,'geteuid',return_value=0),patch.object(d,'git',return_value=''),patch.object(d,'verify_release_inputs'),patch.object(d,'locked',side_effect=lambda _:nullcontext()),patch.object(d,'assess',return_value=('new','new-id',old,original.decode(),[])),patch.object(d,'inspect',side_effect=lambda *a:current[0]),patch.object(d,'safe_stop') as stop,patch.object(d,'save_logs'),patch.object(d,'backup_db'),patch.object(d,'compose',side_effect=replace),patch.object(d,'ready',side_effect=verify),patch.object(d,'check_arc_port_free') as check_port:
                     if fail:
-                        with self.assertRaises(d.Refused):d.apply('arc','1234567','',bridge)
+                        with self.assertRaises(d.Refused):d.apply('arc','1234567','',bridge,move_port)
                         self.assertEqual(calls,['new-id','old-id'])
                         self.assertEqual(path.read_bytes(),original)
                         self.assertEqual(stop.call_count,2)
                     else:
-                        d.apply('arc','1234567','',bridge)
+                        d.apply('arc','1234567','',bridge,move_port)
                         self.assertEqual(calls,['new-id'])
                         self.assertIn(b'image: new',path.read_bytes())
                         if bridge:
                             self.assertIn(b'127.0.0.1:8889:8889',path.read_bytes())
                             self.assertNotIn(b'network_mode:',path.read_bytes())
                         self.assertEqual(stop.call_count,1)
+                        if move_port:self.assertIn(b'127.0.0.1:8789:8889',path.read_bytes())
+                    self.assertEqual(check_port.call_count,int(move_port))
 
 if __name__=='__main__':unittest.main()

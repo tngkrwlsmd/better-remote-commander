@@ -12,6 +12,7 @@ import subprocess
 import shutil
 import stat
 import sqlite3
+import socket
 import tempfile
 import time
 import urllib.request
@@ -106,6 +107,38 @@ def arc_bridge_config(source):
     return source.replace(old,'    ports:\n      - "127.0.0.1:8889:8889"\n',1).replace(
         env,env+'      ARC_RELAY_BIND: "0.0.0.0"\n',1)
 
+def arc_host_port_config(source):
+    """Move only the known bridge binding; keep the container listener and all secrets unchanged."""
+    old = '    ports:\n      - "127.0.0.1:8889:8889"\n'
+    new = '    ports:\n      - "127.0.0.1:8789:8889"\n'
+    if source.count(old) != 1 or re.search(r'^    network_mode:', source, re.M):
+        raise Refused('expected the known loopback ARC bridge on port 8889')
+    tail = source.split(old, 1)[1]
+    if (tail and not re.match(r'^    [A-Za-z_][A-Za-z0-9_-]*:', tail)) or len(re.findall(r'^    ports:', source, re.M)) != 1:
+        raise Refused('unexpected additional ARC port; manual review required')
+    return source.replace(old, new, 1)
+
+def arc_host_port(state):
+    """Validate the actual container's host binding (including restoration of legacy images)."""
+    if state.get('HostConfig', {}).get('NetworkMode') == 'host':
+        return 8889
+    bindings = state.get('NetworkSettings', {}).get('Ports', {}).get('8889/tcp')
+    if not isinstance(bindings, list) or len(bindings) != 1:
+        raise Refused('ARC internal TCP 8889 must have exactly one host binding')
+    binding = bindings[0]
+    if not isinstance(binding, dict) or binding.get('HostIp') != '127.0.0.1':
+        raise Refused('ARC port must be published on host loopback only')
+    port = binding.get('HostPort')
+    if port not in ('8889', '8789'):
+        raise Refused('unexpected ARC host port')
+    return int(port)
+
+def check_arc_port_free():
+    # The actual Compose recreation remains the final collision check.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        try: listener.bind(('127.0.0.1', 8789))
+        except OSError as exc: raise Refused('ARC target port 8789 is not available') from exc
+
 def atomic_write(path, content):
     old = path.stat()
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
@@ -162,6 +195,7 @@ def ready(service, expected, seconds=65):
             if state['Image'] != expected:
                 raise Refused('unexpected running image')
             if state['State'].get('Health',{}).get('Status') == 'healthy':
+                port = arc_host_port(state) if service == 'arc' else port
                 def status(path):
                     try:
                         with urllib.request.urlopen(f'http://127.0.0.1:{port}{path}',timeout=3) as r:
@@ -323,8 +357,11 @@ def safe_stop(name, offline_review, expected=None):
     if stopped['Running'] or stopped['ExitCode']!=0 or stopped['OOMKilled']:
         raise Refused('container did not exit normally')
 
-def apply(service, revision, offline_review, arc_bridge=False):
-    if arc_bridge and service!='arc':raise Refused('bridge migration is ARC only')
+def apply(service, revision, offline_review, arc_bridge=False, arc_port_8789=False):
+    if (arc_bridge or arc_port_8789) and service!='arc':
+        raise Refused('network migration is ARC only')
+    if arc_bridge and arc_port_8789:
+        raise Refused('migrate legacy host networking separately before moving the port')
     name,key,_,path,_,_=SERVICES[service]
     if os.geteuid()!=0: raise Refused('apply requires root for the existing watchdog lock')
     verify_release_inputs(service)
@@ -332,10 +369,16 @@ def apply(service, revision, offline_review, arc_bridge=False):
         verify_release_inputs(service)
         tag,new_id,old,config,problems=assess(service,revision)
         if problems:raise Refused('; '.join(problems))
+        if arc_port_8789:
+            if arc_host_port(old) != 8889:
+                raise Refused('ARC does not use the expected legacy host port')
+            arc_host_port_config(config)
+            check_arc_port_free()
         BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True)
         directory=Path(tempfile.mkdtemp(prefix=service+'-',dir=BACKUPS))
         original=path.read_bytes()
-        new_config=replace_image(arc_bridge_config(config) if arc_bridge else config,tag)
+        migrated=arc_bridge_config(config) if arc_bridge else arc_host_port_config(config) if arc_port_8789 else config
+        new_config=replace_image(migrated,tag)
         (directory/'compose.original').write_bytes(original)
         (directory/'images.json').write_text(json.dumps({'old':old['Image'],'new':new_id,'offlineReview':offline_review}))
         print('protected backup:',directory,flush=True)
@@ -414,21 +457,31 @@ def main():
     p.add_argument('--apply',action='store_true')
     p.add_argument('--project-root',type=Path,help='repository path when using a committed script copy')
     p.add_argument('--arc-bridge',action='store_true',help='migrate the known ARC host network to loopback-published bridge with guarded rollback')
+    p.add_argument('--arc-port-8789',action='store_true',help='move the known ARC loopback bridge from 8889 to 8789; requires coordinated ingress maintenance')
     p.add_argument('--offline-reviewed',default='',help='optional operator note about offline devices (audit only)')
     args=p.parse_args()
     if args.project_root is not None:
         ROOT=args.project_root.resolve()
         SERVICES=service_paths(ROOT)
     try:
+        if (args.arc_bridge or args.arc_port_8789) and args.service!='arc':
+            raise Refused('network migration is ARC only')
+        if args.arc_bridge and args.arc_port_8789:
+            raise Refused('migrate legacy host networking separately before moving the port')
         if args.apply:
-            apply(args.service,args.revision,args.offline_reviewed,args.arc_bridge)
+            apply(args.service,args.revision,args.offline_reviewed,args.arc_bridge,args.arc_port_8789)
             request_storage_maintenance()
         else:
             verify_release_inputs(args.service)
-            tag,_,_,_,problems=assess(args.service,args.revision)
+            tag,_,old,config,problems=assess(args.service,args.revision)
             if args.arc_bridge:
                 if args.service!='arc':raise Refused('bridge migration is ARC only')
-                arc_bridge_config(SERVICES['arc'][3].read_text())
+                arc_bridge_config(config)
+            if args.arc_port_8789:
+                if arc_host_port(old) != 8889:
+                    raise Refused('ARC does not use the expected legacy host port')
+                arc_host_port_config(config)
+                check_arc_port_free()
             print(json.dumps({'candidate':tag,'eligible':not problems,'blockers':problems},ensure_ascii=False))
             if problems:return 2
     except (Refused,OSError,ValueError,subprocess.SubprocessError) as exc:
