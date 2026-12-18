@@ -31,6 +31,14 @@
             "types": "./dist/arc-auth-rpc.d.ts",
             "import": "./dist/arc-auth-rpc.js"
         },
+        "./service-auth-state": {
+            "types": "./dist/service-auth-state.d.ts",
+            "import": "./dist/service-auth-state.js"
+        },
+        "./arc-authority": {
+            "types": "./dist/arc-authority.d.ts",
+            "import": "./dist/arc-authority.js"
+        },
         "./relay-transport": {
             "types": "./dist/relay-transport.d.ts",
             "import": "./dist/relay-transport.js"

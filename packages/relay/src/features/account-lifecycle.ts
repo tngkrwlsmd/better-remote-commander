@@ -1,13 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { beginRemoval } from './device-unregister.js';
 
-export type AccountState='active'|'disabled'|'removing';
+import { accountState } from 'brc-shared/service-auth-state';
+export { accountState, type AccountState } from 'brc-shared/service-auth-state';
 const has=(db:DatabaseSync,t:string)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(t);
 export function createAccountLifecycleSchema(db:DatabaseSync):void{
  db.exec("CREATE TABLE IF NOT EXISTS account_restrictions(user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(state IN ('disabled','removing')),changed_at INTEGER NOT NULL)");
-}
-export function accountState(db:DatabaseSync,id:string):AccountState{
- return (has(db,'account_restrictions')?db.prepare('SELECT state FROM account_restrictions WHERE user_id=?').get(id)?.state:undefined) as AccountState|undefined??'active';
 }
 function transaction<T>(db:DatabaseSync,fn:()=>T):T{
  db.exec('BEGIN IMMEDIATE');try{const out=fn();db.exec('COMMIT');return out;}catch(e){db.exec('ROLLBACK');throw e;}
