@@ -18,8 +18,8 @@ function database(){
  db.exec("CREATE TABLE users(id TEXT PRIMARY KEY); CREATE TABLE tokens(token_hash TEXT PRIMARY KEY,kind TEXT,user_id TEXT,client_id TEXT,scopes TEXT,resource TEXT,expires_at INTEGER,revoked INTEGER); CREATE TABLE security_client_access(client_id TEXT PRIMARY KEY,mode TEXT,device_ids TEXT); CREATE TABLE security_service_access(client_id TEXT,service TEXT,mode TEXT,device_ids TEXT,PRIMARY KEY(client_id,service)); CREATE TABLE arc_reverse_devices(device_id TEXT PRIMARY KEY,user_id TEXT,name TEXT,enabled INTEGER,token_hash TEXT); CREATE TABLE account_restrictions(user_id TEXT PRIMARY KEY,state TEXT); CREATE TABLE oauth_disabled_clients(client_id TEXT PRIMARY KEY); CREATE TABLE oauth_grants(user_id TEXT,client_id TEXT,resource TEXT,last_used INTEGER); CREATE TABLE api_keys(key_hash TEXT PRIMARY KEY,user_id TEXT,prefix TEXT,service TEXT,revoked INTEGER,expires_at INTEGER,last_used INTEGER);");
  return db;
 }
-function mint(db,user,client,resource){
- const raw=token('brc_at_');
+function mint(db,user,client,resource,prefix='brc_at_'){
+ const raw=token(prefix);
  db.prepare("INSERT INTO tokens VALUES(?,'access',?,?,?, ?,?,0)").run(hash(raw),user,client,'mcp:tools',resource,Date.now()+60000);
  return raw;
 }
@@ -30,7 +30,7 @@ test('ARC consumes an isolated authority database without a BRC process or socke
   brc.exec("INSERT INTO users VALUES('brc-owner')");
   arc.exec("INSERT INTO users VALUES('arc-owner'),('other-owner')");
   const brcToken=mint(brc,'brc-owner','brc-client',base+'/mcp');
-  const arcToken=mint(arc,'arc-owner','arc-client',audience);
+  const arcToken=mint(arc,'arc-owner','arc-client',audience,'arc_at_');
   const wrongAudience=mint(arc,'arc-owner','arc-client',base+'/mcp');
   const otherToken=mint(arc,'other-owner','other-client',audience);
   const deviceToken=token('arc_dev_');

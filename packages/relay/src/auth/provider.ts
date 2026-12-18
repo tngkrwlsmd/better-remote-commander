@@ -51,6 +51,8 @@ export interface ProviderDeps {
   resource?: string;
   /** Explicit resources that may receive tokens from this shared authorization server. */
   allowedResources?: string[];
+  consentPath?: string;
+  tokenService?: 'brc'|'arc';
 }
 
 /** Authorization request parked between login/consent and code issuance (in memory; short-lived). */
@@ -79,7 +81,7 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     const pendingId = randomToken(16);
     this.pending.set(pendingId, { client, params, createdAt: Date.now() });
     const userId = this.deps.currentUserId(res);
-    if (!userId) return this.deps.renderLogin(res, `/auth/consent?pending=${pendingId}`);
+    if (!userId) return this.deps.renderLogin(res, `${this.deps.consentPath??'/auth/consent'}?pending=${pendingId}`);
     return this.deps.renderConsent(res, pendingId, client, params.scopes ?? SCOPES);
   }
 
@@ -177,8 +179,9 @@ export class RelayOAuthProvider implements OAuthServerProvider {
   }
 
   private mint(clientId: string, userId: string, scopes: string[], resource: string | null): OAuthTokens {
-    const access = `brc_at_${randomToken(32)}`;
-    const refresh = `brc_rt_${randomToken(32)}`;
+    const service=this.deps.tokenService??'brc';
+    const access = `${service}_at_${randomToken(32)}`;
+    const refresh = `${service}_rt_${randomToken(32)}`;
     const now = Date.now();
     this.deps.store.insertToken({ token_hash: sha256(access), kind: 'access', client_id: clientId, user_id: userId, scopes: scopes.join(' '), resource, expires_at: now + ACCESS_TTL_MS, created_at: now, revoked: 0 });
     this.deps.store.insertToken({ token_hash: sha256(refresh), kind: 'refresh', client_id: clientId, user_id: userId, scopes: scopes.join(' '), resource, expires_at: now + REFRESH_TTL_MS, created_at: now, revoked: 0 });

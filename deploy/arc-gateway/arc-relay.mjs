@@ -49,7 +49,7 @@ export async function verifyToken(dbPath,audience,auth,now=Date.now(),query,used
     if(!key||typeof key.userId!=='string'||typeof key.clientId!=='string')return {status:401,error:'invalid_token'};
     return {status:200,userId:key.userId,clientId:key.clientId,policy:parseClientAccess(null)};
   }
-  const match = typeof auth === 'string' && /^Bearer (brc_at_[A-Za-z0-9_-]{32,256})$/i.exec(auth);
+  const match = typeof auth === 'string' && /^Bearer ((?:brc|arc)_at_[A-Za-z0-9_-]{32,256})$/i.exec(auth);
   if (!match) return {status:401,error:'invalid_token'};
   let record;
   if(query)record=await query(used?'oauthUsed':'access',sha(match[1]));
@@ -75,7 +75,7 @@ export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketS
    const action=name==='android_press_home'?'home':name==='android_press_recents'?'recents':null;
    if(!action)return null;
    if(Object.keys(args).length!==0)return {isError:true,content:[{type:'text',text:'Invalid navigation arguments.'}]};
-   const token=typeof authorization==='string'&&/^Bearer ((?:brc_at_|arc_ak_)[A-Za-z0-9_-]+)$/i.exec(authorization);
+   const token=typeof authorization==='string'&&/^Bearer ((?:brc_at_|arc_at_|arc_ak_)[A-Za-z0-9_-]+)$/i.exec(authorization);
    if(!token)throw Error('device_request_failed');
    const hash=sha(token[1]);
    const probe=await query('mumuNavigate',hash,b.deviceId,'probe_'+action);
