@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { accountState } from 'brc-shared/service-auth-state';
 import { esc,layout } from '../pages/html.js';
 
 const TTL=5*60_000;
@@ -14,14 +15,14 @@ type Pending={request_id:string;challenge:string;name:string;expires_at:number;u
 const header=(res:Response)=>{res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer');};
 const read=(db:DatabaseSync,id:string)=>ID.test(id)?db.prepare('SELECT * FROM arc_account_pending WHERE request_id=?').get(id) as Pending|undefined:undefined;
 const available=(r:Pending|undefined):r is Pending=>!!r&&r.expires_at>Date.now()&&r.consumed===0;
-const page=(res:Response,title:string,body:string,status=200)=>res.status(status).type('html').send(layout(title,'<h1>'+esc(title)+'</h1>'+body,'auth'));
-const invalid=(res:Response)=>page(res,'연결 요청 만료','<p>ARC 앱에서 계정 연결을 다시 시작하세요.</p>',400);
 const limitDevices=(db:DatabaseSync,user:string)=>(db.prepare('SELECT COUNT(*) AS n FROM arc_reverse_devices WHERE user_id=?').get(user) as {n:number}).n>=20;
 
 export function createAccountSchema(db:DatabaseSync){
  db.exec('CREATE TABLE IF NOT EXISTS arc_account_pending(request_id TEXT PRIMARY KEY,challenge TEXT NOT NULL UNIQUE,name TEXT NOT NULL,expires_at INTEGER NOT NULL,user_id TEXT REFERENCES users(id) ON DELETE CASCADE,consumed INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1))) STRICT; CREATE INDEX IF NOT EXISTS arc_account_expiry ON arc_account_pending(expires_at)');
 }
-export function accountBrowser(db:DatabaseSync,req:Request,res:Response,user:string,approve=false){
+export function accountBrowser(db:DatabaseSync,req:Request,res:Response,user:string,approve=false,renderLayout:typeof layout=layout){
+ const page=(res:Response,title:string,body:string,status=200)=>res.status(status).type('html').send(renderLayout(title,'<h1>'+esc(title)+'</h1>'+body,'auth'));
+ const invalid=(res:Response)=>page(res,'연결 요청 만료','<p>ARC 앱에서 계정 연결을 다시 시작하세요.</p>',400);
  header(res);
  const id=String(approve?req.body?.request_id??'':req.query.connect??'');
  const row=read(db,id);
@@ -69,6 +70,7 @@ export function accountApi(db:DatabaseSync,req:Request,res:Response){
    const row=read(db,id);
    if(!available(row)||row.challenge!==challenge(v)){db.exec('ROLLBACK');return res.status(400).json({error:'invalid_or_expired_request'});}
    if(!row.user_id){db.exec('ROLLBACK');return res.status(202).json({status:'pending'});}
+   if(accountState(db,row.user_id)!=='active'){db.exec('ROLLBACK');return res.status(403).json({error:'account_unavailable'});}
    if(limitDevices(db,row.user_id)){db.exec('ROLLBACK');return res.status(409).json({error:'device_capacity'});}
    const deviceId=randomUUID(),token='arc_dev_'+randomBytes(32).toString('base64url');
    db.prepare('INSERT INTO arc_reverse_devices(device_id,user_id,name,device_type,token_hash,created_at) VALUES(?,?,?,?,?,?)').run(deviceId,row.user_id,row.name,'phone',hash(token),now);

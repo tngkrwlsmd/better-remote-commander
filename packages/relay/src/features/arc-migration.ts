@@ -111,6 +111,7 @@ export function copyArcRegistrations(source:DatabaseSync,target:DatabaseSync,own
   for(const [i,n] of Object.values(actual).entries()){
    if(count(target,'SELECT COUNT(*) AS n FROM '+tables[i])!==n)throw Error('arc_destination_count_mismatch');
   }
+  target.exec("CREATE TABLE IF NOT EXISTS arc_database_ready (schema_version INTEGER PRIMARY KEY CHECK(schema_version=1)); INSERT INTO arc_database_ready VALUES(1)");
   // Close the source read transaction before committing the only write.
   source.exec('COMMIT');target.exec('COMMIT');writing=false;
   return actual;

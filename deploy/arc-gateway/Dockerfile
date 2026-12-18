@@ -12,7 +12,8 @@ COPY packages/agent/package.json packages/agent/
 COPY deploy/arc-gateway/package.json deploy/arc-gateway/
 RUN pnpm install --frozen-lockfile --filter brc-relay... --filter brc-arc-relay... --config.confirmModulesPurge=false
 COPY packages/shared/src packages/shared/src
-RUN pnpm --filter brc-shared build
+COPY packages/relay/src packages/relay/src
+RUN pnpm --filter brc-shared build && pnpm --filter brc-relay build
 COPY deploy/arc-gateway/arc-relay.mjs deploy/arc-gateway/mcp.mjs deploy/arc-gateway/reverse-hub.mjs deploy/arc-gateway/status-snapshot.mjs deploy/arc-gateway/audit.mjs deploy/arc-gateway/access-db.mjs deploy/arc-gateway/android-tools.json deploy/arc-gateway/
 RUN mkdir -p /out/packages/shared /out/packages/relay /out/packages/agent /out/deploy/arc-gateway \
  && cp package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc /out/ \
@@ -21,7 +22,8 @@ RUN mkdir -p /out/packages/shared /out/packages/relay /out/packages/agent /out/d
  && cp packages/relay/package.json /out/packages/relay/ \
  && cp packages/agent/package.json /out/packages/agent/ \
  && cp deploy/arc-gateway/package.json /out/deploy/arc-gateway/ \
- && cd /out && pnpm install --prod --offline --frozen-lockfile --filter brc-arc-relay... --config.confirmModulesPurge=false \
+ && cd /out && pnpm install --prod --offline --frozen-lockfile --filter brc-arc-relay... --filter brc-relay... --config.confirmModulesPurge=false \
+ && cp -a /src/packages/relay/dist packages/relay/ \
  && cp -a /src/packages/shared/dist packages/shared/ \
  && cp /src/deploy/arc-gateway/*.mjs /src/deploy/arc-gateway/android-tools.json deploy/arc-gateway/ \
  && ln -s deploy/arc-gateway arc-relay

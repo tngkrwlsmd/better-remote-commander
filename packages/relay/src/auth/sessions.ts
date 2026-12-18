@@ -3,7 +3,6 @@ import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypt
 import { DatabaseSync } from 'node:sqlite';
 import type { Request, Response } from 'express';
 
-const COOKIE = 'brc_session';
 const MINUTE = 60_000;
 // Browser persistence is renewed on valid activity; server-side policy is independent.
 const COOKIE_AGE = 400 * 24 * 60 * MINUTE;
@@ -13,7 +12,7 @@ type Row = { id:string; user_id:string; token_hash:string; epoch:string; created
 const hash = (s:string) => createHash('sha256').update(s).digest('hex');
 
 export class Sessions {
-  constructor(private readonly secret:string, private readonly secure:boolean, private readonly epoch:(userId:string)=>string=()=>'', private readonly db:DatabaseSync=new DatabaseSync(':memory:')) {
+  constructor(private readonly secret:string, private readonly secure:boolean, private readonly epoch:(userId:string)=>string=()=>'', private readonly db:DatabaseSync=new DatabaseSync(':memory:'), private readonly cookie={name:'brc_session',path:'/'}) {
     db.exec(`CREATE TABLE IF NOT EXISTS browser_sessions (
       id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, epoch TEXT NOT NULL,
       created_at INTEGER NOT NULL, last_at INTEGER NOT NULL, ip TEXT NOT NULL, browser TEXT NOT NULL
@@ -35,7 +34,7 @@ export class Sessions {
     }catch(e){db.exec('ROLLBACK');throw e;}
   }
   private sign(payload:string):string { return createHmac('sha256',this.secret).update(payload).digest('base64url'); }
-  private raw(req:Request):string { const v=req.cookies?.[COOKIE];return typeof v==='string'?v:''; }
+  private raw(req:Request):string { const v=req.cookies?.[this.cookie.name];return typeof v==='string'?v:''; }
   policy(userId:string):{idle:number}{
     const r=this.db.prepare('SELECT idle_minutes FROM browser_session_policy WHERE user_id=?').get(userId) as {idle_minutes:number}|undefined;
     const idle=r?.idle_minutes??30;
@@ -71,8 +70,8 @@ export class Sessions {
     this.db.prepare('DELETE FROM browser_sessions WHERE user_id=? AND id NOT IN (SELECT id FROM browser_sessions WHERE user_id=? ORDER BY created_at DESC,rowid DESC LIMIT ?)').run(userId,userId,MAX_SESSIONS);
     this.writeCookie(res,token);
   }
-  private writeCookie(res:Response,token:string):void {res.cookie(COOKIE,token,{httpOnly:true,sameSite:'lax',secure:this.secure,maxAge:COOKIE_AGE,path:'/'});}
-  clear(res:Response):void {res.clearCookie(COOKIE,{path:'/',httpOnly:true,sameSite:'lax',secure:this.secure});}
+  private writeCookie(res:Response,token:string):void {res.cookie(this.cookie.name,token,{httpOnly:true,sameSite:'lax',secure:this.secure,maxAge:COOKIE_AGE,path:this.cookie.path});}
+  clear(res:Response):void {res.clearCookie(this.cookie.name,{path:this.cookie.path,httpOnly:true,sameSite:'lax',secure:this.secure});}
   logout(req:Request,res:Response):void {const r=this.row(req);if(r)this.db.prepare('DELETE FROM browser_sessions WHERE id=? AND user_id=?').run(r.id,r.user_id);this.clear(res);}
   touch(req:Request,res?:Response):boolean {
     const r=this.row(req);if(!r)return false;
