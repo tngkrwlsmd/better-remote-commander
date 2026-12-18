@@ -8,6 +8,7 @@ import { buildRelay, loadConfig } from './app.js';
 import { installMaintenanceControl } from './maintenance.js';
 import { startArcAuth } from './features/arc-auth.js';
 import { createMuMuNavigator } from './features/mumu-navigation.js';
+import { finishRemovedAccounts } from './features/account-lifecycle.js';
 import { dirname,join } from 'node:path';
 
 const cfg = loadConfig();
@@ -25,7 +26,7 @@ const log = (level: string, msg: string) => {
 const relay = buildRelay(cfg, log);
 let arcAuth:ReturnType<typeof startArcAuth>|undefined;
 if(process.env.BRC_ARC_AUTH_SOCKET){
-  try{arcAuth=startArcAuth(relay.store.db,process.env.BRC_ARC_AUTH_SOCKET,new URL(cfg.publicUrl).origin+"/arc/mcp",createMuMuNavigator(relay.hub,relay.store,new URL(cfg.publicUrl).origin+"/arc/mcp",join(dirname(process.env.BRC_ARC_AUTH_SOCKET),"mumu-navigation.json")));arcAuth.on("error",()=>log("error","ARC authorization socket unavailable"));}
+  try{arcAuth=startArcAuth(relay.store.db,process.env.BRC_ARC_AUTH_SOCKET,new URL(cfg.publicUrl).origin+"/arc/mcp",createMuMuNavigator(relay.hub,relay.store,new URL(cfg.publicUrl).origin+"/arc/mcp",join(dirname(process.env.BRC_ARC_AUTH_SOCKET),"mumu-navigation.json")),()=>{const id=relay.store.getUserByName(cfg.adminUser)?.id;if(id)finishRemovedAccounts(relay.store.db,id);});arcAuth.on("error",()=>log("error","ARC authorization socket unavailable"));}
   catch{log("error","ARC authorization socket unavailable");}
 }
 relay.http.listen(cfg.port, cfg.host, () => {

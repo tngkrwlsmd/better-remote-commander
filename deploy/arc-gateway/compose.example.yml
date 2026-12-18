@@ -26,6 +26,8 @@ services:
       ARC_RELAY_BIND: "0.0.0.0"
       ARC_PUBLIC_ORIGIN: ${ARC_PUBLIC_ORIGIN:?set ARC_PUBLIC_ORIGIN}
       ARC_AUTH_SOCKET: /run/arc-auth/auth.sock
+      # Enable only after the authorization owner provides the ARC unregister RPC.
+      ARC_UNREGISTER_ROUTE: "0"
       ARC_MAINTENANCE_SOCKET: /tmp/relay-maintenance.sock
     volumes:
       - ${ARC_AUTH_DIR:?set ARC_AUTH_DIR}:/run/arc-auth:ro

@@ -35,6 +35,14 @@
             "types": "./dist/service-auth-state.d.ts",
             "import": "./dist/service-auth-state.js"
         },
+        "./request-budget": {
+            "types": "./dist/request-budget.d.ts",
+            "import": "./dist/request-budget.js"
+        },
+        "./device-unregister": {
+            "types": "./dist/device-unregister.d.ts",
+            "import": "./dist/device-unregister.js"
+        },
         "./arc-authority": {
             "types": "./dist/arc-authority.d.ts",
             "import": "./dist/arc-authority.js"

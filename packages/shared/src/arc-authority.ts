@@ -1,13 +1,23 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { accountState, clientServiceAccess } from './service-auth-state.js';
 import { validArcAuthQuery, type ArcAuthQuery } from './arc-auth-rpc.js';
+import { handleDeviceUnregister } from './device-unregister.js';
 
 /** Narrow ARC authorization queries. Database ownership belongs to the caller. */
-export function createArcAuthority(db:DatabaseSync,audience:string,navigate?:(hash:string,device:string,action:string)=>Promise<unknown>) {
+export function createArcAuthority(db:DatabaseSync,audience:string,navigate?:(hash:string,device:string,action:string)=>Promise<unknown>,onUnregisterComplete?:()=>void) {
   return (q:ArcAuthQuery)=>{
     if(!validArcAuthQuery(q))throw Error('invalid ARC authorization query');
     switch(q.op){
       case 'ping':return true;
+      case 'unregisterReady':return db.prepare("PRAGMA table_info(device_unregister)").all().some(c=>c.name==='receipt_service');
+      case 'unregister':{
+        const [action,credential,raw]=q.args;
+        const body:unknown=JSON.parse(raw);
+        if(!body||typeof body!=='object'||Array.isArray(body))return {status:400,body:{error:'invalid_request'}};
+        const result=handleDeviceUnregister(db,action,credential,body as Record<string,unknown>,'arc');
+        if(result.completed)onUnregisterComplete?.();
+        return {status:result.status,body:result.body};
+      }
       case 'mumuNavigate':return navigate?.(q.args[0],q.args[1],q.args[2])??null;
       case 'access':
       case 'oauthUsed': {

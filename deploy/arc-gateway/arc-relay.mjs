@@ -1,7 +1,8 @@
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import {openArcAccess} from './access-db.mjs';
-import {arcAuthClient} from 'brc-shared/arc-auth-rpc';
+import {arcAuthClient,validArcAuthQuery} from 'brc-shared/arc-auth-rpc';
+import {RequestBudget} from 'brc-shared/request-budget';
 import { pathToFileURL } from 'node:url';
 import { dirname,join } from 'node:path';
 import { readFileSync,realpathSync,existsSync } from 'node:fs';
@@ -66,7 +67,7 @@ export async function verifyToken(dbPath,audience,auth,now=Date.now(),query,used
 
 }
 
-export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={},audit,query,navigationEnabled}){
+export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={},audit,query,navigationEnabled,unregisterEnabled=false}){
  const base=new URL(publicBase).origin;
  const issuer=arcOAuthIssuer(publicBase,oauthIssuer);
  const hostNavigate=query&&navigationEnabled?async(b,name,args,authorization,invokeNative)=>{
@@ -93,7 +94,30 @@ export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketS
  const metadataPath='/.well-known/oauth-protected-resource/arc/mcp';
  const route={audience:base+'/arc/mcp',metadata:base+metadataPath};
  const mcp=createArcMcp({catalog,listDevices:hub.list,resolveDevice:hub.resolve,invoke:hub.invoke,verify:(audience,auth,now)=>verifyToken(dbPath,audience,auth,now,query),clock,audit,beforeInvoke:query?async auth=>{const checked=await verifyToken(dbPath,route.audience,auth,clock(),query,true);return checked.status===200?checked:null;}:undefined,...mcpOptions});
+ const unregisterBudget=new RequestBudget(120,1200);
+ let unregisterPending=0;
  let draining=false,closing;
+ async function unregister(req,res,action){
+  if(!query)return json(res,503,{error:'unregister_unavailable'});
+  if(req.method!=='POST')return json(res,405,{error:'method_not_allowed'},{Allow:'POST'});
+  if(!unregisterBudget.allow(req.socket.remoteAddress??'unknown'))return json(res,429,{error:'too_many_requests'},{'Retry-After':'60'});
+  const credential=typeof req.headers.authorization==='string'?/^Bearer ([A-Za-z0-9_-]{1,128})$/.exec(req.headers.authorization)?.[1]:undefined;
+  if(!credential)return json(res,401,{error:'invalid_credential'});
+  if(typeof req.headers['content-type']!=='string'||req.headers['content-type'].split(';')[0].trim().toLowerCase()!=='application/json')return json(res,415,{error:'invalid_content_type'});
+  if(Number(req.headers['content-length'])>2048)return json(res,413,{error:'request_too_large'},{Connection:'close'});
+  let bytes=0;const parts=[];
+  try{
+   for await(const data of req){bytes+=data.length;if(bytes>2048)return json(res,413,{error:'request_too_large'});parts.push(data);}
+   const body=JSON.parse(Buffer.concat(parts).toString('utf8'));
+   if(!body||typeof body!=='object'||Array.isArray(body))return json(res,400,{error:'invalid_request'});
+   const raw=JSON.stringify(body);
+   if(!validArcAuthQuery({op:'unregister',args:[action,credential,raw]}))return json(res,401,{error:'invalid_credential'});
+   if(draining)return json(res,503,{error:'relay_draining'});
+   const result=await query('unregister',action,credential,raw);
+   if(!result||![200,400,401,404,409,503].includes(result.status)||!result.body||typeof result.body!=='object'||Array.isArray(result.body))return json(res,503,{error:'unregister_unavailable'});
+   return json(res,result.status,result.body);
+  }catch(e){if(!res.headersSent)return json(res,e instanceof SyntaxError?400:503,{error:e instanceof SyntaxError?'invalid_request':'unregister_unavailable'});}
+ }
  const server=http.createServer({maxHeaderSize:16384},(req,res)=>{
   let path;
   try{path=new URL(req.url??'/','http://127.0.0.1').pathname;}catch{return json(res,400,{error:'invalid_request'});}
@@ -103,14 +127,20 @@ export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketS
   }
   if(path==='/ready'){
    if(draining)return json(res,503,{ready:false});
-   if(!query)return json(res,200,{ready:true});
-   void query('ping').then(ok=>json(res,ok===true&&!draining?200:503,{ready:ok===true&&!draining})).catch(()=>json(res,503,{ready:false}));return;
+   if(!query)return json(res,unregisterEnabled?503:200,{ready:!unregisterEnabled});
+   void query(unregisterEnabled?'unregisterReady':'ping').then(ok=>json(res,ok===true&&!draining?200:503,{ready:ok===true&&!draining})).catch(()=>json(res,503,{ready:false}));return;
   }
   if(draining)return json(res,503,{error:'relay_draining',message:'Request was not dispatched; retry after maintenance'},{'Retry-After':'5',Connection:'close'});
   if(path===metadataPath||path==='/arc'||path==='/arc/'){
    if(req.method!=='GET'&&req.method!=='HEAD')return json(res,405,{error:'method_not_allowed'},{Allow:'GET, HEAD'});
    // node:http omits the body for HEAD while preserving the GET response headers.
    return json(res,200,{resource:route.audience,authorization_servers:[issuer],scopes_supported:[SCOPE],resource_name:'Android Remote Control (ARC)'});
+  }
+  const removal=/^\/arc\/device\/unregister\/(status|begin|ack)$/.exec(path);
+  if(removal&&unregisterEnabled){
+   unregisterPending++;
+   void unregister(req,res,removal[1]).catch(()=>{if(!res.headersSent)json(res,503,{error:'unregister_unavailable'});else res.destroy();}).finally(()=>{unregisterPending--;});
+   return;
   }
   if(path!=='/arc/mcp')return json(res,404,{error:'not_found'});
   void mcp(req,res,route).catch(()=>{if(!res.headersSent)json(res,500,{error:'relay_error'});else res.destroy();});
@@ -121,7 +151,7 @@ export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketS
  server.on('clientError',(_err,socket)=>socket.destroy());
  const sockets=trackServerSockets(server);
  hub.attach(server);
- const pendingCount=()=>hub.pendingCount?.()??0;
+ const pendingCount=()=> (hub.pendingCount?.()??0)+unregisterPending;
  return {server,hub,
   async prepareDeploy(){if(closing)return {ready:false,pending:pendingCount(),activeJobs:0,unknownDevices:0};draining=true;hub.beginDrain?.();try{const offlineDevices=await hub.offlineCount?.()??0;const pending=pendingCount();return {ready:pending===0,pending,activeJobs:0,unknownDevices:0,offlineDevices};}catch{return {ready:false,pending:pendingCount(),activeJobs:0,unknownDevices:1,offlineDevices:0};}},
   resume(){if(!closing){draining=false;hub.resume?.();}},
@@ -150,7 +180,7 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
  const {WebSocketServer}=createRequire(import.meta.url)('ws');
  process.umask(0o077);
  const audit=createArcAudit(process.env.ARC_AUDIT_DB??'/run/arc-status/arc-audit.sqlite');
- const relay=createArcRelay({publicBase,oauthIssuer:process.env.ARC_OAUTH_ISSUER,catalog,WebSocketServer,audit,query,navigationEnabled:()=>existsSync(join(dirname(socket),"mumu-navigation.json"))});
+ const relay=createArcRelay({publicBase,oauthIssuer:process.env.ARC_OAUTH_ISSUER,unregisterEnabled:process.env.ARC_UNREGISTER_ROUTE==='1',catalog,WebSocketServer,audit,query,navigationEnabled:()=>existsSync(join(dirname(socket),"mumu-navigation.json"))});
  const {server,hub}=relay;
  const stopStatus=publishArcStatus(undefined,hub);
  server.once('close',stopStatus);
