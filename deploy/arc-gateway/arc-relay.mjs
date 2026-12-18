@@ -202,14 +202,17 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
   const {SqliteStore}=await import('../../packages/relay/dist/store/sqlite.js');
   const {createArcWebAuthority}=await import('../../packages/relay/dist/arc-web.js');
   const {createArcAuthority,createArcNavigation}=await import('brc-shared/arc-authority');
+  const {finishRemovedAccounts}=await import('../../packages/relay/dist/features/account-lifecycle.js');
   authorityStore=new SqliteStore(dbPath);
+  const arcAdminId=String(authorityStore.db.prepare('SELECT id FROM users WHERE username=?').get((process.env.ARC_ADMIN_USER??'').trim()||'admin')?.id??'');
+  const reconcileAccounts=()=>{try{finishRemovedAccounts(authorityStore.db,arcAdminId);}catch{console.error('ARC account reconciliation failed');}};
   const {pruneRemovalReceipts}=await import('brc-shared/device-unregister');
   pruneRemovalReceipts(authorityStore.db);
-  receiptTimer=setInterval(()=>{try{pruneRemovalReceipts(authorityStore.db);}catch{console.error('ARC receipt housekeeping failed');}},600000);receiptTimer.unref();
+  receiptTimer=setInterval(()=>{try{pruneRemovalReceipts(authorityStore.db);}catch{console.error('ARC receipt housekeeping failed');}reconcileAccounts();},600000);receiptTimer.unref();
   web=createArcWebAuthority(authorityStore,publicBase,readFileSync(secretPath,'utf8').trim()).app;
   const bridge=navigationSocket?arcAuthClient(navigationSocket):undefined;
   const navigate=bridge?createArcNavigation(authorityStore.db,publicBase+'/arc/mcp',(owner,device,action)=>bridge('boundNavigate',owner,device,action)):undefined;
-  const authority=createArcAuthority(authorityStore.db,publicBase+'/arc/mcp',navigate);
+  const authority=createArcAuthority(authorityStore.db,publicBase+'/arc/mcp',navigate,reconcileAccounts);
   query=async(op,...args)=>authority({op,args});
   if(bridge){
    try{

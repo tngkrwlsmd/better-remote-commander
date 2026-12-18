@@ -60,7 +60,8 @@ export function layout(title: string, body: string, kind: PageKind = 'narrow', l
     (ctx.operator?(operatorMode?'<a href="'+esc(publicOrigin+'/brc')+'">사용자 작업 공간</a>':'<a href="'+esc(ctx.privateOrigin+'/admin')+'">관리자 콘솔</a>'):'')+
     (!operatorMode&&!ctx.operator?'<a href="/auth/account/withdraw">회원 탈퇴</a>':'')+
     '<a href="/auth/logout">로그아웃</a></div></details>':'<a class="btn secondary" href="/auth/logout">로그아웃</a>';
-  const nav=operatorMode?['/admin/brc','/admin/arc']:['/brc','/arc/manage'];
+  const isolated=!!ctx?.isolated;
+  const nav=operatorMode?['/admin/brc',isolated&&publicOrigin?publicOrigin+'/arc/admin':'/admin/arc']:['/brc',isolated&&publicOrigin?publicOrigin+'/arc/manage':'/arc/manage'];
   return `${head}<div class="shell" data-workspace="${operatorMode?'operator':'user'}">${sidebar(title,lang,ctx)}<div class="main"><header class="topbar"><div class="crumb">${root} / <strong>${esc(displayTitle)}</strong></div>
 <div class="top-right"><a class="btn secondary" href="${nav[0]}">BRC</a><a class="btn secondary" href="${nav[1]}">ARC</a>${account}</div></header>
 <main class="content ${kind}" id="main"><p class="err" role="status" data-session-warning hidden></p>${body}</main></div></div><script src="/assets/ui.js" defer></script></body></html>`;

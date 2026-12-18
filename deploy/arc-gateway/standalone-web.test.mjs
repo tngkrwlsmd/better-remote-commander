@@ -9,6 +9,7 @@ import {Sessions} from '../../packages/relay/dist/auth/sessions.js';
 import {totp} from '../../packages/relay/dist/auth/security.js';
 import {createArcWebAuthority} from '../../packages/relay/dist/arc-web.js';
 import {createArcAuthority} from 'brc-shared/arc-authority';
+import {issueArcCode,redeemArcCode} from '../../packages/relay/dist/features/arc-owner.js';
 import {createArcRelay} from './arc-relay.mjs';
 const publicBase='https://standalone.example.test';
 const catalog=JSON.parse(readFileSync(new URL('./android-tools.json',import.meta.url)));
@@ -81,8 +82,9 @@ test('standalone ARC shell UI ports BRC layout and user management pages without
  const forbidden=html=>{
   assert.doesNotMatch(html,/Better Remote Commander/);
   assert.doesNotMatch(html,/href="\/auth\//);
-  assert.doesNotMatch(html,/\/brc(?:\b|\/)/);
-  assert.doesNotMatch(html,/\/admin(?:\b|\/)/);
+  // The topbar switcher may point at the public BRC origin, but this service never serves BRC routes.
+  assert.doesNotMatch(html,/href="\/brc(?:\b|\/)/);
+  assert.doesNotMatch(html,/href="\/admin(?:\b|\/)/);
   assert.doesNotMatch(html,/\/device\/verify/);
   assert.doesNotMatch(html,/\/brc\/marketplace|\/brc\/skills|\/auth\/links/);
  };
@@ -103,6 +105,8 @@ test('standalone ARC shell UI ports BRC layout and user management pages without
   assert.match(manage.text,/href="\/arc\/auth\/connections"/);
   assert.match(manage.text,/href="\/arc\/auth\/security\/personal"/);
   assert.match(manage.text,/Android Remote Control \(ARC\)/);assert.match(manage.text,/ARC 릴레이/);forbidden(manage.text);
+  assert.match(manage.text,/<div class="top-right"><a class="btn secondary" href="https:\/\/standalone\.example\.test\/brc">BRC<\/a><a class="btn secondary" href="\/arc\/manage">ARC<\/a>/);
+  assert.doesNotMatch(manage.text,/관리자 콘솔/);
   const register=await get('/arc/manage?register=1');assert.equal(register.status,200);
   assert.match(register.text,/<main class="auth" id="main"><div class="auth-card">/);assert.doesNotMatch(register.text,/class="sidebar"/);forbidden(register.text);
   const logoutPage=await get('/arc/auth/logout');assert.equal(logoutPage.status,200);
@@ -154,4 +158,150 @@ test('standalone ARC shell UI ports BRC layout and user management pages without
   const logout=await post('/arc/auth/logout',{csrf:csrfOf(personal2.text)},newCookie);assert.equal(logout.status,302);
   assert.equal((await get('/arc/manage',{cookie:newCookie})).status,302);
  }finally{server.closeAllConnections?.();await new Promise(r=>server.close(r));arc.close();}
+});
+
+test('ARC admin console is operator only and manages accounts, devices, clients, API keys, security and access policy',async()=>{
+ const arc=new SqliteStore(':memory:');
+ const admin=arc.createUser('admin','admin-password');
+ const member=arc.createUser('member','member-password');
+ const web=createArcWebAuthority(arc,publicBase,'standalone-arc-admin-test-session-secret');
+ const server=web.app.listen(0,'127.0.0.1');await once(server,'listening');
+ const base='http://127.0.0.1:'+server.address().port;
+ const call=async(method,path,{body,cookie=''}={})=>{
+  const r=await fetch(base+path,{method,redirect:'manual',headers:{...(body?{'content-type':'application/x-www-form-urlencoded',origin:publicBase}:{}),...(cookie?{cookie}:{})},...(body?{body:new URLSearchParams(body)}:{})});
+  return {status:r.status,headers:r.headers,text:await r.text()};
+ };
+ const get=(path,cookie='')=>call('GET',path,{cookie});
+ const post=(path,body,cookie='')=>call('POST',path,{body,cookie});
+ const csrfOf=html=>html.match(/name="csrf" value="([^"]+)"/)[1];
+ const forbidden=html=>{
+  assert.doesNotMatch(html,/Better Remote Commander/);
+  assert.doesNotMatch(html,/href="\/auth\//);
+  assert.doesNotMatch(html,/href="\/brc(?:\b|\/)/);
+  assert.doesNotMatch(html,/href="\/admin(?:\b|\/)/);
+  assert.doesNotMatch(html,/\/device\/verify/);
+  assert.doesNotMatch(html,/\/brc\/marketplace|\/brc\/skills|\/auth\/links/);
+ };
+ try{
+  const adminPaths=['/arc/admin','/arc/admin/accounts','/arc/admin/devices','/arc/admin/clients','/arc/admin/apikeys','/arc/admin/security','/arc/admin/security/access'];
+  for(const path of adminPaths){
+   const anon=await get(path);assert.equal(anon.status,302,path);
+   assert.ok((anon.headers.get('location')??'').startsWith('/arc/auth/login?returnTo='),path);
+  }
+  assert.equal((await get('/arc/auth/login?returnTo=%2Farc%2Fadmin')).status,200);
+  const adminLogin=await post('/arc/auth/login',{username:'admin',password:'admin-password',returnTo:'/arc/admin'});
+  assert.equal(adminLogin.status,302);assert.equal(adminLogin.headers.get('location'),'/arc/admin');
+  const adminCookie=adminLogin.headers.get('set-cookie').split(';')[0];
+  const memberLogin=await post('/arc/auth/login',{username:'member',password:'member-password',returnTo:'/arc/manage'});
+  const memberCookie0=memberLogin.headers.get('set-cookie').split(';')[0];
+  for(const path of adminPaths)assert.equal((await get(path,memberCookie0)).status,403,path);
+  assert.equal((await post('/arc/admin/apikeys/revoke',{csrf:'x',user_id:member.id,prefix:'arc_ak_x',service:'arc'},memberCookie0)).status,403);
+  const memberManage=await get('/arc/manage',memberCookie0);assert.equal(memberManage.status,200);
+  assert.doesNotMatch(memberManage.text,/href="\/arc\/admin"/);
+  const adminManage=await get('/arc/manage',adminCookie);assert.equal(adminManage.status,200);
+  assert.match(adminManage.text,/<a class="btn secondary" href="https:\/\/standalone\.example\.test\/brc">BRC<\/a><a class="btn secondary" href="\/arc\/manage">ARC<\/a>/);
+  assert.match(adminManage.text,/<a href="\/arc\/admin">관리자 콘솔<\/a>/);
+  const dash=await get('/arc/admin',adminCookie);assert.equal(dash.status,200);
+  assert.match(dash.text,/<div class="shell" data-workspace="operator">/);
+  assert.match(dash.text,/<div class="crumb">관리자 콘솔 \/ <strong>관리자 대시보드<\/strong><\/div>/);
+  assert.match(dash.text,/<a class="btn secondary" href="https:\/\/standalone\.example\.test\/admin">BRC<\/a><a class="btn secondary" href="\/arc\/admin">ARC<\/a>/);
+  assert.match(dash.text,/<a href="\/arc\/manage">사용자 작업 공간<\/a>/);
+  assert.match(dash.text,/<summary class="btn secondary">admin <span class="pill ok">관리자<\/span><\/summary>/);
+  for(const href of ['/arc/admin/accounts','/arc/admin/devices','/arc/admin/clients','/arc/admin/apikeys','/arc/admin/security'])assert.ok(dash.text.includes('href="'+href+'"'),href);
+  assert.match(dash.text,/관리자 대시보드/);assert.ok(dash.text.includes('사용자 계정'));forbidden(dash.text);
+  // accounts
+  const accounts=await get('/arc/admin/accounts',adminCookie);assert.equal(accounts.status,200);
+  assert.match(accounts.text,/member/);assert.match(accounts.text,/일반 사용자/);assert.match(accounts.text,/href="\/arc\/admin\/accounts\/confirm\?id=/);forbidden(accounts.text);
+  const confirmDisable=await get('/arc/admin/accounts/confirm?id='+encodeURIComponent(member.id)+'&action=disable',adminCookie);
+  assert.equal(confirmDisable.status,200);assert.match(confirmDisable.text,/계정 비활성화/);forbidden(confirmDisable.text);
+  const disabled=await post('/arc/admin/accounts/confirm',{csrf:csrfOf(confirmDisable.text),id:member.id,action:'disable',confirm:'yes'},adminCookie);
+  assert.equal(disabled.status,303);assert.equal(disabled.headers.get('location'),'/arc/admin/accounts');
+  assert.equal(arc.db.prepare('SELECT state FROM account_restrictions WHERE user_id=?').get(member.id).state,'disabled');
+  assert.equal((await get('/arc/manage',memberCookie0)).status,302);
+  const confirmEnable=await get('/arc/admin/accounts/confirm?id='+encodeURIComponent(member.id)+'&action=enable',adminCookie);
+  const enabled=await post('/arc/admin/accounts/confirm',{csrf:csrfOf(confirmEnable.text),id:member.id,action:'enable',confirm:'yes'},adminCookie);
+  assert.equal(enabled.status,303);assert.equal(arc.db.prepare('SELECT state FROM account_restrictions WHERE user_id=?').get(member.id),undefined);
+  const relogin=await post('/arc/auth/login',{username:'member',password:'member-password',returnTo:'/arc/manage'});
+  assert.equal(relogin.status,302);const memberCookie=relogin.headers.get('set-cookie').split(';')[0];
+  assert.equal((await get('/arc/admin/accounts/confirm?id='+encodeURIComponent(admin.id)+'&action=disable',adminCookie)).status,403);
+  assert.equal((await post('/arc/admin/accounts/confirm',{csrf:csrfOf(confirmEnable.text),id:member.id,action:'disable',confirm:'no'},adminCookie)).status,400);
+  // devices
+  const phone=redeemArcCode(arc.db,issueArcCode(arc.db,member.id,'Test Phone','phone'));assert.ok(phone);
+  const devices=await get('/arc/admin/devices',adminCookie);assert.equal(devices.status,200);
+  assert.match(devices.text,/Test Phone/);assert.match(devices.text,/member/);assert.match(devices.text,/미확인/);forbidden(devices.text);
+  const delConfirm=await get('/arc/admin/devices/delete?device_id='+encodeURIComponent(phone.device_id),adminCookie);
+  assert.equal(delConfirm.status,200);assert.match(delConfirm.text,/ARC 기기 등록 해제/);assert.match(delConfirm.text,/Test Phone/);forbidden(delConfirm.text);
+  assert.equal((await post('/arc/admin/devices/delete',{csrf:csrfOf(delConfirm.text),device_id:phone.device_id,confirm:'yes'},adminCookie)).status,303);
+  assert.equal(arc.db.prepare('SELECT 1 FROM arc_reverse_devices WHERE device_id=?').get(phone.device_id),undefined);
+  // OAuth clients
+  const resource=publicBase+'/arc/mcp';
+  arc.db.prepare('INSERT INTO oauth_clients(client_id,client_secret,metadata,created_at) VALUES(?,?,?,?)').run('admin-client',null,JSON.stringify({client_name:'Admin Client',redirect_uris:['https://client.example/cb']}),Date.now());
+  arc.db.prepare('INSERT INTO oauth_grants(user_id,client_id,resource,first_connected,last_authenticated,last_used,revoked) VALUES(?,?,?,?,?,?,0)').run(member.id,'admin-client',resource,Date.now(),Date.now(),null);
+  const clients=await get('/arc/admin/clients',adminCookie);assert.equal(clients.status,200);
+  assert.match(clients.text,/Admin Client/);assert.match(clients.text,/admin-client/);assert.match(clients.text,/member/);assert.match(clients.text,/\/arc\/admin\/clients\/disconnect/);forbidden(clients.text);
+  const cc=csrfOf(clients.text);
+  assert.equal((await post('/arc/admin/clients/status',{csrf:cc,client_id:'admin-client',status:'disable'},adminCookie)).status,303);
+  assert.equal(arc.oauthClientDisabled('admin-client'),true);
+  assert.equal((await post('/arc/admin/clients/status',{csrf:cc,client_id:'admin-client',status:'enable'},adminCookie)).status,303);
+  assert.equal(arc.oauthClientDisabled('admin-client'),false);
+  arc.db.prepare('UPDATE oauth_grants SET revoked=0 WHERE user_id=? AND client_id=?').run(member.id,'admin-client');
+  assert.equal((await post('/arc/admin/clients/disconnect',{csrf:cc,user_id:member.id,client_id:'admin-client',resource},adminCookie)).status,303);
+  assert.equal(arc.db.prepare('SELECT revoked FROM oauth_grants WHERE user_id=? AND client_id=?').get(member.id,'admin-client').revoked,1);
+  const verifier=randomBytes(32).toString('base64url'),challenge=createHash('sha256').update(verifier).digest('base64url');
+  const authorizeUrl=publicBase+'/arc/authorize?'+new URLSearchParams({response_type:'code',client_id:'recovered-client',redirect_uri:'https://new.example/cb',code_challenge:challenge,code_challenge_method:'S256',resource});
+  const review=await get('/arc/admin/clients?authorize='+encodeURIComponent(authorizeUrl),adminCookie);
+  assert.equal(review.status,200);assert.match(review.text,/이 콜백 주소를 승인하시겠습니까/);forbidden(review.text);
+  const importCsrf=csrfOf(review.text);
+  assert.equal((await post('/arc/admin/clients/import',{csrf:importCsrf,authorization_url:authorizeUrl,client_name:'Recovered',password:'wrong',trust:'yes'},adminCookie)).status,403);
+  const imported=await post('/arc/admin/clients/import',{csrf:importCsrf,authorization_url:authorizeUrl,client_name:'Recovered',password:'admin-password',trust:'yes'},adminCookie);
+  assert.equal(imported.status,303);assert.equal(imported.headers.get('location'),authorizeUrl);
+  assert.ok(arc.getClient('recovered-client'));assert.match(arc.getClient('recovered-client').metadata,/new\.example\/cb/);
+  assert.equal((await post('/arc/admin/clients/delete',{csrf:cc,client_id:'recovered-client'},adminCookie)).status,303);
+  assert.equal(arc.getClient('recovered-client'),undefined);
+  // all API keys
+  const key=arc.createApiKey(member.id,'admin-test-key','arc',Date.now()+86400000);
+  const keyPage=await get('/arc/admin/apikeys',adminCookie);assert.equal(keyPage.status,200);
+  assert.match(keyPage.text,/admin-test-key/);assert.match(keyPage.text,/member/);assert.match(keyPage.text,/\/arc\/admin\/apikeys\/revoke/);forbidden(keyPage.text);
+  const kcsrf=csrfOf(keyPage.text);
+  assert.equal((await post('/arc/admin/apikeys/revoke',{csrf:kcsrf,user_id:member.id,prefix:key.prefix,service:'arc'},adminCookie)).status,303);
+  assert.equal(arc.db.prepare('SELECT revoked FROM api_keys WHERE prefix=?').get(key.prefix).revoked,1);
+  const keyDeleteConfirm=await get('/arc/admin/apikeys/delete?all=yes',adminCookie);
+  assert.equal(keyDeleteConfirm.status,200);assert.match(keyDeleteConfirm.text,/폐기된 API 키 기록 1개/);forbidden(keyDeleteConfirm.text);
+  assert.equal((await post('/arc/admin/apikeys/delete',{csrf:csrfOf(keyDeleteConfirm.text),all:'yes',confirm:'yes'},adminCookie)).status,303);
+  assert.equal(arc.db.prepare('SELECT COUNT(*) n FROM api_keys WHERE prefix=?').get(key.prefix).n,0);
+  assert.equal((await get('/arc/admin/apikeys/delete',adminCookie)).status,400);
+  // security and access policy
+  await post('/arc/auth/login',{username:'member',password:'wrong-password'});
+  const sec=await get('/arc/admin/security',adminCookie);assert.equal(sec.status,200);
+  assert.match(sec.text,/서버 보안 관리/);assert.match(sec.text,/보안 이벤트/);assert.match(sec.text,/로그인 실패/);assert.match(sec.text,/\/arc\/admin\/security\/access/);forbidden(sec.text);
+  const eventRow=arc.db.prepare("SELECT id FROM security_events WHERE event='login_failed' ORDER BY id DESC LIMIT 1").get();assert.ok(eventRow);
+  const reviewed=await post('/arc/admin/security/events/review',{csrf:csrfOf(sec.text),event_id:String(eventRow.id),review:'check',return_to:'/arc/admin/security?status=failed'},adminCookie);
+  assert.equal(reviewed.status,303);assert.equal(reviewed.headers.get('location'),'/arc/admin/security?status=failed');
+  assert.equal(arc.db.prepare('SELECT review FROM security_events WHERE id=?').get(eventRow.id).review,'check');
+  const accessDevice=redeemArcCode(arc.db,issueArcCode(arc.db,member.id,'Access Phone','phone'));assert.ok(accessDevice);
+  const access=await get('/arc/admin/security/access',adminCookie);assert.equal(access.status,200);
+  assert.match(access.text,/OAuth 클라이언트 접근 권한/);assert.match(access.text,/Admin Client/);assert.ok(access.text.includes('value="arc:'+accessDevice.device_id+'"'));forbidden(access.text);
+  const acsrf=csrfOf(access.text);
+  assert.equal((await post('/arc/admin/security/access',{csrf:acsrf,client_id:'admin-client',mode:'read',password:'wrong',device_ids:'arc:'+accessDevice.device_id},adminCookie)).status,403);
+  const saved=await post('/arc/admin/security/access',{csrf:acsrf,client_id:'admin-client',mode:'read',password:'admin-password',device_ids:'arc:'+accessDevice.device_id},adminCookie);
+  assert.equal(saved.status,200);assert.match(saved.text,/접근 정책을 저장했습니다/);
+  const policy=arc.db.prepare("SELECT mode,device_ids FROM security_service_access WHERE client_id='admin-client' AND service='arc'").get();
+  assert.equal(policy.mode,'read');assert.deepEqual(JSON.parse(policy.device_ids),['arc:'+accessDevice.device_id]);
+ }finally{server.closeAllConnections?.();await new Promise(r=>server.close(r));arc.close();}
+});
+
+test('ARC admin topbar uses the configured BRC admin origin',async()=>{
+ const previous=process.env.ARC_BRC_ADMIN_ORIGIN;
+ process.env.ARC_BRC_ADMIN_ORIGIN='https://admin.example.test:8443/ignored';
+ try{
+  const arc=new SqliteStore(':memory:');arc.createUser('admin','admin-password');
+  const web=createArcWebAuthority(arc,publicBase,'standalone-arc-admin-origin-test-secret');
+  const server=web.app.listen(0,'127.0.0.1');await once(server,'listening');
+  const base='http://127.0.0.1:'+server.address().port;
+  const login=await fetch(base+'/arc/auth/login',{method:'POST',redirect:'manual',headers:{'content-type':'application/x-www-form-urlencoded',origin:publicBase},body:new URLSearchParams({username:'admin',password:'admin-password',returnTo:'/arc/admin'})});
+  const cookie=login.headers.get('set-cookie').split(';')[0];
+  const html=await (await fetch(base+'/arc/admin',{headers:{cookie}})).text();
+  assert.match(html,/<a class="btn secondary" href="https:\/\/admin\.example\.test:8443\/admin">BRC<\/a><a class="btn secondary" href="\/arc\/admin">ARC<\/a>/);
+  server.closeAllConnections?.();await new Promise(r=>server.close(r));arc.close();
+ }finally{if(previous===undefined)delete process.env.ARC_BRC_ADMIN_ORIGIN;else process.env.ARC_BRC_ADMIN_ORIGIN=previous;}
 });

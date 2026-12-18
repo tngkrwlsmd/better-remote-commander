@@ -26,6 +26,7 @@ services:
       ARC_RELAY_BIND: "0.0.0.0"
       ARC_RELAY_PORT: "3000"
       ARC_PUBLIC_ORIGIN: ${ARC_PUBLIC_ORIGIN:?set ARC_PUBLIC_ORIGIN}
+      ARC_BRC_ADMIN_ORIGIN: "https://admin.example.invalid:8443"
       ARC_AUTH_DB: /run/arc-data/authority.sqlite
       ARC_SESSION_SECRET_FILE: /run/arc-secret/session-secret
       ARC_NAVIGATION_SOCKET: /run/arc-navigation/navigation.sock

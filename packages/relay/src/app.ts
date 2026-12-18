@@ -160,7 +160,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const path=req.path.replace(/\/+$/,'')||'/';
     const console=operator&&(cfg.privateAdminPort===undefined||privateRequests.has(req))&&
       (/^\/admin(?:\/|$)/i.test(path)||/^\/auth\/clients(?:\/|$)/i.test(path)||(/^\/auth\/security(?:\/|$)/i.test(path)&&!/^\/auth\/security\/(?:sessions|personal)(?:\/|$)/i.test(path)));
-    workspace.run({username:user.username,operator,console,path,publicOrigin:publicUrl.origin,privateOrigin},next);
+    workspace.run({username:user.username,operator,console,path,publicOrigin:publicUrl.origin,privateOrigin,isolated},next);
   });
   const operatorOnly = (req: Request, res: Response, next: NextFunction) => {
     if (cfg.privateAdminPort !== undefined && !privateRequests.has(req)) return res.sendStatus(403);

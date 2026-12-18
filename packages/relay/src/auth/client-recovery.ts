@@ -37,12 +37,12 @@ export function validateRedirectUri(value: string): string {
   return redirectUri; // Exact bytes matter to the OAuth redirect check.
 }
 
-export function parseAuthorizeRequest(raw: string, publicUrl: string): ClientRecoveryInput {
+export function parseAuthorizeRequest(raw: string, publicUrl: string, options: { authorizePath?: string; resources?: string[] } = {}): ClientRecoveryInput {
   if (raw.length > 8192) throw new Error('Authorization link is too long');
   let url: URL;
   try { url = new URL(raw); } catch { throw new Error('Paste a complete authorization URL'); }
   const issuer = new URL(publicUrl);
-  const expected = new URL('/authorize', issuer);
+  const expected = new URL(options.authorizePath ?? '/authorize', issuer);
   if (url.origin !== expected.origin || url.pathname !== expected.pathname || url.username || url.password || url.hash)
     throw new Error('This is not an authorization URL for your BRC relay');
   if (onlyOne(url.searchParams, 'response_type') !== 'code') throw new Error('Only OAuth authorization code requests are supported');
@@ -52,7 +52,8 @@ export function parseAuthorizeRequest(raw: string, publicUrl: string): ClientRec
   if (!/^[A-Za-z0-9_-]{43,128}$/.test(onlyOne(url.searchParams, 'code_challenge')))
     throw new Error('A valid PKCE code challenge is required');
   const resources = url.searchParams.getAll('resource');
-  if (resources.length > 1 || (resources.length && !['/mcp','/arc/mcp'].some(path=>resources[0]===new URL(path,issuer).toString())))
+  const allowedResources = options.resources ?? ['/mcp','/arc/mcp'];
+  if (resources.length > 1 || (resources.length && !allowedResources.some(path=>resources[0]===new URL(path,issuer).toString())))
     throw new Error('The OAuth resource does not match this relay');
   return { clientId, redirectUri, authorizeUrl: url.toString() };
 }

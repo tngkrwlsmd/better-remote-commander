@@ -8,11 +8,23 @@ import { LoginLimiter } from './auth/rate-limit.js';
 import { RequestBudget } from 'brc-shared/request-budget';
 import { createArcOAuthRouter } from './auth/arc-oauth.js';
 import { registerArcOwnerRoutes } from './features/arc-owner.js';
-import { arcWorkspace,arcLayout,arcLoginPage,arcConsentPage,arcLogoutPage,arcPersonalSecurityPage,arcEnrollPage,arcRecoveryPage,arcSessionsPanel,arcConnectionsPage,arcApiKeysPage,arcMessagePage,hidden } from './pages/arc.js';
+import { accountState,changeAccount,finishRemovedAccounts } from './features/account-lifecycle.js';
+import { pendingRemoval,deleteRegistration } from './features/device-unregister.js';
+import { parseAuthorizeRequest,approveCallback } from './auth/client-recovery.js';
+import { clientServiceAccess,clientServices,setClientServiceAccess } from './auth/client-service-access.js';
+import { arcInventory } from './pages/console.js';
+import { arcWorkspace,arcLayout,arcLoginPage,arcConsentPage,arcLogoutPage,arcPersonalSecurityPage,arcEnrollPage,arcRecoveryPage,arcSessionsPanel,arcConnectionsPage,arcApiKeysPage,arcMessagePage,arcAdminDashboardPage,arcAdminAccountsPage,arcAdminConfirmPage,arcAdminDevicesPage,arcAdminClientsPage,arcAdminApiKeysPage,arcAdminSecurityPage,arcAdminAccessPage,hidden } from './pages/arc.js';
 
 const LOGIN='/arc/auth/login',MANAGE='/arc/manage',CONSENT='/arc/auth/consent',KEYS='/arc/auth/apikeys',KEYS_DELETE='/arc/auth/apikeys/delete',CONNECTIONS='/arc/auth/connections',PERSONAL='/arc/auth/security/personal',SESSIONS='/arc/auth/sessions',LOGOUT='/arc/auth/logout';
-const PAGE_PATHS=[MANAGE,KEYS,CONNECTIONS,PERSONAL,SESSIONS,LOGOUT];
+const ADMIN='/arc/admin',ADMIN_ACCOUNTS=ADMIN+'/accounts',ADMIN_ACCOUNT_CONFIRM=ADMIN_ACCOUNTS+'/confirm',ADMIN_DEVICES=ADMIN+'/devices',ADMIN_DEVICE_DELETE=ADMIN_DEVICES+'/delete',ADMIN_CLIENTS=ADMIN+'/clients',ADMIN_KEYS=ADMIN+'/apikeys',ADMIN_KEYS_DELETE=ADMIN_KEYS+'/delete',ADMIN_SECURITY=ADMIN+'/security',ADMIN_ACCESS=ADMIN_SECURITY+'/access';
+const PAGE_PATHS=[MANAGE,KEYS,CONNECTIONS,PERSONAL,SESSIONS,LOGOUT,ADMIN];
 const UI_JS=`(() => {
+ document.addEventListener('click',e=>{
+  const pick=e.target instanceof Element?e.target.closest('[data-device-selection]'):null;if(!pick)return;
+  const form=pick.closest('form');if(!form)return;
+  const on=pick.dataset.deviceSelection==='all';
+  for(const box of form.querySelectorAll('input[name="device_ids"]'))if(box instanceof HTMLInputElement)box.checked=on;
+ });
  document.addEventListener('click',async e=>{
   const b=e.target instanceof Element?e.target.closest('[data-copy]'):null;if(!b)return;
   const n=document.getElementById(b.dataset.copy);if(!n)return;
@@ -31,6 +43,11 @@ const UI_JS=`(() => {
 export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secret:string){
  if(secret.length<32)throw Error('ARC session secret requires at least 32 characters');
  const db=store.db;
+ // ARC's users table has no role column: the operator is the configured ARC admin account (default "admin").
+ const adminUsername=(process.env.ARC_ADMIN_USER??'').trim()||'admin';
+ let brcAdminOrigin=publicOrigin;
+ const configuredBrcAdmin=process.env.ARC_BRC_ADMIN_ORIGIN?.trim();
+ if(configuredBrcAdmin){try{const u=new URL(configuredBrcAdmin);if(u.protocol==='https:'||u.protocol==='http:')brcAdminOrigin=u.origin;}catch{/* invalid override is ignored */}}
  const security=new SecurityState(db,secret);
  const sessions=new Sessions(secret,true,id=>security.epoch(id),db,{name:'arc_session',path:'/arc'});
  const app=express();app.disable('x-powered-by');app.set('trust proxy',false);
@@ -43,13 +60,13 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
  app.use((req,_res,next)=>{
   const id=currentUser(req);if(!id)return next();
   const user=store.getUser(id);if(!user)return next();
-  arcWorkspace.run({username:user.username,path:req.path},next);
+  arcWorkspace.run({username:user.username,path:req.path,operator:user.username===adminUsername,publicOrigin,brcAdminOrigin},next);
  });
  const sameOrigin=(req:Request)=>req.get('sec-fetch-site')!=='cross-site'&&req.get('sec-fetch-site')!=='same-site'&&(req.get('origin')===publicOrigin||(!req.get('origin')&&req.get('sec-fetch-site')==='same-origin'));
  const crossSite=(req:Request)=>!sameOrigin(req);
  const safeReturn=(v:unknown)=>{
   if(typeof v!=='string'||v.length>2048||!v.startsWith('/arc/')||v.includes('\\')||/[\x00-\x1f\x7f]/.test(v))return MANAGE;
-  try{const u=new URL(v,publicOrigin);return u.origin===publicOrigin&&[MANAGE,CONSENT,KEYS,KEYS_DELETE,CONNECTIONS,PERSONAL,SESSIONS,LOGOUT].includes(u.pathname)?u.pathname+u.search:MANAGE;}catch{return MANAGE;}
+  try{const u=new URL(v,publicOrigin);const adminPath=u.pathname===ADMIN||u.pathname.startsWith(ADMIN+'/');return u.origin===publicOrigin&&(adminPath||[MANAGE,CONSENT,KEYS,KEYS_DELETE,CONNECTIONS,PERSONAL,SESSIONS,LOGOUT].includes(u.pathname))?u.pathname+u.search:MANAGE;}catch{return MANAGE;}
  };
  const loginUrl=(ret:unknown)=>LOGIN+'?returnTo='+encodeURIComponent(safeReturn(ret));
  const requireLogin:RequestHandler=(req,res,next)=>currentUser(req)?next():res.redirect(loginUrl(req.originalUrl));
@@ -235,6 +252,214 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
   else if(action==='all'){sessions.revokeAll(req);sessions.clear(res);record('session_all_revoked',req,true,userId);return res.redirect(LOGIN);}
   else return renderOwnSecurity(req,res,'',400,'잘못된 요청입니다.');
   return renderOwnSecurity(req,res,'',200,'선택한 세션을 종료했습니다.');
+ });
+
+ /* ---------- ARC admin console (operator only) ---------- */
+ const operatorOnly:RequestHandler=(req,res,next)=>{
+  const id=currentUser(req);
+  if(!id)return res.redirect(loginUrl(req.originalUrl));
+  const user=store.getUser(id);
+  if(!user||user.username!==adminUsername)return res.status(403).type('html').send(arcMessagePage('접근 거부','관리자 로그인이 필요합니다.',MANAGE));
+  return next();
+ };
+ const adminId=()=>String((db.prepare('SELECT id FROM users WHERE username=?').get(adminUsername) as {id:string}|undefined)?.id??'');
+ const adminUserRow=()=>db.prepare('SELECT id,username,password_hash,created_at FROM users WHERE username=?').get(adminUsername) as {id:string;username:string;password_hash:string;created_at:number}|undefined;
+ const adminAccessFailures=new LoginLimiter(5,5*60_000),adminApproveFailures=new LoginLimiter(5,5*60_000);
+ app.use(ADMIN,requireLogin,operatorOnly);
+
+ app.get(ADMIN,requireLogin,operatorOnly,(_req,res)=>{
+  const n=(sql:string)=>{const row=db.prepare(sql).get() as {n:number}|undefined;return Number(row?.n??0);};
+  const inventory=arcInventory(db);
+  const online=inventory.filter(d=>d.online===true).length,offline=inventory.filter(d=>d.online===false).length;
+  res.set('Cache-Control','no-store').type('html').send(arcAdminDashboardPage({users:n('SELECT COUNT(*) AS n FROM users'),clients:n('SELECT COUNT(*) AS n FROM oauth_clients'),keys:n("SELECT COUNT(*) AS n FROM api_keys WHERE service='arc'"),devices:inventory.length,online,offline,unknown:inventory.length-online-offline,enabled:inventory.filter(d=>!!d.enabled).length,failures:security.failures(),events:security.recent(eventFilter({period:'24h'})).slice(0,5)}));
+ });
+
+ /* accounts */
+ app.get(ADMIN_ACCOUNTS,requireLogin,operatorOnly,(_req,res)=>{
+  const rows=db.prepare('SELECT id,username,created_at FROM users ORDER BY username').all() as unknown as {id:string;username:string;created_at:number}[];
+  res.set('Cache-Control','no-store').type('html').send(arcAdminAccountsPage(rows.map(u=>({id:u.id,username:u.username,created_at:u.created_at,operator:u.username===adminUsername,state:accountState(db,u.id)}))));
+ });
+ const accountConfirm=(req:Request,res:Response,source:'query'|'body')=>{
+  const input=(source==='query'?req.query:req.body) as Record<string,unknown>|undefined;
+  const id=typeof input?.id==='string'?input.id:'',action=typeof input?.action==='string'?input.action:'';
+  const u=id?(db.prepare('SELECT id,username FROM users WHERE id=?').get(id) as {id:string;username:string}|undefined):undefined;
+  if(!u)return res.sendStatus(404);
+  if(id===adminId())return res.sendStatus(403);
+  const state=accountState(db,id);
+  if(state==='removing'||!['disable','enable','remove'].includes(action)||(action==='enable'&&state!=='disabled')||(action==='disable'&&state!=='active'))return res.sendStatus(409);
+  const title=action==='remove'?'계정 제거':action==='disable'?'계정 비활성화':'계정 재활성화';
+  const detail=action==='remove'?'로그인과 모든 접근 권한을 폐기합니다. 등록 기기는 클라이언트의 정리 완료까지 보존하며 모든 기기 정리 후 계정 데이터를 제거합니다. 오프라인 기기가 있으면 제거가 지연됩니다.':action==='disable'?'로그인·기기 연결을 차단하고 기존 세션과 접근 자격 증명을 폐기합니다. 계정과 등록 데이터는 보존합니다.':'로그인과 등록 기기 사용을 다시 허용합니다. 폐기된 접근 자격 증명은 새로 발급해야 합니다.';
+  const render=(notice='',status=200)=>res.status(status).set('Cache-Control','no-store').type('html').send(arcAdminConfirmPage(title,u.username,detail,ADMIN_ACCOUNT_CONFIRM,id,action,sessions.csrfToken(req),ADMIN_ACCOUNTS,notice));
+  if(req.method==='GET')return render();
+  if(crossSite(req))return res.sendStatus(403);
+  if(req.body?.confirm!=='yes')return render('최종 확인이 필요합니다.',400);
+  if(!changeAccount(db,id,adminId(),action as 'disable'|'enable'|'remove'))return res.sendStatus(409);
+  record('account_'+action,req,true,adminId());
+  try{finishRemovedAccounts(db,adminId());}catch{/* reconciliation retries later */}
+  return res.redirect(303,ADMIN_ACCOUNTS);
+ };
+ app.get(ADMIN_ACCOUNT_CONFIRM,requireLogin,operatorOnly,(req,res)=>accountConfirm(req,res,'query'));
+ app.post(ADMIN_ACCOUNT_CONFIRM,requireLogin,operatorOnly,requireCsrf,limit(30,120),(req,res)=>accountConfirm(req,res,'body'));
+
+ /* devices */
+ app.get(ADMIN_DEVICES,requireLogin,operatorOnly,(req,res)=>{
+  const rows=arcInventory(db).map(d=>({...d,pending:!!pendingRemoval(db,'arc',d.device_id)}));
+  res.set('Cache-Control','no-store').type('html').send(arcAdminDevicesPage(rows,req.query.updated==='1'?'기기 등록을 해제했습니다.':''));
+ });
+ const validDeviceId=(id:string)=>/^[A-Za-z0-9_-]{1,80}$/.test(id);
+ app.get(ADMIN_DEVICE_DELETE,requireLogin,operatorOnly,(req,res)=>{
+  const id=typeof req.query.device_id==='string'?req.query.device_id:'';
+  if(!validDeviceId(id))return res.status(400).type('html').send(arcMessagePage('ARC 기기 관리','기기 정보를 확인하세요.',ADMIN_DEVICES));
+  const d=arcInventory(db).find(d=>d.device_id===id);
+  if(!d)return res.status(404).type('html').send(arcMessagePage('ARC 기기 관리','등록된 기기를 찾을 수 없습니다.',ADMIN_DEVICES));
+  res.set('Cache-Control','no-store').type('html').send(arcAdminConfirmPage('ARC 기기 등록 해제',d.name,'소유 계정: '+d.username+'. 서버의 연결 권한이 폐기됩니다. 기기의 파일과 설정은 삭제하지 않습니다. 다시 연결하려면 기기를 새로 등록해야 합니다.',ADMIN_DEVICE_DELETE,id,'remove',sessions.csrfToken(req),ADMIN_DEVICES));
+ });
+ app.post(ADMIN_DEVICE_DELETE,requireLogin,operatorOnly,requireCsrf,limit(30,120),(req,res)=>{
+  if(crossSite(req))return res.sendStatus(403);
+  const id=typeof req.body?.device_id==='string'?req.body.device_id:'';
+  if(!validDeviceId(id)||req.body?.confirm!=='yes')return res.status(400).type('html').send(arcMessagePage('ARC 기기 등록 해제','등록 해제 확인이 필요합니다.',ADMIN_DEVICES));
+  const d=db.prepare('SELECT user_id FROM arc_reverse_devices WHERE device_id=?').get(id) as {user_id:string}|undefined;
+  if(!d)return res.status(404).type('html').send(arcMessagePage('ARC 기기 등록 해제','등록된 기기를 찾을 수 없습니다.',ADMIN_DEVICES));
+  try{if(!deleteRegistration(db,'arc',id,d.user_id))return res.sendStatus(404);}catch{record('arc_admin_change_failed',req,false,adminId());return res.status(409).type('html').send(arcMessagePage('ARC 기기 등록 해제','등록 정보를 삭제하지 못했습니다.',ADMIN_DEVICES));}
+  record('arc_admin_reverse_delete',req,true,adminId());
+  try{finishRemovedAccounts(db,adminId());}catch{/* reconciliation retries later */}
+  return res.redirect(303,ADMIN_DEVICES+'?updated=1');
+ });
+
+ /* OAuth clients */
+ const clientViews=()=>store.listClients().map(c=>{
+  let m:{client_name?:string;redirect_uris?:string[]}={};try{m=JSON.parse(c.metadata) as {client_name?:string;redirect_uris?:string[]};}catch{/* ignore invalid metadata */}
+  return {client_id:c.client_id,name:m.client_name??c.client_id,redirect_uris:Array.isArray(m.redirect_uris)?m.redirect_uris:[],hasSecret:!!c.client_secret,created_at:c.created_at,disabled:store.oauthClientDisabled(c.client_id)};
+ });
+ const arcGrantViews=()=>store.oauthGrants().filter(g=>g.resource===arcResource);
+ const renderAdminClients=(req:Request,res:Response,status=200,feedback?:{ok:boolean;message:string},recovery?:{authorizeUrl:string;clientId:string;redirectUri:string})=>res.status(status).set('Cache-Control','no-store').type('html').send(arcAdminClientsPage(clientViews(),arcGrantViews(),sessions.csrfToken(req),recovery,feedback));
+ const arcAuthorizeOptions={authorizePath:'/arc/authorize',resources:['/arc/mcp']};
+ app.get(ADMIN_CLIENTS,requireLogin,operatorOnly,(req,res)=>{
+  const pasted=typeof req.query.authorize==='string'?req.query.authorize:'';
+  if(!pasted)return renderAdminClients(req,res);
+  try{const d=parseAuthorizeRequest(pasted,publicOrigin,arcAuthorizeOptions);return renderAdminClients(req,res,200,undefined,{authorizeUrl:d.authorizeUrl!,clientId:d.clientId,redirectUri:d.redirectUri});}
+  catch(error){return renderAdminClients(req,res,200,{ok:false,message:error instanceof Error?error.message:'Invalid authorization request'});}
+ });
+ app.post(ADMIN_CLIENTS+'/import',requireLogin,operatorOnly,requireCsrf,limit(20,100),(req,res)=>{
+  if(crossSite(req))return res.sendStatus(403);
+  const fail=(status:number,message:string)=>renderAdminClients(req,res,status,{ok:false,message});
+  const key='approve:'+adminId();
+  if(adminApproveFailures.locked(key))return fail(429,'시도 횟수를 초과했습니다. 잠시 후 다시 시도하세요.');
+  if(req.body?.trust!=='yes')return fail(400,'콜백 주소를 확인하고 직접 승인해야 합니다.');
+  const user=adminUserRow();
+  if(!user||!verifyPassword(String(req.body?.password??''),user.password_hash)){adminApproveFailures.fail(key);record('oauth_client_import_auth_failed',req,false,adminId());return fail(403,'관리자 비밀번호가 올바르지 않습니다.');}
+  adminApproveFailures.ok(key);
+  try{
+   const input=parseAuthorizeRequest(String(req.body?.authorization_url??'').trim(),publicOrigin,arcAuthorizeOptions);
+   approveCallback(store,input,String(req.body?.client_name??''));
+   record('oauth_client_imported',req,true,adminId());
+   return res.redirect(303,input.authorizeUrl!);
+  }catch(error){return fail(400,error instanceof Error?error.message:'Could not approve callback');}
+ });
+ app.post(ADMIN_CLIENTS+'/delete',requireLogin,operatorOnly,requireCsrf,limit(20,100),(req,res)=>{
+  if(crossSite(req))return res.sendStatus(403);
+  const clientId=typeof req.body?.client_id==='string'?req.body.client_id:'';
+  if(!clientId)return res.sendStatus(400);
+  store.deleteClient(clientId);
+  record('oauth_client_deleted',req,true,adminId());
+  return res.redirect(303,ADMIN_CLIENTS);
+ });
+ app.post(ADMIN_CLIENTS+'/status',requireLogin,operatorOnly,requireCsrf,limit(20,100),(req,res)=>{
+  if(crossSite(req))return res.sendStatus(403);
+  const clientId=typeof req.body?.client_id==='string'?req.body.client_id:'',status=String(req.body?.status??'');
+  if(!store.getClient(clientId)||!['disable','enable'].includes(status))return res.sendStatus(400);
+  store.setOAuthClientDisabled(clientId,status==='disable');
+  record('oauth_client_'+status,req,true,adminId());
+  return res.redirect(303,ADMIN_CLIENTS);
+ });
+ app.post(ADMIN_CLIENTS+'/disconnect',requireLogin,operatorOnly,requireCsrf,limit(20,100),(req,res)=>{
+  if(crossSite(req))return res.sendStatus(403);
+  const userId=typeof req.body?.user_id==='string'?req.body.user_id:'',clientId=typeof req.body?.client_id==='string'?req.body.client_id:'',resource=typeof req.body?.resource==='string'?req.body.resource:'';
+  if(!userId||!clientId||resource!==arcResource||!store.oauthGrants(userId).some(g=>g.client_id===clientId&&g.resource===resource))return res.sendStatus(404);
+  store.revokeOAuthGrant(userId,clientId,resource);
+  record('oauth_connection_revoked',req,true,adminId());
+  return res.redirect(303,ADMIN_CLIENTS);
+ });
+
+ /* all API keys */
+ const adminKeys=()=>store.managedApiKeys().filter(k=>k.service==='arc').map(k=>({...k,service:'arc'}));
+ app.get(ADMIN_KEYS,requireLogin,operatorOnly,(req,res)=>res.set('Cache-Control','no-store').type('html').send(arcAdminApiKeysPage(adminKeys(),sessions.csrfToken(req))));
+ app.post(ADMIN_KEYS+'/revoke',requireLogin,operatorOnly,requireCsrf,limit(20,100),(req,res)=>{
+  if(crossSite(req))return res.sendStatus(403);
+  const userId=typeof req.body?.user_id==='string'?req.body.user_id:'',prefix=typeof req.body?.prefix==='string'?req.body.prefix:'';
+  if(!userId||!prefix||req.body?.service!=='arc'||!adminKeys().some(k=>k.user_id===userId&&k.prefix===prefix))return res.sendStatus(404);
+  store.revokeApiKey(userId,prefix,'arc');
+  record('api_key_revoked',req,true,adminId());
+  return res.redirect(303,ADMIN_KEYS);
+ });
+ type AdminKeySelection={where:string;args:string[];all:boolean};
+ const adminKeySelection=(input:Record<string,unknown>|undefined):AdminKeySelection|null=>{
+  if(!input)return null;
+  if(input.all==='yes'&&input.user_id===undefined&&input.service===undefined&&input.prefix===undefined)return {where:"revoked=1 AND service='arc'",args:[],all:true};
+  if(input.all===undefined&&typeof input.user_id==='string'&&input.user_id&&typeof input.prefix==='string'&&input.prefix&&input.prefix.length<=80&&input.service==='arc')return {where:"revoked=1 AND user_id=? AND service='arc' AND prefix=?",args:[input.user_id,input.prefix],all:false};
+  return null;
+ };
+ app.get(ADMIN_KEYS_DELETE,requireLogin,operatorOnly,(req,res)=>{
+  const selection=adminKeySelection(req.query as Record<string,unknown>);
+  if(!selection)return res.status(400).type('html').send(arcMessagePage('API 키 기록 삭제','삭제할 기록을 확인하세요.',ADMIN_KEYS));
+  const n=Number((db.prepare('SELECT COUNT(*) AS n FROM api_keys WHERE '+selection.where).get(...selection.args) as {n:number}).n);
+  if(!n)return res.status(404).type('html').send(arcMessagePage('API 키 기록 삭제','삭제할 폐기 기록이 없습니다.',ADMIN_KEYS));
+  const fields=selection.all?hidden('all','yes'):hidden('user_id',selection.args[0])+hidden('service','arc')+hidden('prefix',selection.args[1]);
+  return res.type('html').send(arcLayout('API 키 기록 삭제','<h1>API 키 기록 삭제</h1><div class="panel"><p>폐기된 API 키 기록 '+n+'개를 삭제하시겠습니까? 활성 키 및 보안 감사 기록은 유지됩니다.</p><form method="post" action="'+ADMIN_KEYS_DELETE+'">'+hidden('csrf',sessions.csrfToken(req))+fields+'<div class="row"><button class="secondary danger" type="submit" name="confirm" value="yes">기록 삭제</button><a class="btn secondary" href="'+ADMIN_KEYS+'">돌아가기</a></div></form></div>','narrow'));
+ });
+ app.post(ADMIN_KEYS_DELETE,requireLogin,operatorOnly,requireCsrf,limit(30,120),(req,res)=>{
+  if(crossSite(req))return res.sendStatus(403);
+  const selection=adminKeySelection(req.body as Record<string,unknown>|undefined);
+  if(!selection||req.body?.confirm!=='yes')return res.status(400).type('html').send(arcMessagePage('API 키 기록 삭제','삭제 확인이 필요합니다.',ADMIN_KEYS));
+  const n=Number(db.prepare('DELETE FROM api_keys WHERE '+selection.where).run(...selection.args).changes);
+  if(!n)return res.status(404).type('html').send(arcMessagePage('API 키 기록 삭제','삭제할 폐기 기록이 없습니다.',ADMIN_KEYS));
+  record('api_key_history_deleted',req,true,adminId());
+  return res.redirect(303,ADMIN_KEYS);
+ });
+
+ /* security */
+ const renderAdminSecurity=(req:Request,res:Response,notice='',status=200)=>{
+  const filter=eventFilter(req.query);
+  res.status(status).set('Cache-Control','no-store').type('html').send(arcAdminSecurityPage({enabled:security.enabled(adminId()),failures:security.failures(),events:security.recent(filter),filter,csrf:sessions.csrfToken(req),notice,clients:clientViews().length,adminUsername}));
+ };
+ app.get(ADMIN_SECURITY,requireLogin,operatorOnly,(req,res)=>renderAdminSecurity(req,res));
+ app.post(ADMIN_SECURITY+'/events/review',requireLogin,operatorOnly,requireCsrf,limit(60,240),(req,res)=>{
+  if(crossSite(req))return res.status(403).type('html').send(arcMessagePage('서버 보안 관리','요청 출처를 확인할 수 없습니다.',ADMIN_SECURITY));
+  const id=Number(req.body?.event_id),review=req.body?.review;
+  if(!security.reviewEvent(id,review))return res.status(400).type('html').send(arcMessagePage('서버 보안 관리','분류할 이벤트 또는 분류 값이 올바르지 않습니다.',ADMIN_SECURITY));
+  record('security_event_reviewed',req,true,adminId());
+  const ret=typeof req.body?.return_to==='string'?req.body.return_to:'';
+  const target=(ret===ADMIN_SECURITY||ret.startsWith(ADMIN_SECURITY+'?'))&&!ret.includes('\\')&&!/[\x00-\x1f\x7f]/.test(ret)?ret:ADMIN_SECURITY;
+  return res.redirect(303,target);
+ });
+ const accessDevices=()=>db.prepare('SELECT device_id,name FROM arc_reverse_devices ORDER BY name,device_id').all() as unknown as {device_id:string;name:string}[];
+ const accessClients=()=>store.listClients().map(c=>{
+  let name=c.client_id;try{name=(JSON.parse(c.metadata) as {client_name?:string}).client_name??name;}catch{/* keep id */}
+  return {c,name};
+ }).filter(({c})=>clientServices(db,c.client_id,publicOrigin).includes('arc')).map(({c,name})=>({id:c.client_id,name,policy:clientServiceAccess(db,c.client_id,'arc')}));
+ const renderAdminAccess=(req:Request,res:Response,notice='',status=200)=>{
+  const devices=accessDevices().map(d=>({id:'arc:'+d.device_id,name:d.name}));
+  res.status(status).set('Cache-Control','no-store').type('html').send(arcAdminAccessPage({clients:accessClients(),devices,csrf:sessions.csrfToken(req),notice}));
+ };
+ app.get(ADMIN_ACCESS,requireLogin,operatorOnly,(req,res)=>renderAdminAccess(req,res));
+ app.post(ADMIN_ACCESS,requireLogin,operatorOnly,requireCsrf,limit(20,60),(req,res)=>{
+  if(crossSite(req)){record('security_origin_rejected',req,false,adminId());return renderAdminAccess(req,res,'요청 출처를 확인할 수 없습니다. 페이지를 새로고침하세요.',403);}
+  const key='access:'+adminId()+'|'+(req.socket.remoteAddress??'unknown');
+  if(adminAccessFailures.locked(key))return renderAdminAccess(req,res,'시도 횟수를 초과했습니다. 잠시 후 다시 시도하세요.',429);
+  const user=adminUserRow();
+  if(!user||!verifyPassword(String(req.body?.password??''),user.password_hash)){adminAccessFailures.fail(key);record('access_policy_password_failed',req,false,adminId());return renderAdminAccess(req,res,'관리자 비밀번호가 올바르지 않습니다.',403);}
+  const id=typeof req.body?.client_id==='string'?req.body.client_id:'',mode=typeof req.body?.mode==='string'?req.body.mode:'';
+  if(!id||!store.getClient(id)||!accessClients().some(c=>c.id===id)||!['read','full'].includes(mode))return renderAdminAccess(req,res,'클라이언트 또는 접근 수준을 확인하세요.',400);
+  if(req.body?.device_scope!==undefined)return renderAdminAccess(req,res,'페이지를 새로고침한 후 다시 저장하세요.',400);
+  const raw:unknown=req.body?.device_ids;
+  if(raw!==undefined&&typeof raw!=='string'&&(!Array.isArray(raw)||raw.some(x=>typeof x!=='string')))return renderAdminAccess(req,res,'기기 선택을 확인하세요.',400);
+  const ids:string[]=raw===undefined?[]:Array.isArray(raw)?raw as string[]:[raw as string];
+  const owned=new Set(accessDevices().map(d=>'arc:'+d.device_id));
+  if(ids.length>100||ids.some(x=>!owned.has(x)))return renderAdminAccess(req,res,'기기 선택을 확인하세요.',400);
+  setClientServiceAccess(db,id,'arc',mode as 'read'|'full',ids);
+  adminAccessFailures.ok(key);
+  record('access_policy_changed',req,true,adminId());
+  return renderAdminAccess(req,res,'접근 정책을 저장했습니다.');
  });
 
  registerArcOwnerRoutes({app,db,currentUser,requireLogin,requireCsrf,rateLimit:limit(30,120),crossSite,publicUrl:publicOrigin,independent:true,renderLayout:(title,body,kind,lang)=>arcLayout(title,body,kind,lang)});
