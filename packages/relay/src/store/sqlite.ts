@@ -157,6 +157,25 @@ export class SqliteStore {
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
+  /**
+   * Promote a pending DCR client (when given) and persist its first tokens and grant in one transaction.
+   * Newly promoted clients always get security_client_access(client_id, 'read', '[]'); omitting that row
+   * would silently fall back to full access on every device.
+   */
+  finalizeClientAuthorization(client: ClientRow | null, accessToken: TokenRow, refreshToken: TokenRow, userId: string, clientId: string, resource: string): void {
+    const connectedAt = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (client && !this.getClient(client.client_id)) {
+        this.db.prepare('INSERT INTO oauth_clients VALUES (?,?,?,?)').run(client.client_id, client.client_secret, client.metadata, client.created_at);
+        this.db.prepare('INSERT INTO security_client_access(client_id,mode,device_ids) VALUES(?,?,?)').run(client.client_id,'read','[]');
+      }
+      this.db.prepare('INSERT INTO tokens VALUES (?,?,?,?,?,?,?,?,?)').run(accessToken.token_hash, accessToken.kind, accessToken.client_id, accessToken.user_id, accessToken.scopes, accessToken.resource, accessToken.expires_at, accessToken.created_at, accessToken.revoked);
+      this.db.prepare('INSERT INTO tokens VALUES (?,?,?,?,?,?,?,?,?)').run(refreshToken.token_hash, refreshToken.kind, refreshToken.client_id, refreshToken.user_id, refreshToken.scopes, refreshToken.resource, refreshToken.expires_at, refreshToken.created_at, refreshToken.revoked);
+      this.db.prepare('INSERT INTO oauth_grants(user_id,client_id,resource,first_connected,last_authenticated) VALUES(?,?,?,?,?) ON CONFLICT(user_id,client_id,resource) DO UPDATE SET last_authenticated=excluded.last_authenticated,revoked=0').run(userId,clientId,resource,connectedAt,connectedAt);
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
 
   /* ---------- auth codes ---------- */
   insertAuthCode(row: AuthCodeRow): void {

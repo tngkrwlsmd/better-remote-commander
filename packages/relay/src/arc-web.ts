@@ -11,7 +11,8 @@ import { registerArcOwnerRoutes } from './features/arc-owner.js';
 import { accountState,changeAccount,finishRemovedAccounts } from './features/account-lifecycle.js';
 import { pendingRemoval,deleteRegistration } from './features/device-unregister.js';
 import { parseAuthorizeRequest,approveCallback } from './auth/client-recovery.js';
-import { clientServiceAccess,clientServices,setClientServiceAccess } from './auth/client-service-access.js';
+import { clientServiceAccess,clientServices,setClientServiceAccess,clientAccessDevices,clientIsSolelyOwned,hasExplicitClientAccess } from './auth/client-service-access.js';
+import { connectionAccessKey,CONNECTION_ACCESS_SAVED,CONNECTION_ACCESS_SHARED_MESSAGE,type ConnectionAccessOptions,type ConnectionAccessView } from './pages/connection-access.js';
 import { arcInventory } from './pages/console.js';
 import { arcWorkspace,arcLayout,arcLoginPage,arcConsentPage,arcLogoutPage,arcPersonalSecurityPage,arcEnrollPage,arcRecoveryPage,arcSessionsPanel,arcConnectionsPage,arcApiKeysPage,arcMessagePage,arcAdminDashboardPage,arcAdminAccountsPage,arcAdminConfirmPage,arcAdminDevicesPage,arcAdminClientsPage,arcAdminApiKeysPage,arcAdminSecurityPage,arcAdminAccessPage,hidden } from './pages/arc.js';
 
@@ -120,7 +121,40 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
 
  /* ---------- OAuth connections ---------- */
  const arcResource=publicOrigin.replace(/\/$/,'')+'/arc/mcp';
- app.get(CONNECTIONS,requireLogin,(req,res)=>res.set('Cache-Control','no-store').type('html').send(arcConnectionsPage(store.oauthGrants(currentUser(req)!),publicOrigin,sessions.csrfToken(req))));
+ const arcConnectionAccess=(res:Response,status:number,message:string)=>res.status(status).type('html').send(arcMessagePage('접근 권한 설정',message,CONNECTIONS));
+ app.get(CONNECTIONS,requireLogin,(req,res)=>{
+  const userId=currentUser(req)!;
+  const grants=store.oauthGrants(userId);
+  const devices=clientAccessDevices(db,userId,'arc');
+  const views=new Map<string,ConnectionAccessView>();
+  for(const g of grants.filter(g=>g.resource===arcResource)){
+   const sole=clientIsSolelyOwned(db,g.client_id,userId);
+   const state=g.disabled?'disabled':g.revoked?'revoked':sole?'editable':'shared';
+   views.set(connectionAccessKey(g.client_id,g.resource),{clientId:g.client_id,resource:g.resource,state,policy:clientServiceAccess(db,g.client_id,'arc'),devices,legacy:!hasExplicitClientAccess(db,g.client_id,'arc')});
+  }
+  const access:ConnectionAccessOptions={action:CONNECTIONS+'/access',csrf:sessions.csrfToken(req),views,notice:req.query.saved==='1'?CONNECTION_ACCESS_SAVED:''};
+  res.set('Cache-Control','no-store').type('html').send(arcConnectionsPage(grants,publicOrigin,sessions.csrfToken(req),access));
+ });
+ app.post(CONNECTIONS+'/access',requireLogin,requireCsrf,limit(20,100),(req,res)=>{
+  const userId=currentUser(req)!;
+  if(crossSite(req)){record('oauth_access_origin_rejected',req,false,userId);return arcConnectionAccess(res,403,'요청 출처를 확인할 수 없습니다. 페이지를 새로고침하세요.');}
+  const clientId=typeof req.body?.client_id==='string'?req.body.client_id:'';
+  const mode=req.body?.mode;
+  if(req.body?.service!==undefined&&req.body.service!=='arc')return arcConnectionAccess(res,400,'클라이언트 또는 접근 수준을 확인하세요.');
+  if(typeof mode!=='string'||!['read','full'].includes(mode))return arcConnectionAccess(res,400,'클라이언트 또는 접근 수준을 확인하세요.');
+  const grant=store.oauthGrants(userId).find(g=>g.client_id===clientId&&g.resource===arcResource);
+  if(!grant)return arcConnectionAccess(res,403,'본인이 연결한 OAuth 클라이언트만 변경할 수 있습니다.');
+  if(grant.revoked||grant.disabled)return arcConnectionAccess(res,400,'연결이 해제되었거나 비활성화된 클라이언트입니다.');
+  if(!clientIsSolelyOwned(db,clientId,userId))return arcConnectionAccess(res,403,CONNECTION_ACCESS_SHARED_MESSAGE);
+  const raw:unknown=req.body?.device_ids;
+  if(raw!==undefined&&typeof raw!=='string'&&(!Array.isArray(raw)||raw.some(x=>typeof x!=='string')))return arcConnectionAccess(res,400,'기기 선택을 확인하세요.');
+  const ids:string[]=raw===undefined?[]:Array.isArray(raw)?raw as string[]:[raw as string];
+  const owned=new Set(clientAccessDevices(db,userId,'arc').map(d=>d.id));
+  if(ids.length>100||ids.some(x=>!x.startsWith('arc:')||!owned.has(x)))return arcConnectionAccess(res,400,'기기 선택을 확인하세요.');
+  try{setClientServiceAccess(db,clientId,'arc',mode as 'read'|'full',ids);}catch{return arcConnectionAccess(res,400,'기기 선택을 확인하세요.');}
+  record('oauth_access_policy_changed',req,true,userId);
+  return res.redirect(303,CONNECTIONS+'?saved=1');
+ });
  app.post(CONNECTIONS+'/disconnect',requireLogin,requireCsrf,limit(20,100),(req,res)=>{
   if(crossSite(req))return res.sendStatus(403);
   const userId=currentUser(req)!;

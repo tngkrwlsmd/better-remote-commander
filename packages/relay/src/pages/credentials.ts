@@ -1,5 +1,6 @@
 import { layout,esc } from './html.js';
 import { when,table } from './console.js';
+import { connectionAccessCell,connectionAccessKey,connectionAccessNotice,type ConnectionAccessOptions } from './connection-access.js';
 import type { SqliteStore } from '../store/sqlite.js';
 type Key=ReturnType<SqliteStore['managedApiKeys']>[number];
 type Grant=ReturnType<SqliteStore['oauthGrants']>[number];
@@ -7,18 +8,19 @@ const badge=(state:string,active=false)=>'<span class="pill '+(active?'ok':'mute
 const hidden=(n:string,v:string)=>'<input type="hidden" name="'+esc(n)+'" value="'+esc(v)+'">';
 const action=(url:string,fields:string,label:string)=>'<form method="post" data-confirm="이 인증 정보를 철회하시겠습니까?" action="'+url+'">'+fields+'<button class="secondary danger" type="submit">'+esc(label)+'</button></form>';
 const service=(resource:string)=>{try{return new URL(resource).pathname==='/arc/mcp'?'ARC':new URL(resource).pathname==='/mcp'?'BRC':'기타';}catch{return '기타';}};
-export function grantSection(rows:Grant[],admin=false,publicUrl?:string):string {
- const headers=['클라이언트',...(admin?['사용자']:[]),'서비스','상태','최초 연결','최근 인증·갱신','최근 사용','액세스 만료','권한','관리'];
+export function grantSection(rows:Grant[],admin=false,publicUrl?:string,access?:ConnectionAccessOptions):string {
+ const headers=['클라이언트',...(admin?['사용자']:[]),'서비스','상태','최초 연결','최근 인증·갱신','최근 사용','액세스 만료','권한',...(access?['접근 권한']:[]),'관리'];
  return '<section class="section credential-table"><h2>사용자별 OAuth 연결</h2><p class="muted">활성은 유효한 접근 또는 갱신 권한이 있다는 뜻입니다. 실시간 접속 상태가 아닙니다. 일시는 한국 표준시(KST)입니다. 최초 연결 시각과 최근 인증 시각이 확인되지 않는 기존 연결은 기록 없음으로 표시합니다.</p>'+table(headers,rows.map(g=>{
    let name=g.client_id;try{name=JSON.parse(g.metadata).client_name||name;}catch{}
    const supported=!publicUrl||['/mcp','/arc/mcp'].some(path=>new URL(path,publicUrl).toString()===g.resource);
    const state=g.disabled?'비활성화':g.revoked?'연결 해제':!supported?'이전 연결 주소':g.active?'활성':g.expired?'만료':'유효 권한 없음';
    const fields=hidden('client_id',g.client_id)+hidden('resource',g.resource)+(admin?hidden('user_id',g.user_id):'');
-   return '<tr><td>'+esc(name)+'<br><small class="muted">'+esc(g.client_id)+'</small></td>'+(admin?'<td>'+esc(g.username)+'</td>':'')+'<td title="'+esc(g.resource)+'">'+service(g.resource)+'</td><td>'+badge(state,state==='활성')+'</td><td>'+esc(when(g.first_connected))+'</td><td>'+esc(when(g.last_authenticated))+'</td><td>'+esc(when(g.last_used))+'</td><td>'+esc(when(g.access_expires))+'</td><td>'+esc(g.scopes||'—')+'</td><td>'+(!g.revoked&&!g.disabled?action(admin?'/auth/clients/disconnect':'/auth/connections/disconnect',fields,'연결 해제'):'—')+'</td></tr>';
+   const accessCell=access?'<td>'+connectionAccessCell(access.action,access.csrf,access.views.get(connectionAccessKey(g.client_id,g.resource)))+'</td>':'';
+   return '<tr><td>'+esc(name)+'<br><small class="muted">'+esc(g.client_id)+'</small></td>'+(admin?'<td>'+esc(g.username)+'</td>':'')+'<td title="'+esc(g.resource)+'">'+service(g.resource)+'</td><td>'+badge(state,state==='활성')+'</td><td>'+esc(when(g.first_connected))+'</td><td>'+esc(when(g.last_authenticated))+'</td><td>'+esc(when(g.last_used))+'</td><td>'+esc(when(g.access_expires))+'</td><td>'+esc(g.scopes||'—')+'</td>'+accessCell+'<td>'+(!g.revoked&&!g.disabled?action(admin?'/auth/clients/disconnect':'/auth/connections/disconnect',fields,'연결 해제'):'—')+'</td></tr>';
  }))+'</section>';
 }
-export function connectionsPage(rows:Grant[],publicUrl?:string):string {
- return layout('OAuth 연결 관리','<h1>OAuth 연결 관리</h1>'+grantSection(rows,false,publicUrl),'wide');
+export function connectionsPage(rows:Grant[],publicUrl?:string,access?:ConnectionAccessOptions):string {
+ return layout('OAuth 연결 관리','<h1>OAuth 연결 관리</h1>'+connectionAccessNotice(access?.notice)+grantSection(rows,false,publicUrl,access),'wide');
 }
 export function managedKeysPage(rows:Key[],publicUrl:string,admin=false,created?:{name:string;raw:string;service:string},selectedService='brc'):string {
  const isolated=process.env.BRC_ARC_ISOLATED==='1';

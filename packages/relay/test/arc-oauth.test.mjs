@@ -27,6 +27,9 @@ test('ARC independently issues OAuth tokens through its own metadata and SDK end
   assert.equal(reg.status,201);const client=await reg.json();
   assert.ok(client.client_id);
   assert.equal(brc.getClient(client.client_id),undefined);
+  assert.equal(arc.getClient(client.client_id),undefined);
+  assert.equal(arc.db.prepare('SELECT COUNT(*) AS n FROM oauth_clients WHERE client_id=?').get(client.client_id).n,0);
+  assert.equal(arc.db.prepare('SELECT COUNT(*) AS n FROM security_client_access WHERE client_id=?').get(client.client_id).n,0);
   const verifier=randomBytes(32).toString('base64url'),challenge=createHash('sha256').update(verifier).digest('base64url');
   const params=new URLSearchParams({response_type:'code',client_id:client.client_id,redirect_uri:redirect,code_challenge:challenge,code_challenge_method:'S256',scope:'mcp:tools',resource:origin+'/mcp'});
   const wrong=await fetch(base+'/arc/authorize?'+params,{redirect:'manual'});
@@ -40,6 +43,9 @@ test('ARC independently issues OAuth tokens through its own metadata and SDK end
   const token=await post('/arc/token',{grant_type:'authorization_code',code,client_id:client.client_id,redirect_uri:redirect,code_verifier:verifier,resource:origin+'/arc/mcp'});
   assert.equal(token.status,200);const tokens=await token.json();
   assert.match(tokens.access_token,/^arc_at_/);assert.match(tokens.refresh_token,/^arc_rt_/);
+  assert.ok(arc.getClient(client.client_id));
+  assert.deepEqual({...arc.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(client.client_id)},{mode:'read',device_ids:'[]'});
+  assert.equal(arc.db.prepare('SELECT COUNT(*) AS n FROM oauth_grants WHERE user_id=? AND client_id=? AND resource=?').get(user,client.client_id,origin+'/arc/mcp').n,1);
   assert.equal(brc.getToken(tokens.access_token,'access'),undefined);
   const authority=createArcAuthority(arc.db,origin+'/arc/mcp');
   const access=authority({op:'access',args:[hash(tokens.access_token)]});

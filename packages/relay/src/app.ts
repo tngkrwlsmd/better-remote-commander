@@ -1,4 +1,5 @@
-import { clientServices,clientServiceAccess,setClientServiceAccess,type ClientService } from './auth/client-service-access.js';
+import { clientServices,clientServiceAccess,setClientServiceAccess,clientAccessDevices,clientIsSolelyOwned,hasExplicitClientAccess,type ClientService } from './auth/client-service-access.js';
+import { connectionAccessKey,CONNECTION_ACCESS_SAVED,CONNECTION_ACCESS_SHARED_MESSAGE,type ConnectionAccessOptions,type ConnectionAccessView } from './pages/connection-access.js';
 import { mcpOriginAllowed,rpcError } from 'brc-shared/relay-transport';
 import { mcpInputWithinBudget } from './mcp/input-budget.js';
 /**
@@ -257,10 +258,13 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.get('/authorize', (req, res, next) => {
     let requested;
     try { requested = parseAuthorizeRequest(cfg.publicUrl + req.originalUrl, cfg.publicUrl); } catch { return next(); }
-    const saved = store.getClient(requested.clientId);
+    // Pending (not yet committed) DCR clients count as registered so they are not sent to recovery.
+    let savedClient: { redirect_uris?: unknown } | undefined;
+    try { savedClient = provider.clientsStore.getClient(requested.clientId) as { redirect_uris?: unknown } | undefined; } catch { savedClient = undefined; }
+    const saved = !!savedClient;
     let allowed = false;
-    if (saved) {
-      try { const m = JSON.parse(saved.metadata) as { redirect_uris?: string[] }; allowed = Array.isArray(m.redirect_uris) && m.redirect_uris.includes(requested.redirectUri); } catch { /* invalid metadata authorizes nothing */ }
+    if (savedClient) {
+      try { allowed = Array.isArray(savedClient.redirect_uris) && savedClient.redirect_uris.includes(requested.redirectUri); } catch { /* invalid metadata authorizes nothing */ }
     }
     if (allowed) return next();
     const review = new URL('/auth/clients', privateOrigin);
@@ -514,7 +518,42 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     event('oauth_connection_revoked',req.ip??'',true,currentUser(req)!);
     return res.redirect(303,adminMode?'/auth/clients':'/auth/connections');
   };
-  app.get('/auth/connections',requireLogin,(req,res)=>res.set('Cache-Control','no-store').type('html').send(connectionsPage(store.oauthGrants(currentUser(req)!),cfg.publicUrl)));
+  app.get('/auth/connections',requireLogin,(req,res)=>{
+  const userId=currentUser(req)!;
+  const grants=store.oauthGrants(userId);
+  const resource=oauthResource('/mcp');
+  const devices=clientAccessDevices(store.db,userId,'brc');
+  const views=new Map<string,ConnectionAccessView>();
+  for(const g of grants){
+  const sole=clientIsSolelyOwned(store.db,g.client_id,userId);
+  const state=g.disabled?'disabled':g.revoked?'revoked':g.resource!==resource?'unsupported':sole?'editable':'shared';
+  views.set(connectionAccessKey(g.client_id,g.resource),{clientId:g.client_id,resource:g.resource,state,policy:clientServiceAccess(store.db,g.client_id,'brc'),devices,legacy:!hasExplicitClientAccess(store.db,g.client_id,'brc')});
+  }
+  const access:ConnectionAccessOptions={action:'/auth/connections/access',csrf:sessions.csrfToken(req),views,notice:req.query.saved==='1'?CONNECTION_ACCESS_SAVED:''};
+  res.set('Cache-Control','no-store').type('html').send(connectionsPage(grants,cfg.publicUrl,access));
+  });
+  app.post('/auth/connections/access',requireLogin,requireCsrf,limit('oauth_connection_access',20,100),(req,res)=>{
+  const userId=currentUser(req)!;
+  const fail=(status:number,message:string)=>res.status(status).type('html').send(pages.messagePage('접근 권한 설정',message,false));
+  if(crossSite(req)){event('oauth_access_origin_rejected',req.ip??'',false,userId);return fail(403,'요청 출처를 확인할 수 없습니다. 페이지를 새로고침하세요.');}
+  const clientId=typeof req.body?.client_id==='string'?req.body.client_id:'';
+  const mode=req.body?.mode;
+  if(req.body?.service!==undefined&&req.body.service!=='brc')return fail(400,'클라이언트 또는 접근 수준을 확인하세요.');
+  if(typeof mode!=='string'||!['read','full'].includes(mode))return fail(400,'클라이언트 또는 접근 수준을 확인하세요.');
+  const resource=oauthResource('/mcp');
+  const grant=store.oauthGrants(userId).find(g=>g.client_id===clientId&&g.resource===resource);
+  if(!grant)return fail(403,'본인이 연결한 OAuth 클라이언트만 변경할 수 있습니다.');
+  if(grant.revoked||grant.disabled)return fail(400,'연결이 해제되었거나 비활성화된 클라이언트입니다.');
+  if(!clientIsSolelyOwned(store.db,clientId,userId))return fail(403,CONNECTION_ACCESS_SHARED_MESSAGE);
+  const raw=req.body?.device_ids;
+  if(raw!==undefined&&typeof raw!=='string'&&(!Array.isArray(raw)||raw.some((id:unknown)=>typeof id!=='string')))return fail(400,'기기 선택을 확인하세요.');
+  const ids:string[]=raw===undefined?[]:Array.isArray(raw)?raw:[raw];
+  const owned=new Set(clientAccessDevices(store.db,userId,'brc').map(d=>d.id));
+  if(ids.length>100||ids.some(id=>typeof id!=='string'||id.startsWith('arc:')||!owned.has(id)))return fail(400,'기기 선택을 확인하세요.');
+  try{setClientServiceAccess(store.db,clientId,'brc',mode as 'read'|'full',ids);}catch{return fail(400,'기기 선택을 확인하세요.');}
+  event('oauth_access_policy_changed',req.ip??'',true,userId);
+  return res.redirect(303,'/auth/connections?saved=1');
+  });
   app.post('/auth/connections/disconnect',requireLogin,requireCsrf,limit('oauth_disconnect',20,100),disconnect(false));
   app.post('/auth/clients/disconnect',requireLogin,requireCsrf,limit('oauth_admin_disconnect',20,100),disconnect(true));
   app.post('/auth/clients/status',requireLogin,requireCsrf,limit('oauth_client_status',20,100),(req,res)=>{

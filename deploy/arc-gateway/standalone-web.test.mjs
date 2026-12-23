@@ -318,3 +318,105 @@ test('ARC admin topbar uses the configured BRC admin origin',async()=>{
   server.closeAllConnections?.();await new Promise(r=>server.close(r));arc.close();
  }finally{if(previous===undefined)delete process.env.ARC_BRC_ADMIN_ORIGIN;else process.env.ARC_BRC_ADMIN_ORIGIN=previous;}
 });
+
+test('ARC user connection access management uses the shared UI, stays within the user own grants and devices, and updates enforced policy', async () => {
+ const arc = new SqliteStore(':memory:');
+ const owner = arc.createUser('owner', 'fixture-password'), other = arc.createUser('other', 'other-password');
+ const web = createArcWebAuthority(arc, publicBase, 'standalone-arc-connections-test-secret');
+ const server = web.app.listen(0, '127.0.0.1'); await once(server, 'listening');
+ const base = 'http://127.0.0.1:' + server.address().port;
+ const call = async (method, path, { body, cookie = '', headers = {} } = {}) => {
+  const r = await fetch(base + path, { method, redirect: 'manual', headers: { ...(body ? { 'content-type': 'application/x-www-form-urlencoded', origin: publicBase } : {}), ...(cookie ? { cookie } : {}), ...headers }, ...(body ? { body: new URLSearchParams(body) } : {}) });
+  return { status: r.status, headers: r.headers, text: await r.text() };
+ };
+ const get = (path, cookie = '') => call('GET', path, { cookie });
+ const post = (path, body, cookie = '', headers = {}) => call('POST', path, { body, cookie, headers });
+ const csrfOf = (html) => html.match(/name="csrf" value="([^"]+)"/)[1];
+ const rowFor = (html, id) => html.split('<tr>').find((row) => row.includes(id));
+ try {
+  const login = await post('/arc/auth/login', { username: 'owner', password: 'fixture-password', returnTo: '/arc/auth/connections' });
+  assert.equal(login.status, 302);
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const otherLogin = await post('/arc/auth/login', { username: 'other', password: 'other-password', returnTo: '/arc/manage' });
+  const otherCookie = otherLogin.headers.get('set-cookie').split(';')[0];
+  const phone = redeemArcCode(arc.db, issueArcCode(arc.db, owner.id, 'Owner Phone', 'phone'));
+  const tablet = redeemArcCode(arc.db, issueArcCode(arc.db, owner.id, 'Owner Tablet', 'tablet'));
+  const foreign = redeemArcCode(arc.db, issueArcCode(arc.db, other.id, 'Other Phone', 'phone'));
+  const resource = publicBase + '/arc/mcp';
+  const add = (id, name, restricted = true) => arc.insertClient({ client_id: id, client_secret: null, metadata: JSON.stringify({ client_name: name, redirect_uris: ['https://client.example/cb'] }), created_at: Date.now() }, restricted);
+  add('arc-own', 'ARC Own'); arc.recordOAuthConnection(owner.id, 'arc-own', resource);
+  add('arc-other', 'ARC Other'); arc.recordOAuthConnection(other.id, 'arc-other', resource);
+  add('arc-shared', 'ARC Shared'); arc.recordOAuthConnection(owner.id, 'arc-shared', resource); arc.recordOAuthConnection(other.id, 'arc-shared', resource);
+  add('arc-legacy', 'ARC Legacy', false); arc.recordOAuthConnection(owner.id, 'arc-legacy', resource);
+  const rawToken = 'arc_at_' + randomBytes(32).toString('base64url');
+  arc.db.prepare("INSERT INTO tokens(token_hash,kind,client_id,user_id,scopes,resource,expires_at,created_at,revoked) VALUES(?,'access',?,?,'mcp:tools',?,?,?,0)").run(hash(rawToken), 'arc-own', owner.id, resource, Date.now() + 3600000, Date.now());
+
+  const conns = await get('/arc/auth/connections', cookie);
+  assert.equal(conns.status, 200);
+  assert.match(conns.text, /접근 권한/);
+  assert.match(conns.text, /action="\/arc\/auth\/connections\/access"/);
+  assert.match(conns.text, /name="mode" aria-label="접근 수준"/);
+  assert.match(conns.text, /data-device-selection="all"[^>]*>전체 선택/);
+  assert.match(conns.text, /data-device-selection="none"[^>]*>전체 해제/);
+  assert.ok(conns.text.includes('value="arc:' + phone.device_id + '"'));
+  assert.ok(conns.text.includes('value="arc:' + tablet.device_id + '"'));
+  assert.ok(!conns.text.includes('value="arc:' + foreign.device_id + '"'));
+  assert.match(rowFor(conns.text, 'arc-own'), /action="\/arc\/auth\/connections\/access"/);
+  assert.match(rowFor(conns.text, 'arc-legacy'), /기존 설정이 없는 클라이언트입니다/);
+  assert.match(rowFor(conns.text, 'arc-shared'), /다른 사용자와 공유된 클라이언트는 관리자만 변경 가능합니다\./);
+  assert.doesNotMatch(rowFor(conns.text, 'arc-shared'), /action="\/arc\/auth\/connections\/access"/);
+  assert.equal(rowFor(conns.text, 'arc-other'), undefined);
+  assert.equal((await call('POST', '/auth/connections/access', { body: { csrf: 'x' }, cookie })).status, 404);
+  const csrf = csrfOf(conns.text);
+
+  let r = await post('/arc/auth/connections/access', { csrf, client_id: 'arc-other', mode: 'read', device_ids: 'arc:' + phone.device_id }, cookie);
+  assert.equal(r.status, 403);
+  r = await post('/arc/auth/connections/access', { csrf, client_id: 'arc-shared', mode: 'read', device_ids: 'arc:' + phone.device_id }, cookie);
+  assert.equal(r.status, 403); assert.match(r.text, /다른 사용자와 공유된 클라이언트는 관리자만 변경 가능합니다\./);
+  r = await post('/arc/auth/connections/access', { csrf, client_id: 'arc-own', mode: 'read', device_ids: 'arc:' + foreign.device_id }, cookie);
+  assert.equal(r.status, 400);
+  r = await post('/arc/auth/connections/access', { csrf, client_id: 'arc-own', mode: 'read', device_ids: phone.device_id }, cookie);
+  assert.equal(r.status, 400);
+  r = await post('/arc/auth/connections/access', { csrf, client_id: 'arc-own', mode: 'read', service: 'brc', device_ids: 'arc:' + phone.device_id }, cookie);
+  assert.equal(r.status, 400);
+  r = await post('/arc/auth/connections/access', { csrf: 'invalid', client_id: 'arc-own', mode: 'read', device_ids: 'arc:' + phone.device_id }, cookie);
+  assert.equal(r.status, 403);
+  r = await post('/arc/auth/connections/access', { csrf, client_id: 'arc-own', mode: 'read', device_ids: 'arc:' + phone.device_id }, cookie, { origin: 'https://evil.example' });
+  assert.equal(r.status, 403);
+  r = await post('/arc/auth/connections/access', { csrf, client_id: 'arc-own', mode: 'read', device_ids: 'arc:' + phone.device_id }, cookie, { 'sec-fetch-site': 'cross-site' });
+  assert.equal(r.status, 403);
+  r = await post('/arc/auth/connections/access', { csrf: 'x', client_id: 'arc-own', mode: 'read' }, otherCookie);
+  assert.equal(r.status, 403);
+  assert.equal(arc.db.prepare("SELECT COUNT(*) AS n FROM security_service_access WHERE client_id IN ('arc-own','arc-other','arc-shared')").get().n, 0);
+
+  r = await post('/arc/auth/connections/access', { csrf, client_id: 'arc-own', mode: 'read', device_ids: 'arc:' + phone.device_id }, cookie);
+  assert.equal(r.status, 303); assert.equal(r.headers.get('location'), '/arc/auth/connections?saved=1');
+  const saved = arc.db.prepare("SELECT mode,device_ids FROM security_service_access WHERE client_id='arc-own' AND service='arc'").get();
+  assert.equal(saved.mode, 'read'); assert.deepEqual(JSON.parse(saved.device_ids), ['arc:' + phone.device_id]);
+  assert.ok(Number(arc.db.prepare("SELECT COUNT(*) AS n FROM security_events WHERE event='oauth_access_policy_changed' AND ok=1").get().n) >= 1);
+  const authority = createArcAuthority(arc.db, resource);
+  let access = authority({ op: 'access', args: [hash(rawToken)] });
+  assert.equal(access.policy.mode, 'read'); assert.deepEqual(JSON.parse(access.policy.device_ids), ['arc:' + phone.device_id]);
+  assert.match((await get('/arc/auth/connections?saved=1', cookie)).text, /접근 권한을 저장했습니다\./);
+
+  const fullForm = new URLSearchParams({ csrf, client_id: 'arc-own', mode: 'full' });
+  fullForm.append('device_ids', 'arc:' + phone.device_id); fullForm.append('device_ids', 'arc:' + tablet.device_id);
+  const widened = await fetch(base + '/arc/auth/connections/access', { method: 'POST', redirect: 'manual', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded', origin: publicBase }, body: fullForm });
+  assert.equal(widened.status, 303);
+  access = authority({ op: 'access', args: [hash(rawToken)] });
+  assert.equal(access.policy.mode, 'full'); assert.deepEqual(JSON.parse(access.policy.device_ids), ['arc:' + phone.device_id, 'arc:' + tablet.device_id]);
+
+  r = await post('/arc/auth/connections/access', { csrf, client_id: 'arc-legacy', mode: 'full', device_ids: 'arc:' + phone.device_id }, cookie);
+  assert.equal(r.status, 303);
+  const legacy = arc.db.prepare("SELECT mode,device_ids FROM security_service_access WHERE client_id='arc-legacy' AND service='arc'").get();
+  assert.equal(legacy.mode, 'full'); assert.deepEqual(JSON.parse(legacy.device_ids), ['arc:' + phone.device_id]);
+
+  arc.revokeOAuthGrant(owner.id, 'arc-own', resource);
+  const revoked = await get('/arc/auth/connections', cookie);
+  assert.match(rowFor(revoked.text, 'arc-own'), /연결 해제/);
+  assert.doesNotMatch(rowFor(revoked.text, 'arc-own'), /action="\/arc\/auth\/connections\/access"/);
+  r = await post('/arc/auth/connections/access', { csrf, client_id: 'arc-own', mode: 'read', device_ids: 'arc:' + phone.device_id }, cookie);
+  assert.equal(r.status, 400);
+ } finally { server.closeAllConnections?.(); await new Promise((resolve) => server.close(resolve)); arc.close(); }
+});
+
