@@ -149,7 +149,7 @@ export class SqliteStore {
   insertClient(row: ClientRow, restricted = false): void {
     const insert = () => this.db.prepare('INSERT INTO oauth_clients VALUES (?,?,?,?)').run(row.client_id, row.client_secret, row.metadata, row.created_at);
     if (!restricted) { insert(); return; }
-    // New external registrations have no device grants until the operator explicitly assigns them.
+    // Admin-approved clients start on the read-only placeholder until the first token exchange fills in the user's devices.
     this.db.exec('BEGIN IMMEDIATE');
     try {
       insert();
@@ -157,18 +157,41 @@ export class SqliteStore {
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
+  /** Service a token resource belongs to; ARC tokens are issued for the /arc/mcp path. */
+  private accessService(resource: string): 'brc' | 'arc' {
+    try { return new URL(resource).pathname.replace(/\/+$/, '') === '/arc/mcp' ? 'arc' : 'brc'; } catch { return 'brc'; }
+  }
+  /** True while a client only carries the automatic read-only, no-device policy and no saved service policy exists. */
+  private untouchedClientAccess(clientId: string, service: 'brc' | 'arc'): boolean {
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='security_service_access'").get() && this.db.prepare('SELECT 1 FROM security_service_access WHERE client_id=? AND service=?').get(clientId, service)) return false;
+    const row = this.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(clientId) as { mode: string; device_ids: string | null } | undefined;
+    return !row || (row.mode === 'read' && row.device_ids === '[]');
+  }
+  /** First-connection default: read-only, every device the connecting user owns (ARC ids keep their 'arc:' prefix). */
+  private applyDefaultClientAccess(clientId: string, userId: string, resource: string): void {
+    const service = this.accessService(resource);
+    const owned = (this.db.prepare('SELECT device_id FROM devices WHERE user_id=? ORDER BY created_at').all(userId) as unknown as { device_id: string }[]).map((d) => d.device_id);
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='arc_reverse_devices'").get())
+      owned.push(...(this.db.prepare('SELECT device_id FROM arc_reverse_devices WHERE user_id=? ORDER BY name,device_id').all(userId) as unknown as { device_id: string }[]).map((d) => 'arc:' + d.device_id));
+    this.db.prepare('INSERT INTO security_client_access(client_id,mode,device_ids) VALUES(?,?,?) ON CONFLICT(client_id) DO UPDATE SET mode=excluded.mode,device_ids=excluded.device_ids').run(clientId, 'read', JSON.stringify(owned));
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='security_service_access'").get())
+      this.db.prepare('INSERT INTO security_service_access(client_id,service,mode,device_ids) VALUES(?,?,?,?) ON CONFLICT(client_id,service) DO UPDATE SET mode=excluded.mode,device_ids=excluded.device_ids').run(clientId, service, 'read', JSON.stringify(owned.filter((id) => id.startsWith('arc:') === (service === 'arc'))));
+  }
   /**
    * Promote a pending DCR client (when given) and persist its first tokens and grant in one transaction.
-   * Newly promoted clients always get security_client_access(client_id, 'read', '[]'); omitting that row
-   * would silently fall back to full access on every device.
+   * A first connection starts read-only on every device the connecting user owns for that service; omitting
+   * that policy would silently fall back to full access on every device.
    */
   finalizeClientAuthorization(client: ClientRow | null, accessToken: TokenRow, refreshToken: TokenRow, userId: string, clientId: string, resource: string): void {
     const connectedAt = Date.now();
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      if (client && !this.getClient(client.client_id)) {
+      const known = this.getClient(clientId);
+      if (client && !known) {
         this.db.prepare('INSERT INTO oauth_clients VALUES (?,?,?,?)').run(client.client_id, client.client_secret, client.metadata, client.created_at);
-        this.db.prepare('INSERT INTO security_client_access(client_id,mode,device_ids) VALUES(?,?,?)').run(client.client_id,'read','[]');
+        this.applyDefaultClientAccess(client.client_id, userId, resource);
+      } else if (known && !this.db.prepare('SELECT 1 FROM oauth_grants WHERE user_id=? AND client_id=? AND resource=?').get(userId, clientId, resource) && this.untouchedClientAccess(clientId, this.accessService(resource))) {
+        this.applyDefaultClientAccess(clientId, userId, resource);
       }
       this.db.prepare('INSERT INTO tokens VALUES (?,?,?,?,?,?,?,?,?)').run(accessToken.token_hash, accessToken.kind, accessToken.client_id, accessToken.user_id, accessToken.scopes, accessToken.resource, accessToken.expires_at, accessToken.created_at, accessToken.revoked);
       this.db.prepare('INSERT INTO tokens VALUES (?,?,?,?,?,?,?,?,?)').run(refreshToken.token_hash, refreshToken.kind, refreshToken.client_id, refreshToken.user_id, refreshToken.scopes, refreshToken.resource, refreshToken.expires_at, refreshToken.created_at, refreshToken.revoked);

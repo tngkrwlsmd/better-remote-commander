@@ -252,25 +252,8 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.get('/.well-known/oauth-protected-resource', (_req, res) => res.json(protectedResourceMetadata));
   app.get('/.well-known/oauth-protected-resource/mcp', (_req, res) => res.json(protectedResourceMetadata));
 
-  // An unknown client_id or unapproved callback gets a recovery screen instead of a bare JSON error.
-  // Nothing is registered here: only a signed-in admin can approve it (see /auth/clients/import).
-  // A valid registered client/callback falls through to the SDK's standard exact-match checks.
-  app.get('/authorize', (req, res, next) => {
-    let requested;
-    try { requested = parseAuthorizeRequest(cfg.publicUrl + req.originalUrl, cfg.publicUrl); } catch { return next(); }
-    // Pending (not yet committed) DCR clients count as registered so they are not sent to recovery.
-    let savedClient: { redirect_uris?: unknown } | undefined;
-    try { savedClient = provider.clientsStore.getClient(requested.clientId) as { redirect_uris?: unknown } | undefined; } catch { savedClient = undefined; }
-    const saved = !!savedClient;
-    let allowed = false;
-    if (savedClient) {
-      try { allowed = Array.isArray(savedClient.redirect_uris) && savedClient.redirect_uris.includes(requested.redirectUri); } catch { /* invalid metadata authorizes nothing */ }
-    }
-    if (allowed) return next();
-    const review = new URL('/auth/clients', privateOrigin);
-    review.searchParams.set('authorize', requested.authorizeUrl!);
-    return res.status(400).type('html').send(pages.oauthClientRecoveryPage(requested.clientId, requested.redirectUri, (cfg.privateAdminPort === undefined ? review.pathname + review.search : review.toString()), !saved));
-  });
+  // /authorize is served only by the SDK router below. An unknown client_id or an unregistered callback gets
+  // its standard OAuth error (invalid_client / Unregistered redirect_uri) so clients can re-register via /register.
 
   app.use(mcpAuthRouter({
     provider,

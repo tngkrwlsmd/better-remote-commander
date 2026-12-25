@@ -120,17 +120,6 @@ export function homePage(publicUrl: string, loggedIn: boolean, devices: { device
 <div class="row"><a class="btn primary" href="/brc">내 컴퓨터</a><a class="btn secondary" href="/device/verify">컴퓨터 등록</a><a class="btn secondary" href="/arc/manage">내 Android 기기</a><a class="btn secondary" href="/auth/logout">로그아웃</a></div>`);
 }
 
-/** Shown to an unauthenticated visitor whose OAuth client or callback is not registered. Nothing is registered here. */
-export function oauthClientRecoveryPage(clientId: string, redirectUri: string, recoveryPath: string, missing: boolean): string {
-  let host = redirectUri;
-  try { host = new URL(redirectUri).host; } catch { /* shown raw */ }
-  return layout('Approve OAuth callback', `<h1>${missing ? '등록되지 않은 OAuth 클라이언트' : '승인되지 않은 콜백 주소'}</h1>
-<p>앱이 릴레이 연결을 요청했으나 클라이언트 또는 콜백 주소가 등록되지 않았습니다. 아직 승인되지 않았습니다.</p>
-<p>콜백 호스트: <strong>${esc(host)}</strong></p><p>클라이언트 ID: <code>${esc(clientId)}</code><br>전체 콜백 주소: <code>${esc(redirectUri)}</code></p>
-<p class="err">기기의 인증 코드를 전달해도 되는 신뢰할 수 있는 웹사이트만 승인하세요.</p>
-<div class="row"><a class="btn primary" href="${esc(recoveryPath)}">관리자로 요청 검토</a></div>`, 'auth');
-}
-
 export function clientsPage(clients: { client_id: string; name: string; redirect_uris: string[]; hasSecret: boolean; created_at: number; disabled?:boolean }[], recovery?: { authorizeUrl: string; clientId: string; redirectUri: string }, feedback?: { ok: boolean; message: string }, grants=''): string {
   let recoveryHost = '';
   if (recovery) { try { recoveryHost = new URL(recovery.redirectUri).host; } catch { recoveryHost = recovery.redirectUri; } }

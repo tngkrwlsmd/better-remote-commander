@@ -36,6 +36,8 @@ test('DCR keeps clients in memory with TTL and bounded capacity without touching
 test('finalizeClientAuthorization promotes client, restrictive policy, tokens and grant atomically', () => {
   const store = new SqliteStore(':memory:');
   const user = store.createUser('owner', 'fixture-password');
+  store.issueDeviceToken('owner-pc', user.id, 'Owner PC', 'win32');
+  store.issueDeviceToken('owner-phone', user.id, 'Owner Phone', 'android');
   try {
     const clients = new RelayClientsStore(store, { ttlMs: 60_000 });
     const full = clients.registerClient({ client_name: 'Atomic Pending', redirect_uris: ['https://a.example/cb'], token_endpoint_auth_method: 'none' });
@@ -51,7 +53,10 @@ test('finalizeClientAuthorization promotes client, restrictive policy, tokens an
     assert.deepEqual(totals(), { oauth_clients: 0, security_client_access: 0, tokens: 0, oauth_grants: 0 });
     store.finalizeClientAuthorization(clientRow, access, refresh, user.id, full.client_id, resource);
     assert.ok(store.getClient(full.client_id));
-    assert.deepEqual({ ...store.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(full.client_id) }, { mode: 'read', device_ids: '[]' });
+    // First connection defaults to read-only with every device the connecting user owns checked.
+    const granted = store.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(full.client_id);
+    assert.equal(granted.mode, 'read');
+    assert.deepEqual(JSON.parse(granted.device_ids).sort(), ['owner-pc', 'owner-phone']);
     assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM tokens WHERE client_id=?').get(full.client_id).n, 2);
     assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM oauth_grants WHERE user_id=? AND client_id=? AND resource=?').get(user.id, full.client_id, resource).n, 1);
   } finally { store.close(); }
@@ -60,7 +65,7 @@ test('finalizeClientAuthorization promotes client, restrictive policy, tokens an
 const csrfOf = (html) => html.match(/name="csrf" value="([^"]+)"/)?.[1];
 const cookieOf = (response) => (response.headers.get('set-cookie') ?? '').split(';')[0];
 
-test('BRC pending registrations stay out of admin views, avoid the recovery page, and commit only on token exchange', async () => {
+test('BRC pending registrations stay out of admin views, pass the standard /authorize flow, and commit only on token exchange', async () => {
   const password = randomBytes(24).toString('hex');
   const origin = 'http://127.0.0.1:3299';
   const relay = buildRelay({ port: 0, host: '127.0.0.1', publicUrl: origin, trustProxy: false, dbFile: ':memory:', sessionSecret: randomBytes(32).toString('hex'), adminUser: 'fixture', adminPassword: password, relayVersion: 'test' }, () => {});
@@ -74,6 +79,8 @@ test('BRC pending registrations stay out of admin views, avoid the recovery page
     assert.equal(login.status, 302);
     const adminCookie = cookieOf(login);
     const userId = relay.store.getUserByName('fixture').id;
+    relay.store.issueDeviceToken('flow-pc', userId, 'Flow PC', 'win32');
+    relay.store.issueDeviceToken('flow-phone', userId, 'Flow Phone', 'android');
     const redirect = 'https://client.example.test/cb';
     const count = (table, clientId) => relay.store.db.prepare('SELECT COUNT(*) AS n FROM ' + table + ' WHERE client_id=?').get(clientId).n;
     const verifier = randomBytes(32).toString('base64url');
@@ -89,16 +96,16 @@ test('BRC pending registrations stay out of admin views, avoid the recovery page
     assert.ok(!clientsHtml.includes(reg.client_id));
     const dashboard = await (await get('/admin', adminCookie)).text();
     assert.match(dashboard, /<span class="muted">OAuth 클라이언트<\/span><strong>0<\/strong>/);
-    // BRC's /authorize preprocessor recognizes the pending client instead of showing the recovery page.
+    // Pending clients pass the standard SDK /authorize checks; unknown clients and wrong callbacks get plain OAuth errors.
     const anon = await get('/authorize?' + authorizeQuery(reg.client_id));
     assert.equal(anon.status, 302);
     assert.match(anon.headers.get('location') ?? '', /^\/auth\/login\?returnTo=/);
     const wrongCallback = await get('/authorize?' + authorizeQuery(reg.client_id, 'https://evil.example/cb'));
     assert.equal(wrongCallback.status, 400);
-    assert.match(await wrongCallback.text(), /승인되지 않은 콜백 주소/);
+    assert.deepEqual(await wrongCallback.json(), { error: 'invalid_request', error_description: 'Unregistered redirect_uri' });
     const unknown = await get('/authorize?' + authorizeQuery('unknown-pending-client'));
     assert.equal(unknown.status, 400);
-    assert.match(await unknown.text(), /등록되지 않은 OAuth 클라이언트/);
+    assert.deepEqual(await unknown.json(), { error: 'invalid_client', error_description: 'Invalid client_id' });
 
     // Denying (or abandoning) leaves no client registration rows.
     const consentPage = async (clientId) => {
@@ -127,7 +134,21 @@ test('BRC pending registrations stay out of admin views, avoid the recovery page
     const tokens = await tokenResponse.json();
     assert.match(tokens.access_token, /^brc_at_/);
     assert.ok(relay.store.getClient(reg.client_id));
-    assert.deepEqual({ ...relay.store.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(reg.client_id) }, { mode: 'read', device_ids: '[]' });
+    // First connection: read-only with all of the connecting user's devices checked (client-wide and brc service rows).
+    for (const [sql, args] of [
+      ['SELECT mode,device_ids FROM security_client_access WHERE client_id=?', [reg.client_id]],
+      ["SELECT mode,device_ids FROM security_service_access WHERE client_id=? AND service='brc'", [reg.client_id]],
+    ]) {
+      const policy = relay.store.db.prepare(sql).get(...args);
+      assert.equal(policy.mode, 'read');
+      assert.deepEqual(JSON.parse(policy.device_ids).sort(), ['flow-pc', 'flow-phone']);
+    }
+    const connectionsHtml = await (await get('/auth/connections', adminCookie)).text();
+    const connectionRow = connectionsHtml.split('<tr>').find((row) => row.includes(reg.client_id));
+    assert.match(connectionRow, /value="read" selected/);
+    assert.match(connectionRow, /value="flow-pc" checked/);
+    assert.match(connectionRow, /value="flow-phone" checked/);
+    assert.doesNotMatch(connectionRow, /기존 설정이 없는 클라이언트입니다/);
     assert.equal(relay.store.db.prepare('SELECT COUNT(*) AS n FROM tokens WHERE client_id=?').get(reg.client_id).n, 2);
     assert.equal(relay.store.db.prepare('SELECT COUNT(*) AS n FROM oauth_grants WHERE user_id=? AND client_id=? AND resource=?').get(userId, reg.client_id, origin + '/mcp').n, 1);
     assert.equal(count('auth_codes', reg.client_id), 0);

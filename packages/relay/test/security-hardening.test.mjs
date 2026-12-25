@@ -102,10 +102,10 @@ test('real relay: MFA enrollment, old session invalidation, recovery, CSRF, CSP,
   const tokens=await (await post('/token',{grant_type:'authorization_code',client_id:reg.client_id,code:authCode,redirect_uri:'https://example.invalid/cb',code_verifier:verifier})).json();
   assert.ok(tokens.access_token);
   assert.ok(relay.store.getClient(reg.client_id));
-  assert.deepEqual({...relay.store.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(reg.client_id)},{mode:'read',device_ids:'[]'});
+  assert.deepEqual({...relay.store.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get(reg.client_id)},{mode:'read',device_ids:JSON.stringify(['fixture-device'])});
   const dev2='fixture-device-2';relay.store.issueDeviceToken(dev2,uid,'other','linux');
   const rpc=async(name,args={})=>{const r=await fetch(base+'/mcp',{method:'POST',headers:{authorization:'Bearer '+tokens.access_token,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name,arguments:args}})});assert.equal(r.status,200);const t=await r.text();const line=t.split('\n').find(s=>s.startsWith('data: '));return JSON.parse(line?line.slice(6):t).result;};
-  assert.deepEqual(JSON.parse((await rpc('list_devices')).content[0].text).devices,[]);
+  assert.deepEqual(JSON.parse((await rpc('list_devices')).content[0].text).devices.map(x=>x.deviceId),['fixture-device']);
   const access=await get('/auth/security/access',active);assert.equal(access.status,200);
   const initialHtml=await access.text(),accessCsrf=csrf(initialHtml);assert.ok(accessCsrf);
   const arc=redeemArcCode(relay.store.db,issueArcCode(relay.store.db,uid,'ARC-only-fixture','phone'));
@@ -136,7 +136,7 @@ test('real relay: MFA enrollment, old session invalidation, recovery, CSRF, CSP,
   const dual=await (await get('/auth/security/access',active)).text();
   assert.ok(formFor(dual,reg.client_id,'brc')&&formFor(dual,reg.client_id,'arc'));
   assert.equal((await post('/auth/security/access',{csrf:accessCsrf,client_id:reg.client_id,service:'arc',mode:'full',device_ids:'arc:'+arc.device_id,password},active)).status,200);
-  assert.deepEqual(clientServiceAccess(db,reg.client_id,'brc'),{mode:'read',deviceIds:[]});
+  assert.deepEqual(clientServiceAccess(db,reg.client_id,'brc'),{mode:'read',deviceIds:['fixture-device']});
   assert.deepEqual(clientServiceAccess(db,reg.client_id,'arc'),{mode:'full',deviceIds:['arc:'+arc.device_id]});
   assert.equal((await post('/auth/security/access',{client_id:reg.client_id,service:'brc',mode:'read',device_ids:'fixture-device',password},active)).status,403);
   assert.equal((await post('/auth/security/access',{csrf:accessCsrf,client_id:reg.client_id,service:'brc',mode:'read',device_ids:'unknown-device',password},active)).status,400);

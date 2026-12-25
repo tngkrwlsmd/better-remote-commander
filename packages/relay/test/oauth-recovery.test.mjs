@@ -18,20 +18,23 @@ const csrf=(await (await fetch(base+'/auth/apikeys',{headers:{cookie}})).text())
 const challenge='A'.repeat(43);
 const authUrl=(client,redirect,extra={})=>{
   const u=new URL('http://127.0.0.1:3298/authorize');
-  for(const [k,v] of Object.entries({response_type:'code',client_id:client,redirect_uri:redirect,code_challenge:challenge,code_challenge_method:'S256',...extra}))u.searchParams.set(k,v);
+  for(const [k,v] of Object.entries({response_type:'code',client_id:client,redirect_uri:redirect,code_challenge:challenge,code_challenge_method:'S256',resource:'http://127.0.0.1:3298/mcp',...extra}))u.searchParams.set(k,v);
   return u;
 };
 const get=u=>fetch(base+u.pathname+u.search,{redirect:'manual'});
 
-test('unknown client gets a recovery page and nothing is registered',async()=>{
+test('an unknown client gets the standard OAuth invalid_client error and nothing is registered',async()=>{
   const r=await get(authUrl('lost-client','https://chat.example.com/cb'));
-  assert.equal(r.status,400);const html=await r.text();
-  assert.match(html,/등록되지 않은 OAuth 클라이언트/);assert.match(html,/chat\.example\.com/);
+  assert.equal(r.status,400);
+  assert.match(r.headers.get('content-type')??'',/application\/json/);
+  assert.deepEqual(await r.json(),{error:'invalid_client',error_description:'Invalid client_id'});
   assert.equal(relay.store.getClient('lost-client'),undefined);
+  assert.equal(relay.store.db.prepare('SELECT COUNT(*) AS n FROM security_client_access WHERE client_id=?').get('lost-client').n,0);
 });
 test('malformed or non-S256 requests fall through to the standard OAuth errors',async()=>{
   const r=await get(authUrl('lost-client','https://chat.example.com/cb',{code_challenge_method:'plain'}));
-  assert.ok(!(await r.text()).includes('등록되지 않은 OAuth 클라이언트'));
+  assert.equal(r.status,400);
+  assert.equal((await r.json()).error,'invalid_client');
 });
 test('approval needs csrf, trust, and the admin password',async()=>{
   const url=authUrl('lost-client','https://chat.example.com/cb').toString();
@@ -45,13 +48,15 @@ test('approval needs csrf, trust, and the admin password',async()=>{
   const row=relay.store.getClient('lost-client');assert.ok(row);
   assert.deepEqual({...relay.store.db.prepare('SELECT mode,device_ids FROM security_client_access WHERE client_id=?').get('lost-client')},{mode:'read',device_ids:'[]'});
   assert.deepEqual(JSON.parse(row.metadata).redirect_uris,['https://chat.example.com/cb']);
-  // now the standard flow takes over (login/consent redirect), not the recovery page
+  // now the standard SDK flow takes over: an unauthenticated request is sent to login
   const again=await get(authUrl('lost-client','https://chat.example.com/cb'));
-  assert.ok(!(await again.text()).includes('등록되지 않은 OAuth 클라이언트'));
+  assert.equal(again.status,302);
+  assert.match(again.headers.get('location')??'',/^\/auth\/login\?returnTo=/);
 });
-test('a different callback for a known client is still held for approval',async()=>{
+test('a different callback for a known client is refused by the standard OAuth error',async()=>{
   const r=await get(authUrl('lost-client','https://evil.example.net/cb'));
-  assert.equal(r.status,400);assert.match(await r.text(),/승인되지 않은 콜백 주소/);
+  assert.equal(r.status,400);
+  assert.deepEqual(await r.json(),{error:'invalid_request',error_description:'Unregistered redirect_uri'});
   assert.deepEqual(JSON.parse(relay.store.getClient('lost-client').metadata).redirect_uris,['https://chat.example.com/cb']);
 });
 test('unsafe callbacks and confidential clients are refused',async()=>{

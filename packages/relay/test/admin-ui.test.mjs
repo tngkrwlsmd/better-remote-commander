@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { buildRelay } from '../dist/app.js';
-import { layout, loginPage, consentPage, deviceVerifyPage, deviceApprovePage, messagePage, homePage, clientsPage, oauthClientRecoveryPage } from '../dist/pages/html.js';
+import { layout, loginPage, consentPage, deviceVerifyPage, deviceApprovePage, messagePage, homePage, clientsPage } from '../dist/pages/html.js';
 import { adminPage, apiKeysPage, connectionLinksPage } from '../dist/pages/admin.js';
 import { skillsPage } from '../dist/pages/skills.js';
 import { marketplacePage, installResultPage } from '../dist/pages/plugins.js';
@@ -66,10 +66,7 @@ test('auth pages keep fields and escape hostile values', () => {
 
   const msg = messagePage(XSS, XSS, false);
   assert.ok(msg.includes(ESCAPED) && !msg.includes(XSS));
-  const rec = oauthClientRecoveryPage(XSS, 'https://evil.example/cb?x=<b>', '/auth/clients?authorization_url=a&b', true);
-  assert.ok(!rec.includes(XSS) && !rec.includes('<b>'));
-  assert.match(rec, /콜백 호스트: <strong>evil\.example<\/strong>/);
-  for (const [n, h] of Object.entries({ login, consent, verify, approve, msg, rec })) commonChecks(n, h);
+  for (const [n, h] of Object.entries({ login, consent, verify, approve, msg })) commonChecks(n, h);
 });
 
 test('home, admin, clients, links, keys render forms, keep names, escape hostile data', () => {
