@@ -38,19 +38,22 @@ function deterministic(text:string):string {
   for (const [pattern,replacement] of credentialPatterns) text=text.replace(pattern,replacement);
   return text.replace(/\b((?:[A-Za-z0-9]+[_-])*?(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|private[_-]?key|device[_-]?token|client[_-]?secret|authorization|token)["']?\s*[:=]\s*)("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;}\]]+)/gi,(_all,prefix:string,value:string)=>prefix+((value[0]==='"'||value[0]==="'")?value[0]+'[SECRET]'+value[0]:'[SECRET]'));
 }
+// Only these known unsupported text inputs permit a local field replacement.
+// Unexpected inference errors still reject the entire result.
+class UnprocessablePrivacyText extends Error {}
 async function mask(text:string):Promise<string> {
   if (!text) return text;
-  if (/data:[^;\s]+;base64,/i.test(text) || /(?:^|[^A-Za-z0-9+/])[A-Za-z0-9+/]{256,}={0,2}(?![A-Za-z0-9+/])/.test(text)) throw new Error('Encoded content');
+  if (/data:[^;\s]+;base64,/i.test(text) || /(?:^|[^A-Za-z0-9+/])[A-Za-z0-9+/]{256,}={0,2}(?![A-Za-z0-9+/])/.test(text)) throw new UnprocessablePrivacyText('Encoded content');
   const prepared=deterministic(text);
   // The SDK internally windows long text. Refuse rather than truncate if input is too large.
-  if(prepared.length>32_768) throw new Error('Text too large');
+  if(prepared.length>32_768) throw new UnprocessablePrivacyText('Text too large');
   return (await redactor.redact(prepared)).text;
 }
 const STRUCTURAL_KEYS=new Set('content text type error code message retryable recovery automaticRetry suggestion truncated count result results status success ok name path files file matches offset length size sha256 expected_sha256 nextRange column exitCode signal durationMs timedOut cancelled commandExecuted platform shell cwd cwdProvided raw outputTruncated completionUnconfirmed maxOutputCharsApplied executionMode commandFailed callId agentQueueMs stdout stderr output id action jobs job steps state progress startedAt finishedAt createdAt updatedAt start end line lineNumber lines tool description value key data'.split(' '));
-async function protect(result:ToolResult):Promise<ToolResult>{
-  if(!result || !Array.isArray(result.content) || result.content.some(c=>c.type!=='text'||typeof c.text!=='string'||Object.keys(c).some(k=>k!=='type'&&k!=='text')))
-    throw new Error('Non-text result');
-  let budget=64_000,nodes=0;
+async function protect(result:ToolResult):Promise<{result:ToolResult;incomplete:boolean}>{
+  if(!result || !Array.isArray(result.content))throw new Error('Invalid result');
+  let budget=64_000,nodes=0,incomplete=false;
+  const withhold=()=>{incomplete=true;return '[SECRET]';};
   const cached=new Map<string,string>();
   const maskOnce=async(text:string)=>{const prior=cached.get(text);if(prior!==undefined)return prior;const safe=await mask(text);cached.set(text,safe);return safe;};
   async function visit(value:unknown,depth=0,key=''):Promise<unknown>{
@@ -59,8 +62,9 @@ async function protect(result:ToolResult):Promise<ToolResult>{
     if(typeof value==='string'){
       budget-=value.length;if(budget<0)throw new Error('Result too large');
       if(technicalFields.has(key)&&technicalValue.test(value))return value;
-      if(/^(?:base64|imageData|audioData|binaryData|fileData)$/i.test(key)&&value)throw new Error('Encoded content');
-      return maskOnce(value);
+      if(/^(?:base64|imageData|audioData|binaryData|fileData)$/i.test(key)&&value)return withhold();
+      try{return await maskOnce(value);}
+      catch(e){if(e instanceof UnprocessablePrivacyText)return withhold();throw e;}
     }
     if(typeof value==='number'&&Number.isSafeInteger(value)&&Math.abs(value)>=100_000_000_000) {
       const text=String(value); const masked=deterministic(text); if(masked!==text)return masked;
@@ -68,7 +72,7 @@ async function protect(result:ToolResult):Promise<ToolResult>{
     if(value===null || typeof value==='number'||typeof value==='boolean') return value;
     if(Array.isArray(value)){const out=[];for(const v of value)out.push(await visit(v,depth+1));return out;}
     if(typeof value==='object' && value){
-      if((value as Record<string,unknown>).type==='Buffer'&&Array.isArray((value as Record<string,unknown>).data))throw new Error('Binary content');
+      if((value as Record<string,unknown>).type==='Buffer'&&Array.isArray((value as Record<string,unknown>).data))return withhold();
       const out:Record<string,unknown>=Object.create(null);
       for(const [k,v] of Object.entries(value)){
         budget-=k.length;if(budget<0)throw new Error('Result too large');
@@ -81,13 +85,19 @@ async function protect(result:ToolResult):Promise<ToolResult>{
     throw new Error('Unsupported result');
   }
   const content:ToolResult['content']=[];
-  for(const c of result.content)content.push({type:'text',text:await visit(c.text) as string});
-  return {content,...(result.isError===true?{isError:true}:{}),
+  for(const c of result.content){
+    // Never copy non-text blocks or their metadata to a protected response.
+    const text=c&&c.type==='text'&&typeof c.text==='string'&&Object.keys(c).every(k=>k==='type'||k==='text')
+      ?c.text:withhold();
+    content.push({type:'text',text:await visit(text) as string});
+  }
+  const protectedResult={content,...(result.isError===true?{isError:true}:{}),
     ...(result.structuredContent?{structuredContent:await visit(result.structuredContent) as Record<string,unknown>}:{}),
     ...(result._meta?{_meta:await visit(result._meta) as Record<string,unknown>}:{} )};
+  return {result:protectedResult,incomplete};
 }
 let chain=Promise.resolve();
 parentPort!.on('message',(m:{id:number;result:ToolResult})=>{
-  chain=chain.then(async()=>{try{parentPort!.postMessage({id:m.id,result:await protect(m.result)});}
+  chain=chain.then(async()=>{try{parentPort!.postMessage({id:m.id,...await protect(m.result)});}
     catch{parentPort!.postMessage({id:m.id,error:true});}});
 });

@@ -58,9 +58,19 @@ async function downloadAsset(a:typeof assets[number],file:string,signal:AbortSig
     await handle.sync();
   }finally{await handle.close();}
 }
-export function protectedFailure():ToolResult{
-  const message='Privacy protection could not safely return this result. The operation may already have completed; do not retry mutations blindly.';
-  return {isError:true,content:[{type:'text',text:message}],structuredContent:{error:{code:'PRIVACY_BLOCKED',message,retryable:false}}};
+// A partial result may only come from the local privacy worker after successful
+// masking of every retained value. Never pass the original result to this helper.
+export function protectedFailure(partial?:ToolResult):ToolResult{
+  const message='Privacy protection could not safely return the complete result. Unverified output was replaced with [SECRET]. The operation may already have completed; do not retry mutations blindly.';
+  return {
+    isError:true,
+    content:[...(partial?.content??[{type:'text',text:'[SECRET]'}]),{type:'text',text:message}],
+    structuredContent:{
+      error:{code:'PRIVACY_BLOCKED',message,retryable:false},
+      redactionIncomplete:true,
+      ...(partial?.structuredContent?{partialResult:partial.structuredContent}:{})
+    }
+  };
 }
 export class PrivacyManager {
   private readonly directory:string;
@@ -126,11 +136,11 @@ export class PrivacyManager {
       const fail=()=>{if(!settled){settled=true;clearTimeout(timer);reject(new Error('Privacy model unavailable'));}
         if(this.worker===w){this.state.error=true;this.closeWorker();this.publish();}};
       const timer=setTimeout(fail,90_000);
-      w.on('message',(m:{ready?:boolean;id?:number;result?:ToolResult;error?:boolean})=>{
+      w.on('message',(m:{ready?:boolean;id?:number;result?:ToolResult;error?:boolean;incomplete?:boolean})=>{
         if(m.ready&&!settled){settled=true;clearTimeout(timer);resolve();return;}
         if(typeof m.id!=='number')return;
         const p=this.pending.get(m.id);if(!p)return;this.pending.delete(m.id);clearTimeout(p.timer);
-        if(m.error||!m.result)p.reject();else p.resolve(m.result);
+        if(m.error||!m.result)p.reject();else p.resolve(m.incomplete===true?protectedFailure(m.result):m.result);
       });
       w.on('error',fail);w.on('exit',()=>{if(this.worker===w||!settled)fail();});
     });
