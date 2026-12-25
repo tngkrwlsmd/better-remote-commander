@@ -30,7 +30,18 @@ test('corrupt persisted settings fail closed', async t=>{
   const m=new PrivacyManager(()=>{},root);
   t.after(()=>{m.stop();rmSync(root,{recursive:true,force:true});});
   assert.equal(m.status().enabled,true);
-  assert.equal((await m.protect(textResult('fixture@example.org'))).structuredContent.error.code,'PRIVACY_BLOCKED');
+  const unavailable=await m.protect({
+    ...textResult('fixture@example.org'),
+    structuredContent:{exitCode:0,stdout:'fixture@example.org',secret:'synthetic-secret'},
+    _meta:{private:'synthetic-meta'}
+  });
+  assert.equal(unavailable.isError,true);
+  assert.equal(unavailable.structuredContent.error.code,'PRIVACY_BLOCKED');
+  assert.equal(unavailable.structuredContent.error.retryable,false);
+  assert.equal(unavailable.structuredContent.redactionIncomplete,true);
+  assert.equal(unavailable.structuredContent.partialResult,undefined);
+  assert.equal(unavailable.content[0].text,'[SECRET]');
+  assert.doesNotMatch(JSON.stringify(unavailable),/fixture@example\.org|synthetic-secret|synthetic-meta|exitCode/);
   assert.equal(await m.action('disable'),true);
   assert.equal(m.status().enabled,false);
 });
@@ -61,6 +72,37 @@ test('real pinned Newmean model: download, local inference, restart, disable, re
     assert.equal(r.structuredContent.count,42);
     const blocked=await m.protect({content:[{type:'image',mimeType:'image/png',data:'AA=='}]});
     assert.equal(blocked.structuredContent.error.code,'PRIVACY_BLOCKED');
+    assert.equal(blocked.structuredContent.redactionIncomplete,true);
+    assert.equal(blocked.content[0].text,'[SECRET]');
+    assert.equal(blocked.isError,true);
+    assert.doesNotMatch(JSON.stringify(blocked),/AA==|image\/png/);
+    const mixed=await m.protect({
+      content:[
+        {type:'text',text:'Email: fixture@example.org'},
+        {type:'image',mimeType:'image/png',data:'AA=='},
+        {type:'text',text:'data:text/plain;base64,c3ludGhldGlj'},
+        {type:'text',text:'A '.repeat(16_500)+'synthetic-oversize'},
+      ],
+      structuredContent:{
+        count:42,email:'fixture@example.org',
+        output:'data:text/plain;base64,c3ludGhldGlj',
+      },
+      _meta:{private:'synthetic-meta'}
+    });
+    assert.equal(mixed.isError,true);
+    assert.equal(mixed.structuredContent.redactionIncomplete,true);
+    assert.equal(mixed.structuredContent.error.retryable,false);
+    assert.equal(mixed.structuredContent.partialResult.count,42);
+    assert.equal(mixed.structuredContent.partialResult.output,'[SECRET]');
+    assert.deepEqual(mixed.content.slice(1,4).map(c=>c.text),['[SECRET]','[SECRET]','[SECRET]']);
+    assert.match(mixed.content[0].text,/\[EMAIL\]/);
+    assert.doesNotMatch(JSON.stringify(mixed),/fixture@example\.org|AA==|c3ludGhldGlj|synthetic-oversize|synthetic-meta|image\/png/);
+    const oversized=await m.protect(textResult('synthetic-global-overflow '.repeat(30_000)));
+    assert.equal(oversized.isError,true);
+    assert.equal(oversized.structuredContent.redactionIncomplete,true);
+    assert.equal(oversized.structuredContent.partialResult,undefined);
+    assert.equal(oversized.content[0].text,'[SECRET]');
+    assert.doesNotMatch(JSON.stringify(oversized),/synthetic-global-overflow/);
     const stamp=m.stamp();
     assert.equal(await m.action('disable'),true);
     assert.equal(m.needsProtection(stamp,true),true);
@@ -122,6 +164,10 @@ async function exerciseTransport(root){
     assert.equal(masked.structuredContent.count,42);
     const blocked=await call('binary','binary');
     assert.equal(blocked.structuredContent.error.code,'PRIVACY_BLOCKED');
+    assert.equal(blocked.structuredContent.redactionIncomplete,true);
+    assert.equal(blocked.isError,true);
+    assert.equal(blocked.content[0].text,'[SECRET]');
+    assert.doesNotMatch(JSON.stringify(blocked),/AA==|image\/png/);
     await action('disable',s=>!s.enabled&&!s.error);
     assert.match(JSON.stringify(await call('after')),/fixture@example\.org/);
     await action('remove',s=>!s.installed&&!s.enabled&&!s.error);
