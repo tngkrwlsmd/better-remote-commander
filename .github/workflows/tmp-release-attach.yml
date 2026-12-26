@@ -1,0 +1,40 @@
+name: 릴리스 자산 첨부 (임시)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 아티팩트 내려받기 및 체크섬 검증
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 51959087449 -R "$GITHUB_REPOSITORY" -n brc-agent-Windows-x64 -D dist/win
+          gh run download 51959087449 -R "$GITHUB_REPOSITORY" -n brc-agent-Linux-x64 -D dist/linux
+          (cd dist/win && sha256sum -c SHA256SUMS.txt)
+          (cd dist/linux && sha256sum -c SHA256SUMS.txt)
+          mkdir -p release
+          cp dist/win/brc-agent-Windows-x64.tar.gz release/
+          cp dist/linux/brc-agent-Linux-x64.tar.gz release/
+          cd release
+          sha256sum brc-agent-Windows-x64.tar.gz brc-agent-Linux-x64.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: 기존 v2.0.18 릴리스에 첨부
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload v2.0.18 -R "$GITHUB_REPOSITORY" --clobber \
+            release/brc-agent-Windows-x64.tar.gz \
+            release/brc-agent-Linux-x64.tar.gz \
+            release/SHA256SUMS.txt
+          gh release view v2.0.18 -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.size)"'
