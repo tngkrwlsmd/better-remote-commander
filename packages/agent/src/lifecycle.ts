@@ -121,8 +121,12 @@ function runningInside(dir: string): boolean {
   return [process.execPath, fileURLToPath(import.meta.url)].some((candidate) => norm(candidate).startsWith(prefix));
 }
 
-function firstLine(text: string): string {
-  return text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? '';
+/** 자동 시작 등록 실패 원인을 일반 사용자가 이해할 수 있는 짧은 한국어로 바꾼다. */
+function serviceFailureReason(output: string): string {
+  if (/systemctl|systemd/i.test(output)) return '이 환경에서는 systemd 사용자 서비스를 사용할 수 없습니다.';
+  if (/schtasks|Task Scheduler/i.test(output)) return 'Windows 작업 스케줄러 등록에 실패했습니다.';
+  if (/launchctl|LaunchAgent/i.test(output)) return 'macOS launchd 등록에 실패했습니다.';
+  return '이 환경에서는 로그인 시 자동 시작을 지원하지 않을 수 있습니다.';
 }
 
 function isSamePath(a: string, b: string): boolean {
@@ -507,7 +511,7 @@ export async function installAgent(options: InstallAgentOptions = {}): Promise<I
         serviceNote = '자동 시작: 등록됨 (로그인할 때 자동으로 시작)';
       } else {
         serviceRegistered = serviceStatus().registered;
-        serviceNote = `자동 시작: 등록하지 못했습니다. ${firstLine(result.output) ? `(${firstLine(result.output)})` : ''}`.trim();
+        serviceNote = `자동 시작: 등록하지 못했습니다. ${serviceFailureReason(result.output)}`;
       }
     }
 
@@ -655,7 +659,7 @@ export async function updateAgent(options: UpdateAgentOptions = {}): Promise<Upd
       if (serviceWasRegistered) {
         const result = runInstalledCommand(installDir, ['--install-service']);
         if (result.code === 0) { serviceRestarted = true; serviceNote = '자동 시작: 다시 시작됨'; }
-        else serviceNote = `자동 시작: 다시 시작하지 못했습니다.${firstLine(result.output) ? ` (${firstLine(result.output)})` : ''}`;
+        else serviceNote = `자동 시작: 다시 시작하지 못했습니다. ${serviceFailureReason(result.output)}`;
       } else {
         serviceNote = '자동 시작: 등록되어 있지 않아 그대로 둠';
       }
@@ -665,7 +669,9 @@ export async function updateAgent(options: UpdateAgentOptions = {}): Promise<Upd
     }
     await deploy.commit();
     const lines = [
-      `BRC 에이전트를 v${fromVersion}에서 v${toVersion}(으)로 업데이트했습니다.`,
+      fromVersion === toVersion
+        ? `BRC 에이전트 v${toVersion}을(를) 다시 설치했습니다.`
+        : `BRC 에이전트를 v${fromVersion}에서 v${toVersion}(으)로 업데이트했습니다.`,
       `  설치 위치: ${installDir}`,
       `  ${serviceNote}`,
       `  연결 정보와 설정(${homeDir()})은 그대로 유지했습니다.`,

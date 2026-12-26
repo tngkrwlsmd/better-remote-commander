@@ -78,8 +78,14 @@ export function installService(extraArgs: string[], keepLog = false): string {
     mkdirSync(dir, { recursive: true });
     const unit = systemdUnitPath();
     writeFileSync(unit, `[Unit]\nDescription=Better Remote Commander (BRC) device agent\nAfter=network-online.target\n\n[Service]\nExecStart=${node} ${args.join(' ')}\n${keepLog ? '' : 'StandardOutput=null\nStandardError=null\n'}Restart=always\nRestartSec=5\nEnvironment=BRC_HOME=${home()}\n\n[Install]\nWantedBy=default.target\n`);
-    run('systemctl', ['--user', 'daemon-reload']);
-    run('systemctl', ['--user', 'enable', '--now', `${NAME}.service`]);
+    try {
+      run('systemctl', ['--user', 'daemon-reload']);
+      run('systemctl', ['--user', 'enable', '--now', `${NAME}.service`]);
+    } catch (error) {
+      // 등록이 끝나지 않았으면 파일을 남기지 않는다(상태 확인이 잘못 "등록됨"으로 보이지 않게).
+      try { unlinkSync(unit); } catch { /* ignore */ }
+      throw error;
+    }
     return `로그인 시 자동 시작(systemd 사용자 서비스 ${NAME}.service)을 등록했습니다.\n로그아웃 상태에서도 계속 실행하려면: sudo loginctl enable-linger ${os.userInfo().username}\n${keepLog ? `로그: journalctl --user -u ${NAME} -f` : '진단 로그는 저장하지 않습니다(--service-log로 journalctl 로그 보관).'}`;
   }
   if (process.platform === 'darwin') {
@@ -89,7 +95,12 @@ export function installService(extraArgs: string[], keepLog = false): string {
     const xmlArgs = [node, ...args].map((a) => `    <string>${a}</string>`).join('\n');
     writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n  <key>Label</key><string>dev.brc.${NAME}</string>\n  <key>ProgramArguments</key><array>\n${xmlArgs}\n  </array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>StandardOutPath</key><string>${keepLog ? logFile : '/dev/null'}</string>\n  <key>StandardErrorPath</key><string>${keepLog ? logFile : '/dev/null'}</string>\n  <key>EnvironmentVariables</key><dict><key>BRC_HOME</key><string>${home()}</string></dict>\n</dict></plist>\n`);
     try { run('launchctl', ['unload', plist]); } catch { /* not loaded */ }
-    run('launchctl', ['load', '-w', plist]);
+    try {
+      run('launchctl', ['load', '-w', plist]);
+    } catch (error) {
+      try { unlinkSync(plist); } catch { /* ignore */ }
+      throw error;
+    }
     return `로그인 시 자동 시작(LaunchAgent ${plist})을 등록했습니다. ${keepLog ? `로그 파일: ${logFile}` : '진단 로그는 저장하지 않습니다(--service-log로 로그 보관).'}`;
   }
   throw new Error(`unsupported platform ${process.platform}`);
