@@ -6,7 +6,7 @@
  * The service runs `node <this cli.js>` with saved credentials, so pair first (run once interactively).
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, unlinkSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -15,12 +15,42 @@ import { isTermuxRuntime } from './runtime/platform-capabilities.js';
 const NAME = 'brc-agent';
 const cliPath = () => fileURLToPath(new URL('./cli.js', import.meta.url));
 const home = () => process.env.BRC_HOME ?? path.join(os.homedir(), '.brc');
+const systemdUnitPath = () => path.join(os.homedir(), '.config', 'systemd', 'user', `${NAME}.service`);
+const launchAgentPath = () => path.join(os.homedir(), 'Library', 'LaunchAgents', `dev.brc.${NAME}.plist`);
 /** Android/Termux has no systemd/launchd/Task Scheduler; do not write desktop service files there. */
 function refuseOnTermux(): void {
   if (isTermuxRuntime())
     throw new Error('Service registration is not supported on Android/Termux. Run the agent in a Termux session (consider termux-wake-lock, or Termux:Boot to start it at boot).');
 }
 const run = (cmd: string, args: string[]) => execFileSync(cmd, args, { stdio: 'pipe' }).toString();
+const windowsTaskRegistered = (): boolean => {
+  try { run('schtasks', ['/Query', '/TN', NAME]); return true; } catch { return false; }
+};
+
+export interface ServiceStatus {
+  registered: boolean;
+  kind: 'win-task' | 'systemd' | 'launchd' | 'none';
+  /** Short Korean label for status output. */
+  description: string;
+}
+
+/** Whether login-time autostart is currently registered. Read-only: never starts or changes anything. */
+export function serviceStatus(): ServiceStatus {
+  if (isTermuxRuntime()) return { registered: false, kind: 'none', description: '지원하지 않음 (Android/Termux)' };
+  if (process.platform === 'win32') {
+    const on = windowsTaskRegistered();
+    return { registered: on, kind: 'win-task', description: on ? 'Windows 작업 스케줄러' : '등록 안 됨' };
+  }
+  if (process.platform === 'linux') {
+    const on = existsSync(systemdUnitPath());
+    return { registered: on, kind: 'systemd', description: on ? 'systemd 사용자 서비스' : '등록 안 됨' };
+  }
+  if (process.platform === 'darwin') {
+    const on = existsSync(launchAgentPath());
+    return { registered: on, kind: 'launchd', description: on ? 'macOS launchd' : '등록 안 됨' };
+  }
+  return { registered: false, kind: 'none', description: '지원하지 않는 운영체제' };
+}
 
 /** keepLog: opt-in (--service-log). By default service output is discarded, matching the live-only diagnostics policy. */
 export function installService(extraArgs: string[], keepLog = false): string {
@@ -41,26 +71,26 @@ export function installService(extraArgs: string[], keepLog = false): string {
     const settings = "$s = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Set-ScheduledTask -TaskName 'brc-agent' -Settings $s | Out-Null";
     run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', settings]);
     run('schtasks', ['/Run', '/TN', NAME]);
-    return `Installed Task Scheduler task "${NAME}" (runs at logon, hidden; restarts after failure, unlimited runtime). ${keepLog ? `Log: ${logFile}` : 'Output is discarded (use --service-log to keep agent.log).'}\nManage: schtasks /Query /TN ${NAME} | schtasks /End /TN ${NAME}`;
+    return `로그인 시 자동 시작(Windows 작업 스케줄러 "${NAME}")을 등록했습니다. ${keepLog ? `로그 파일: ${logFile}` : '진단 로그는 저장하지 않습니다(--service-log로 agent.log 보관).'}`;
   }
   if (process.platform === 'linux') {
     const dir = path.join(os.homedir(), '.config', 'systemd', 'user');
     mkdirSync(dir, { recursive: true });
-    const unit = path.join(dir, `${NAME}.service`);
+    const unit = systemdUnitPath();
     writeFileSync(unit, `[Unit]\nDescription=Better Remote Commander (BRC) device agent\nAfter=network-online.target\n\n[Service]\nExecStart=${node} ${args.join(' ')}\n${keepLog ? '' : 'StandardOutput=null\nStandardError=null\n'}Restart=always\nRestartSec=5\nEnvironment=BRC_HOME=${home()}\n\n[Install]\nWantedBy=default.target\n`);
     run('systemctl', ['--user', 'daemon-reload']);
     run('systemctl', ['--user', 'enable', '--now', `${NAME}.service`]);
-    return `Installed systemd user unit ${unit}.\nTo keep it running when logged out: sudo loginctl enable-linger ${os.userInfo().username}\n${keepLog ? `Logs: journalctl --user -u ${NAME} -f` : 'Output is discarded (use --service-log for journalctl logs).'}`;
+    return `로그인 시 자동 시작(systemd 사용자 서비스 ${NAME}.service)을 등록했습니다.\n로그아웃 상태에서도 계속 실행하려면: sudo loginctl enable-linger ${os.userInfo().username}\n${keepLog ? `로그: journalctl --user -u ${NAME} -f` : '진단 로그는 저장하지 않습니다(--service-log로 journalctl 로그 보관).'}`;
   }
   if (process.platform === 'darwin') {
     const dir = path.join(os.homedir(), 'Library', 'LaunchAgents');
     mkdirSync(dir, { recursive: true });
-    const plist = path.join(dir, `dev.brc.${NAME}.plist`);
+    const plist = launchAgentPath();
     const xmlArgs = [node, ...args].map((a) => `    <string>${a}</string>`).join('\n');
     writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n  <key>Label</key><string>dev.brc.${NAME}</string>\n  <key>ProgramArguments</key><array>\n${xmlArgs}\n  </array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>StandardOutPath</key><string>${keepLog ? logFile : '/dev/null'}</string>\n  <key>StandardErrorPath</key><string>${keepLog ? logFile : '/dev/null'}</string>\n  <key>EnvironmentVariables</key><dict><key>BRC_HOME</key><string>${home()}</string></dict>\n</dict></plist>\n`);
     try { run('launchctl', ['unload', plist]); } catch { /* not loaded */ }
     run('launchctl', ['load', '-w', plist]);
-    return `Installed LaunchAgent ${plist}. ${keepLog ? `Log: ${logFile}` : 'Output is discarded (use --service-log to keep a log).'}`;
+    return `로그인 시 자동 시작(LaunchAgent ${plist})을 등록했습니다. ${keepLog ? `로그 파일: ${logFile}` : '진단 로그는 저장하지 않습니다(--service-log로 로그 보관).'}`;
   }
   throw new Error(`unsupported platform ${process.platform}`);
 }
@@ -68,23 +98,139 @@ export function installService(extraArgs: string[], keepLog = false): string {
 export function uninstallService(): string {
   refuseOnTermux();
   if (process.platform === 'win32') {
+    const had = windowsTaskRegistered();
     try { run('schtasks', ['/End', '/TN', NAME]); } catch { /* not running */ }
-    run('schtasks', ['/Delete', '/F', '/TN', NAME]);
+    if (had) { try { run('schtasks', ['/Delete', '/F', '/TN', NAME]); } catch { /* ignore */ } }
     for (const f of ['start-agent.vbs', 'start-agent.cmd']) { const p = path.join(home(), f); if (existsSync(p)) unlinkSync(p); }
-    return `Removed Task Scheduler task "${NAME}". If an agent is still running, stop it: taskkill /F /IM node.exe (or find the PID with list_processes).`;
+    return had ? '로그인 시 자동 시작(Windows 작업 스케줄러)을 제거했습니다.' : '등록된 로그인 시 자동 시작이 없습니다.';
   }
   if (process.platform === 'linux') {
-    const unit = path.join(os.homedir(), '.config', 'systemd', 'user', `${NAME}.service`);
-    try { run('systemctl', ['--user', 'disable', '--now', `${NAME}.service`]); } catch { /* not enabled */ }
-    if (existsSync(unit)) unlinkSync(unit);
-    run('systemctl', ['--user', 'daemon-reload']);
-    return `Removed systemd user unit ${NAME}.service.`;
+    const unit = systemdUnitPath();
+    const had = existsSync(unit);
+    try { run('systemctl', ['--user', 'disable', '--now', `${NAME}.service`]); } catch { /* not enabled or no user systemd */ }
+    if (had) { try { unlinkSync(unit); } catch { /* ignore */ } }
+    try { run('systemctl', ['--user', 'daemon-reload']); } catch { /* no user systemd */ }
+    return had ? `로그인 시 자동 시작(systemd 사용자 서비스 ${NAME}.service)을 제거했습니다.` : '등록된 로그인 시 자동 시작이 없습니다.';
   }
   if (process.platform === 'darwin') {
-    const plist = path.join(os.homedir(), 'Library', 'LaunchAgents', `dev.brc.${NAME}.plist`);
+    const plist = launchAgentPath();
+    const had = existsSync(plist);
     try { run('launchctl', ['unload', plist]); } catch { /* not loaded */ }
-    if (existsSync(plist)) unlinkSync(plist);
-    return `Removed LaunchAgent ${plist}.`;
+    if (had) { try { unlinkSync(plist); } catch { /* ignore */ } }
+    return had ? '로그인 시 자동 시작(LaunchAgent)을 제거했습니다.' : '등록된 로그인 시 자동 시작이 없습니다.';
   }
   throw new Error(`unsupported platform ${process.platform}`);
+}
+
+export interface StopAgentOptions {
+  /** Installation directory of the agent to stop. */
+  installDir?: string;
+  /** PID that must never be stopped (the caller running update/uninstall). */
+  excludePid?: number;
+}
+
+/**
+ * Stop only this BRC agent's own running processes (never other Node.js programs).
+ * A process is treated as a BRC agent when its command line contains `brc-agent`
+ * or the resolved installation directory. Windows uses PowerShell Win32_Process by PID;
+ * Linux reads /proc; macOS reads `ps`.
+ */
+export function stopAgentProcess(options: StopAgentOptions = {}): number[] {
+  const exclude = options.excludePid ?? process.pid;
+  const installDir = options.installDir ? path.resolve(options.installDir).replace(/[\\/]+$/, '') : undefined;
+  const dirLower = installDir?.toLowerCase();
+  const isAgentCommand = (command: string): boolean => {
+    if (!command) return false;
+    const lower = command.toLowerCase();
+    if (lower.includes('brc-agent')) return true;
+    if (dirLower && lower.includes(dirLower)) return true;
+    return false;
+  };
+
+  if (process.platform === 'win32') {
+    try { run('schtasks', ['/End', '/TN', NAME]); } catch { /* task may not exist */ }
+    const script = [
+      '$me = [int]$env:BRC_STOP_EXCLUDE_PID',
+      '$dir = $env:BRC_STOP_INSTALL_DIR',
+      '$stopped = @()',
+      'Get-CimInstance Win32_Process -Filter "Name = \'node.exe\'" | ForEach-Object {',
+      '  $c = $_.CommandLine',
+      '  if (-not $c) { return }',
+      '  if ($_.ProcessId -eq $me) { return }',
+      '  $lc = $c.ToLowerInvariant()',
+      '  $hit = $lc.Contains(\'brc-agent\')',
+      '  if (-not $hit -and $dir) { $hit = $lc.Contains($dir.ToLowerInvariant()) }',
+      '  if ($hit) { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $stopped += $_.ProcessId } catch {} }',
+      '}',
+      '($stopped -join \',\')',
+    ].join('\n');
+    try {
+      const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+        env: { ...process.env, BRC_STOP_EXCLUDE_PID: String(exclude), BRC_STOP_INSTALL_DIR: installDir ?? '' },
+        encoding: 'utf8', timeout: 30000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      return output ? output.split(',').map((s) => Number(s)).filter((n) => Number.isInteger(n) && n > 0) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  if (process.platform === 'linux') {
+    try { run('systemctl', ['--user', 'stop', `${NAME}.service`]); } catch { /* not running under systemd */ }
+    let entries: string[] = [];
+    try { entries = readdirSync('/proc'); } catch { return []; }
+    const targets: number[] = [];
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === exclude || pid <= 1) continue;
+      try {
+        const raw = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+        if (!raw) continue;
+        const command = raw.split('\0').filter(Boolean).join(' ');
+        const comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim().toLowerCase();
+        const nodeLike = comm.startsWith('node') || /(?:^|[\\/])node(?:\s|$)/.test(command);
+        if (nodeLike && isAgentCommand(command)) targets.push(pid);
+      } catch { /* process exited or permission denied */ }
+    }
+    return signalAndWait(targets);
+  }
+
+  if (process.platform === 'darwin') {
+    try { run('launchctl', ['stop', `dev.brc.${NAME}`]); } catch { /* not loaded */ }
+    try {
+      const output = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', timeout: 15000 });
+      const targets: number[] = [];
+      for (const line of output.split('\n')) {
+        const m = /^\s*(\d+)\s+(.*)$/.exec(line);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        if (pid === exclude || pid <= 1) continue;
+        const command = m[2];
+        if (/(?:^|[\\/])node(?:\s|$)/.test(command) && isAgentCommand(command)) targets.push(pid);
+      }
+      return signalAndWait(targets);
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function signalAndWait(pids: number[]): number[] {
+  const stopped: number[] = [];
+  for (const pid of pids) {
+    if (pid <= 1 || pid === process.pid) continue;
+    try { process.kill(pid, 'SIGTERM'); stopped.push(pid); } catch { /* already exited */ }
+  }
+  if (!stopped.length) return stopped;
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const sleep = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && stopped.some(alive)) Atomics.wait(sleep, 0, 0, 50);
+  for (const pid of stopped) {
+    if (!alive(pid)) continue;
+    try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+  }
+  return stopped;
 }

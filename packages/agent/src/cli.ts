@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * BRC agent CLI.
+ *   brc-agent --install | --status | --update | --uninstall   (설치·상태 확인·업데이트·삭제)
  *   brc-agent --relay https://rdp.example.com [--name "My PC"] [--no-browser] [--debug]
  *   brc-agent                          interactive: first run asks for the relay URL; a saved connection auto-connects after 4 s (Enter = now, M = settings)
  *   brc-agent --setup                  open the connection settings menu
@@ -62,6 +63,13 @@ const log = (level: 'info' | 'warn' | 'error' | 'debug', msg: string) => activit
 if (flag('help')) {
   console.log([
     'brc-agent [options]',
+    '핵심 명령:',
+    '  --install             설치 (릴레이 주소 입력 → 브라우저 기기 승인 → 로그인 시 자동 시작)',
+    '  --status              설치 버전·설치 위치·릴레이 연결·자동 시작 상태 확인',
+    '  --update [--from-archive <path>]   새 버전으로 업데이트 (연결 정보·설정 유지)',
+    '  --uninstall [--purge] [--yes] [--force]   이 컴퓨터에서 삭제 (--purge: 연결 정보·설정까지 삭제)',
+    '',
+    '고급 옵션:',
     '  --version             print version and exit without connecting',
     '  (no options)           first run asks for the relay URL; a saved connection auto-connects after 4 s (Enter = now, M = settings)',
     '  --relay <base-url>     scripted pairing (no menu); --name <name>, --no-browser',
@@ -77,6 +85,11 @@ if (flag('help')) {
     'Diagnostics are live-only: no tool history or activity log is written to disk.',
   ].join('\n'));
   process.exit(0);
+}
+
+if (flag('install') || flag('status') || flag('update') || flag('uninstall')) {
+  const { runLifecycleCli } = await import('./lifecycle.js');
+  process.exit(await runLifecycleCli(process.argv.slice(2)));
 }
 
 if (flag('logout') || flag('forget-relay')) {

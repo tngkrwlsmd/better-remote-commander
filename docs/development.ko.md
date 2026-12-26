@@ -29,4 +29,4 @@ GitHub 빌드는 운영 서버나 기기를 변경하지 않습니다. 운영 �
 
 실제 설정은 서버 내부의 Git 제외 파일로 유지합니다. [운영 안내 및 설정 예제](../deploy/ORACLE-OPERATIONS.md)를 참고하세요. 현재 소스의 민감정보 검사는 `python3 scripts/check-public-tree.py`로 실행합니다. 공개 이전의 Git 이력에 남은 정보는 현재 파일 삭제만으로 지워지지 않습니다. 인증정보 유출이 의심되면 폐기·교체하고 이력 정리는 별도 승인 후 수행합니다.
 
-에이전트 실행 패키지에는 Node.js 24 런타임과 라이선스가 포함됩니다. 패키지 실행 스크립트는 내장 런타임을 사용하며 `--version`으로 연결 없이 버전을 확인할 수 있습니다. 정식 설치·자동 업데이트 프로그램은 별도 개발 대상입니다.
+에이전트 실행 패키지에는 Node.js 24 런타임과 라이선스가 포함됩니다. 패키지 실행 스크립트는 내장 런타임을 사용하며 `--version`으로 연결 없이 버전을 확인할 수 있습니다. 일반 사용자용 설치·상태 확인·업데이트·삭제는 `packages/agent/src/lifecycle.ts` 공통 모듈과 루트 `install.ps1`·`install.sh`, 패키지의 `install.cmd`/`update.cmd`/`uninstall.cmd`(Linux/macOS는 `.sh`)로 제공합니다. `--update`의 자동 다운로드는 GitHub Releases `latest`의 `brc-agent-<OS>-x64.tar.gz`와 `SHA256SUMS.txt`를 사용하므로, 공개 릴리스가 게시되기 전에는 `--from-archive <경로>`로 받은 압축파일을 지정해 업데이트합니다.
