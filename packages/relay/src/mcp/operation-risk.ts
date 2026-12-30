@@ -1,9 +1,10 @@
 /** Observation only: never authorizes, denies, executes or modifies a request. */
 import type { DatabaseSync } from 'node:sqlite';
-export const POLICY_VERSION = 2;
+import { GUI_LIMITS, guiRunLimitsValid, scanGuiSensitivity } from 'brc-shared';
+export const POLICY_VERSION = 3;
 export const MAX_EVENTS = 10000;
 const DAY = 86400000;
-const known = new Set(['project_context','search','read_files','edit_files','git','run_command','jobs','checks','worktrees','list_plugin_tools','call_plugin_tool']);
+const known = new Set(['project_context','search','read_files','edit_files','git','run_command','jobs','checks','worktrees','gui_observe','gui_act','gui_run','list_plugin_tools','call_plugin_tool']);
 type Args = Record<string,unknown>;
 type Finding = {level:number; reasons:string[]; tool:string};
 const obj = (v:unknown): Args => v !== null && typeof v==='object' && !Array.isArray(v) ? v as Args : {};
@@ -55,6 +56,24 @@ export function assess(tool:string,args:Args): Finding {
           else mark(3,'analysis_incomplete');
         }
       }
+    } else if(name==='gui_observe'){
+      // Screen observation is read-only.
+      mark(1,'gui_observe');
+    } else if(name==='gui_act'){
+      // Input control over the desktop. Sensitive shortcuts, system windows, password-like
+      // input and destructive commands are raised to the sensitive tier.
+      mark(2,'gui_input_control');
+      const f=scanGuiSensitivity(a);
+      if(f.sensitive){mark(4,'gui_sensitive_action');for(const r of f.reasons)reasons.add(r);}
+    } else if(name==='gui_run'){
+      // Autonomous observe/plan/act loop. Limits are mandatory and the loop is raised when
+      // it is long or touches sensitive actions.
+      mark(3,'gui_autonomous_loop');
+      if(!guiRunLimitsValid(a))mark(4,'gui_limits_missing');
+      const f=scanGuiSensitivity(a);
+      if(f.sensitive){mark(4,'gui_sensitive_action');for(const r of f.reasons)reasons.add(r);}
+      if(guiRunLimitsValid(a)&&(Number(a.maxSteps)>20||Number(a.timeoutMs)>120000))mark(4,'gui_long_run');
+      if(Array.isArray(a.actions)&&a.actions.length>GUI_LIMITS.maxActionsPerCall)mark(3,'analysis_incomplete');
     } else {
       const write=(name==='edit_files'&&a.dryRun===false)||(name==='worktrees'&&a.action==='create')||(name==='checks'&&a.action==='run')||name==='call_plugin_tool';
       if(write)mark(name==='call_plugin_tool'||name==='checks'?3:2,'indirect_change');

@@ -34,6 +34,10 @@ export function failure(err: unknown, callId?: string): ToolResult {
     VERIFICATION_CHANGED:'Source changed during checks; stop parallel mutations and re-run validation when the tree is stable.',
     PARSER_BUSY:'Reduce parser concurrency or the batch size and retry after in-flight parses finish.',
     UNSUPPORTED_ON_TERMUX:'Choose a tool advertised by this Android agent; for desktop-native work switch to a desktop BRC Agent.',
+    GUI_DISABLED:'GUI control is off by default. Ask the owner to enable guiEnabled in the agent config before using GUI tools.',
+    GUI_STALE_STATE:'The screen changed before acting. Call gui_observe again and plan from the new frameId; nothing in this batch was executed.',
+    GUI_CONFIRMATION_REQUIRED:'Sensitive GUI actions need explicit owner confirmation (guiControl.allowSensitive). Do not work around the rejection.',
+    GUI_UNSUPPORTED:'This device cannot observe or control a screen with the current driver. Report the capability details to the user.',
   };
   const next=guidance[code];
   return { isError: true, content: [{ type: 'text', text: `${code}: ${error.message}${next?'\\nNEXT ACTION: '+next:''}` }],

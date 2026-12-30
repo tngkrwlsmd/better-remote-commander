@@ -9,6 +9,7 @@ import { CORE_AGENT_TOOL_NAMES, REMOTE_PLUGIN_TOOL_NAMES, isRemotePluginTool } f
 import type { DeviceHub } from '../device-hub.js';
 import type { SqliteStore } from '../store/sqlite.js';
 import { invokeTool, listUserDevices, type InvokeContext } from './invoke.js';
+import { checkGuiInvocation } from './gui-access.js';
 import type { McpTrafficEstimator } from '../features/mcp-estimates.js';
 
 export type McpContext = InvokeContext;
@@ -27,7 +28,8 @@ export function withDeviceId(schema: unknown): Record<string, unknown> {
 }
 
 const AGENT_TOOL_NAMES = new Set<string>([...CORE_AGENT_TOOL_NAMES, ...REMOTE_PLUGIN_TOOL_NAMES]);
-const READ_ONLY_TOOLS = new Set(['list_devices', 'project_context', 'read_files']);
+// gui_observe is read-only and available to `read` connections; gui_act / gui_run need `full`.
+const READ_ONLY_TOOLS = new Set(['list_devices', 'project_context', 'read_files', 'gui_observe']);
 const READ_ONLY_ACTIONS = new Map<string, readonly string[]>([
   ['search', ['text', 'files', 'symbols']],
   ['git', ['status', 'diff', 'log']],
@@ -100,6 +102,11 @@ export function createMcpServer(
     }
     if (name === 'list_devices') {
       return { content: [{ type: 'text', text: JSON.stringify({ devices: listUserDevices(hub, store, ctx.userId).filter(d => features.allowedDeviceIds == null || features.allowedDeviceIds.includes(d.deviceId)) }, null, 2) }] };
+    }
+    const guiCheck = checkGuiInvocation(name, access, args);
+    if (!guiCheck.ok) {
+      store.audit({ ts: Date.now(), user_id: ctx.userId, device_id: null, client: ctx.clientId, tool: name, args_hash: null, ok: 0, ms: 0, error: guiCheck.code });
+      return { content: [{ type: 'text', text: `${guiCheck.code}: ${guiCheck.message}` }], isError: true };
     }
     const scopedArgs = { ...(args ?? {}) };
     if (features.allowedDeviceIds != null) {

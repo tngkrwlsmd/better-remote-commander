@@ -38,7 +38,12 @@ export const CONFIG_FIELD_DEFINITIONS = {
     description: 'Maximum number of lines that can be written in one edit operation. This helps prevent accidental oversized writes and keeps file changes predictable.',
     valueType: 'number',
   },
-} as const satisfies Record<string, ConfigFieldDefinition>;
+  guiEnabled: {
+    label: 'GUI Control',
+    description: 'Allow the GUI tools (gui_observe / gui_act / gui_run) to see the screen and control mouse and keyboard on this device. Off by default; observe, input control, autonomous run and sensitive actions have separate switches under guiControl.',
+    valueType: 'boolean',
+  },
+} as const satisfies Record<string, ConfigFieldDefinition>; 
 
 export type ConfigFieldKey = keyof typeof CONFIG_FIELD_DEFINITIONS;
 

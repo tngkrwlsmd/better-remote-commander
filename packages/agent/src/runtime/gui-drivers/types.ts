@@ -1,0 +1,116 @@
+/**
+ * GUI driver contract: one interface over OS-specific screen capture and input injection.
+ *
+ * Drivers live under runtime/gui-drivers/ and are independent of plugins/defaults.ts (which
+ * only defines installable MCP plugins). The current implementation is the compatibility
+ * driver wrapping the computer-use-mcp plugin; native drivers (Windows UI Automation +
+ * Desktop Duplication + SendInput, macOS AX + ScreenCaptureKit + CGEvent, Linux AT-SPI +
+ * XDG RemoteDesktop Portal/EIS on Wayland) implement the same contract.
+ */
+import type { GuiAction } from '../gui-actions.js';
+
+export type GuiDriverStatus = 'ready' | 'needs-user' | 'unsupported';
+export type GuiPermissionState = 'granted' | 'needed' | 'unknown';
+export type GuiObservationMode = 'tree' | 'image' | 'hybrid';
+export type GuiImageDelivery = 'full' | 'roi' | 'diff';
+
+export interface GuiCapabilities {
+  /** Driver id, e.g. 'computer-use-mcp', 'windows-uia', 'macos-ax', 'linux-atspi'. */
+  driver: string;
+  platform: string;
+  status: GuiDriverStatus;
+  /** A graphical display is available (false on headless Linux without DISPLAY/WAYLAND_DISPLAY). */
+  display: boolean;
+  /** Accessibility/UI tree observation is supported by this driver. */
+  tree: boolean;
+  /** Screen capture is supported. */
+  image: boolean;
+  /** Mouse/keyboard input is supported. */
+  input: boolean;
+  permissions: GuiPermissionState;
+  reason?: string;
+  userAction?: string;
+  /** True for a declared native OS driver contract that is not implemented in this build. */
+  contractOnly?: boolean;
+  notes?: string[];
+}
+
+export interface GuiRect { x: number; y: number; width: number; height: number }
+
+export interface GuiTreeNode {
+  id?: string;
+  role?: string;
+  name?: string;
+  value?: string;
+  x?: number; y?: number; width?: number; height?: number;
+  focused?: boolean;
+  enabled?: boolean;
+  children?: GuiTreeNode[];
+}
+
+export interface GuiFrameImage {
+  /** base64 encoded image bytes. */
+  data: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  encodedBytes?: number;
+}
+
+export interface GuiFrameDiff {
+  baseFrameId: string;
+  changed: boolean;
+  dirtyRects?: GuiRect[];
+  changedPixels?: number;
+  treeDelta?: { added: GuiTreeNode[]; removed: GuiTreeNode[]; changed: GuiTreeNode[]; omitted?: number };
+  note?: string;
+}
+
+export interface GuiObserveRequest {
+  mode?: GuiObservationMode;
+  sinceFrameId?: string;
+  includeImage?: boolean;
+  maxElements?: number;
+  imageDelivery?: GuiImageDelivery;
+  roi?: GuiRect;
+}
+
+export interface GuiObservation {
+  frameId: string;
+  screenHash: string;
+  /** Mode actually used (a requested tree mode falls back to image when the driver has no tree). */
+  mode: GuiObservationMode;
+  requestedMode: GuiObservationMode;
+  driver: string;
+  platform: string;
+  windowId?: string;
+  windowTitle?: string;
+  screen?: { width: number; height: number; scale?: number };
+  cursor?: { x: number; y: number };
+  tree?: GuiTreeNode[];
+  treeTruncated?: boolean;
+  image?: GuiFrameImage;
+  imageMeta?: { width?: number; height?: number; encodedBytes?: number; mimeType?: string; omitted?: string; delivery?: GuiImageDelivery };
+  changed?: boolean;
+  sinceFrameId?: string;
+  diff?: GuiFrameDiff;
+  notes?: string[];
+  capturedAt: number;
+}
+
+export interface GuiActionOutcome {
+  index: number;
+  action: GuiAction;
+  ok: boolean;
+  ms: number;
+  error?: string;
+}
+
+export interface GuiBackend {
+  readonly id: string;
+  capabilities(): Promise<GuiCapabilities>;
+  observe(request: GuiObserveRequest): Promise<GuiObservation>;
+  execute(actions: GuiAction[]): Promise<GuiActionOutcome[]>;
+  /** Release every held key/mouse button. Called on cancel, error, timeout and emergency stop. */
+  releaseAllInputs(): Promise<void>;
+}

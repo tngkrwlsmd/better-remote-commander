@@ -17,6 +17,7 @@ import { WorkspaceBatchSchema, workspaceBatch } from './workspace-batch.js';
 import { buildWorktreeToolDefinition, handleWorktrees } from './worktrees.js';
 import { DirectCommandSchema, handleDirectCommand } from './direct-command.js';
 import { commandSessionSchema, handleCommandSession } from './command-session.js';
+import { GuiActArgsSchema, GuiObserveArgsSchema, handleGuiAct, handleGuiObserve } from './gui-tools.js';
 
 const PathSchema = z.object({ path: z.string().min(1) });
 const ContextSchema = PathSchema.extend({
@@ -135,4 +136,6 @@ export const codingTools: readonly Entry[] = [
     return result(output, 'passed' in output && !output.passed);
   }),
   { definition: buildWorktreeToolDefinition(), handler: raw => handleWorktrees(raw) as Promise<ToolResult> },
+  tool('gui_observe', 'Observe the desktop screen of this device (read-only). Returns frameId, screenHash, screen bounds and effectively used mode; hybrid/tree prefer the accessibility tree and fall back to a compressed screenshot. Pass sinceFrameId to learn whether the screen changed. Enables the stale-state guard (expectedFrameId/expectedWindowId) for gui_act.', GuiObserveArgsSchema, handleGuiObserve, true),
+  tool('gui_act', 'Deterministically execute a batch of GUI input actions (click, double_click, move, drag, scroll, type, key, wait) on this device and return the final screen state. No local VLM is used. Actions are executed in order; stopOnError (default true) stops at the first failure. Pass expectedFrameId/expectedWindowId from gui_observe to reject a stale screen. Sensitive actions (system shortcuts, password-like input, destructive commands) are rejected unless the owner allowed them.', GuiActArgsSchema, handleGuiAct),
 ];
