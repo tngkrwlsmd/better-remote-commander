@@ -1,10 +1,12 @@
 /**
  * GUI direct-control tools (device side).
  *
- *   gui_observe - read-only screen observation (frame id/hash, screen metadata, optional image)
- *   gui_act     - deterministic batch input control (clicks, typing, keys, waits); no local VLM
- *   gui_run     - autonomous observe/plan/act loop (added with the planner hook; requires explicit
- *                 maxSteps and timeoutMs limits)
+ *   gui_observe - read-only screen observation (frame id/hash, screen metadata, compressed frame,
+ *                 cropped ROI or opt-in dirty-rect diff metadata)
+ *   gui_act     - deterministic batch input control (compact strings or structured actions);
+ *                 no local VLM is required
+ *   gui_run     - autonomous observe/plan/act loop (requires explicit maxSteps/timeoutMs and a
+ *                 configured planner; added in the final phase)
  *
  * The Agent enforces its own permission policy (runtime/gui-policy.ts) on top of the Relay's
  * connection-scope check: observe / input control / autonomous run / sensitive actions are
@@ -15,29 +17,40 @@ import { z } from 'zod';
 import type { ContentBlock, ToolResult } from 'brc-shared';
 import { GUI_LIMITS, scanGuiSensitivity } from 'brc-shared';
 import { checkCancelled } from '../context.js';
-import { result } from '../runtime/errors.js';
-import { GuiActionSchema, type GuiAction } from '../runtime/gui-actions.js';
+import { AgentError, result } from '../runtime/errors.js';
+import { GuiActionSchema } from '../runtime/gui-actions.js';
+import { parseGuiActions } from '../runtime/gui-action-parser.js';
 import { loadGuiPolicy, type GuiPolicy } from '../runtime/gui-policy.js';
+import { guiRunner } from '../runtime/gui-runner.js';
 import {
-  guiBackend, type GuiActionOutcome, type GuiBackend, type GuiCapabilities, type GuiFrameImage, type GuiObservation, type GuiObserveRequest,
+  guiBackend, type GuiActionOutcome, type GuiBackend, type GuiCapabilities, type GuiFrameImage, type GuiImageDelivery, type GuiObservation, type GuiObserveRequest, type GuiRect,
 } from '../runtime/gui-drivers/index.js';
+
+const IntCoord = z.number().int().min(0).max(100_000);
+
+export const GuiRegionSchema = z.object({
+  x: IntCoord, y: IntCoord,
+  width: z.number().int().min(1).max(10_000),
+  height: z.number().int().min(1).max(10_000),
+}).strict();
 
 export const GuiObserveArgsSchema = z.object({
   mode: z.enum(['hybrid', 'tree', 'image']).default('hybrid').describe('hybrid/tree prefer the accessibility tree and fall back to an image; image captures a screenshot.'),
-  sinceFrameId: z.string().min(1).max(120).optional().describe('Previous frameId; the result then reports whether the screen changed.'),
+  sinceFrameId: z.string().min(1).max(120).optional().describe('Previous frameId; the result reports whether the screen changed, the changed UI element delta (tree mode) and enables diff delivery.'),
   includeImage: z.boolean().default(true).describe('Include the compressed screenshot (false returns frame metadata only).'),
+  region: GuiRegionSchema.optional().describe('ROI delivery: return only this region of the screen as a compressed image (default delivery for external MCP clients alongside full frames).'),
+  diff: z.boolean().default(false).describe('Dedicated VLM servers only (opt-in on the agent with BRC_GUI_ALLOW_DIFF=1): return the full base frame (sinceFrameId) plus dirty-rect metadata.'),
   maxElements: z.number().int().min(1).max(GUI_LIMITS.maxObservationElements).default(100).describe('Maximum UI-tree elements returned in tree/hybrid mode.'),
 }).strict();
 
 export const GuiActArgsSchema = z.object({
-  actions: z.array(GuiActionSchema).min(1).max(GUI_LIMITS.maxActionsPerCall),
+  actions: z.array(z.union([GuiActionSchema, z.string().min(1).max(2000)])).min(1).max(GUI_LIMITS.maxActionsPerCall)
+    .describe('Actions in order: structured objects or compact strings (C x y, DC x y, T "text", K ctrl+c, S dy, W ms, D x1 y1 x2 y2, ...).'),
   stopOnError: z.boolean().default(true).describe('Stop the batch at the first failed action (default true).'),
   observe: z.boolean().default(true).describe('Capture the final screen state after the batch.'),
   expectedFrameId: z.string().min(1).max(120).optional().describe('Stale-state guard: reject the batch if the current frameId differs (from gui_observe).'),
   expectedWindowId: z.string().min(1).max(200).optional().describe('Stale-state guard: reject the batch if the active window differs (needs a driver that reports windowId).'),
 }).strict();
-
-const text = (value: unknown): string => JSON.stringify(value);
 
 export function guiError(code: string, message: string, extra: Record<string, unknown> = {}): ToolResult {
   const data: Record<string, unknown> = { status: 'error', ...extra, error: { code, message, retryable: false } };
@@ -48,7 +61,7 @@ function messageOf(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 800);
 }
 
-function policyFailure(policy: GuiPolicy, tool: 'observe' | 'act' | 'run'): ToolResult | undefined {
+export function policyFailure(policy: GuiPolicy, tool: 'observe' | 'act' | 'run'): ToolResult | undefined {
   if (!policy.enabled) {
     return guiError('GUI_DISABLED', 'GUI control is disabled on this device. The owner can enable it in the agent config (guiEnabled: true) or with BRC_GUI_ENABLED=1.');
   }
@@ -59,7 +72,7 @@ function policyFailure(policy: GuiPolicy, tool: 'observe' | 'act' | 'run'): Tool
 }
 
 type Ready = { backend: GuiBackend; capabilities: GuiCapabilities };
-async function requireBackend(): Promise<Ready | { failure: ToolResult }> {
+export async function requireGuiBackend(): Promise<Ready | { failure: ToolResult }> {
   const backend = guiBackend();
   let capabilities: GuiCapabilities;
   try { capabilities = await backend.capabilities(); }
@@ -79,16 +92,16 @@ export function publicObservation(observation: GuiObservation): Record<string, u
   return rest;
 }
 
-export function observationResult(observation: GuiObservation, extra: Record<string, unknown> = {}): ToolResult {
+export function observationResult(observation: GuiObservation, extra: Record<string, unknown> = {}, isError = false): ToolResult {
   const image: GuiFrameImage | undefined = observation.image;
   const summary: Record<string, unknown> = {
     ...extra,
     observation: publicObservation(observation),
     ...(image ? { image: { included: true, mimeType: image.mimeType, width: image.width, height: image.height, encodedBytes: image.encodedBytes } } : {}),
   };
-  const content: ContentBlock[] = [{ type: 'text', text: text(summary) }];
+  const content: ContentBlock[] = [{ type: 'text', text: JSON.stringify(summary) }];
   if (image?.data) content.push({ type: 'image', data: image.data, mimeType: image.mimeType });
-  return { content, structuredContent: summary };
+  return { content, ...(isError ? { isError: true } : {}), structuredContent: summary };
 }
 
 /** Compare the freshly observed state with the caller's expected state before any input is sent. */
@@ -124,18 +137,30 @@ export async function handleGuiObserve(raw: unknown): Promise<ToolResult> {
   const policy = await loadGuiPolicy();
   const denied = policyFailure(policy, 'observe');
   if (denied) return denied;
-  const ready = await requireBackend();
+  if (args.diff && args.region) throw new AgentError('INVALID_ARGUMENT', 'Choose either diff frames or a region (ROI), not both.');
+  if (!args.includeImage && (args.diff || args.region)) throw new AgentError('INVALID_ARGUMENT', 'ROI and diff deliveries need includeImage=true.');
+  if (args.diff) {
+    if (process.env.BRC_GUI_ALLOW_DIFF !== '1') {
+      return guiError('GUI_DIFF_NOT_ENABLED', 'Differential frames (full base frame + dirty rects) are opt-in for dedicated VLM servers: set BRC_GUI_ALLOW_DIFF=1 on the agent. External MCP clients should use the default full frame or a region (ROI).');
+    }
+    if (!args.sinceFrameId) throw new AgentError('INVALID_ARGUMENT', 'diff delivery requires sinceFrameId from a previous observation.');
+  }
+  const ready = await requireGuiBackend();
   if ('failure' in ready) return ready.failure;
   checkCancelled();
+  const delivery: GuiImageDelivery = args.diff ? 'diff' : args.region ? 'roi' : 'full';
   const request: GuiObserveRequest = {
     mode: args.mode, includeImage: args.includeImage, maxElements: args.maxElements,
     ...(args.sinceFrameId ? { sinceFrameId: args.sinceFrameId } : {}),
+    ...(delivery !== 'full' ? { imageDelivery: delivery } : {}),
+    ...(args.region ? { roi: args.region as GuiRect } : {}),
   };
   try {
-    const observation = await ready.backend.observe(request);
+    const observation = await guiRunner(ready.backend).observe(request);
     return observationResult(observation, { status: 'ok', driver: ready.capabilities.driver });
   } catch (error) {
     checkCancelled();
+    if (error instanceof AgentError) throw error;
     return guiError('GUI_CAPTURE_FAILED', `Screen observation failed: ${messageOf(error)}`, { driver: ready.capabilities.driver });
   }
 }
@@ -145,50 +170,47 @@ export async function handleGuiAct(raw: unknown): Promise<ToolResult> {
   const policy = await loadGuiPolicy();
   const denied = policyFailure(policy, 'act');
   if (denied) return denied;
-  const finding = scanGuiSensitivity({ actions: args.actions });
+  const actions = parseGuiActions(args.actions);
+  const finding = scanGuiSensitivity({ actions });
   if (finding.sensitive && !policy.allowSensitive) {
     return guiError('GUI_CONFIRMATION_REQUIRED', `Sensitive GUI action rejected (${finding.reasons.join(', ')}). Ask the owner to confirm, then enable guiControl.allowSensitive (or BRC_GUI_ALLOW_SENSITIVE=1) on the agent.`, { reasons: finding.reasons });
   }
-  const ready = await requireBackend();
+  const ready = await requireGuiBackend();
   if ('failure' in ready) return ready.failure;
-  const backend = ready.backend;
+  const runner = guiRunner(ready.backend);
 
   // Pre-action screen state validation: capture the current state and compare before acting.
   let baseline: GuiObservation | undefined;
   if (args.expectedFrameId || args.expectedWindowId) {
-    try { baseline = await backend.observe({ mode: 'image', includeImage: false }); }
-    catch (error) { return guiError('GUI_CAPTURE_FAILED', `Screen state could not be verified before acting: ${messageOf(error)}`); }
+    try { baseline = await runner.observe({ mode: 'image', includeImage: false }); }
+    catch (error) {
+      if (error instanceof AgentError) throw error;
+      return guiError('GUI_CAPTURE_FAILED', `Screen state could not be verified before acting: ${messageOf(error)}`);
+    }
     const stale = staleStateError(baseline, args);
     if (stale) return stale;
   }
 
-  const executed: GuiActionOutcome[] = [];
-  let stoppedEarly = false;
-  try {
-    for (let index = 0; index < args.actions.length; index++) {
-      checkCancelled();
-      const action = args.actions[index];
-      const outcomes = await backend.execute([action]);
-      const outcome = outcomes[0] ?? { index, action, ok: false, ms: 0, error: 'The driver returned no outcome.' };
-      executed.push({ ...outcome, index });
-      if (!outcome.ok && args.stopOnError) { stoppedEarly = index < args.actions.length - 1; break; }
-    }
-  } catch (error) {
-    await backend.releaseAllInputs().catch(() => { /* best effort before propagating cancellation */ });
-    throw error;
+  const report = await runner.execute(actions, { stopOnError: args.stopOnError });
+  const executed = report.outcomes;
+  const failed = executed.some((item) => !item.ok);
+  const baseExtra: Record<string, unknown> = {
+    executed, executedCount: executed.length, stoppedEarly: report.stoppedEarly,
+    ...(report.escalation ? { escalation: report.escalation } : {}),
+  };
+  if (report.escalation) {
+    return guiError('GUI_REPEAT_LOOP', report.escalation.message, { ...baseExtra, status: 'escalated' });
   }
   if (!args.observe) {
-    return result({ status: 'ok', executed, executedCount: executed.length, stoppedEarly }, stoppedEarly || executed.some((item) => !item.ok));
+    return result({ status: failed ? 'partial' : 'ok', ...baseExtra }, failed || report.stoppedEarly);
   }
   try {
-    const observation = await backend.observe({ mode: 'image', includeImage: true, ...(baseline ? { sinceFrameId: baseline.frameId } : {}) });
-    return observationResult(observation, { status: 'ok', executed, executedCount: executed.length, stoppedEarly });
+    const observation = await runner.observe({ mode: 'image', includeImage: true, ...(baseline ? { sinceFrameId: baseline.frameId } : {}) });
+    return observationResult(observation, { status: failed ? 'partial' : 'ok', ...baseExtra }, failed);
   } catch (error) {
-    return guiError('GUI_CAPTURE_FAILED', `Actions ran but the final screen state could not be observed: ${messageOf(error)}`, { executed, executedCount: executed.length, stoppedEarly });
+    if (error instanceof AgentError && (error.code === 'GUI_EMERGENCY_STOP' || error.code === 'CANCELLED')) throw error;
+    return guiError('GUI_CAPTURE_FAILED', `Actions ran but the final screen state could not be observed: ${messageOf(error)}`, baseExtra);
   }
 }
 
-/** Wrap an action list for structured logging without leaking text of sensitive actions. */
-export function describeGuiAction(action: GuiAction): string {
-  return action.type === 'type' || action.type === 'key' ? `${action.type}(...)` : action.type;
-}
+export type { GuiActionOutcome };

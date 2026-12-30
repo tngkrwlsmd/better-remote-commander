@@ -90,7 +90,7 @@ export interface GuiObservation {
   tree?: GuiTreeNode[];
   treeTruncated?: boolean;
   image?: GuiFrameImage;
-  imageMeta?: { width?: number; height?: number; encodedBytes?: number; mimeType?: string; omitted?: string; delivery?: GuiImageDelivery };
+  imageMeta?: { width?: number; height?: number; encodedBytes?: number; mimeType?: string; omitted?: string; delivery?: GuiImageDelivery; region?: GuiRect };
   changed?: boolean;
   sinceFrameId?: string;
   diff?: GuiFrameDiff;

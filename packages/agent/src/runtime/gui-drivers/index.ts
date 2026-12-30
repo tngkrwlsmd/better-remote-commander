@@ -3,11 +3,15 @@
  * tests (or a future native driver plugin) replace it without touching tool code.
  */
 import { ComputerUseDriver } from './computer-use-driver.js';
+import { resetGuiRunner } from '../gui-runner.js';
 import type { GuiBackend } from './types.js';
 
 export * from './types.js';
 export { ComputerUseDriver, COMPUTER_USE_DRIVER_ID, normalizeKeyCombo } from './computer-use-driver.js';
-export { fitFrameToBudget, frameBudgetBytes, base64Bytes, GUI_FRAME_BUDGET_BYTES } from './gui-image.js';
+export {
+  fitFrameToBudget, frameBudgetBytes, base64Bytes, GUI_FRAME_BUDGET_BYTES,
+  cropRoiFrame, computeDirtyRects, validateRoi,
+} from './gui-image.js';
 
 let current: GuiBackend | undefined;
 let resolved = false;
@@ -26,6 +30,7 @@ export function guiBackend(): GuiBackend {
 export function setGuiBackend(backend: GuiBackend | null): void {
   current = backend ?? undefined;
   resolved = backend !== null;
+  resetGuiRunner();
 }
 
 export function hasResolvedGuiBackend(): boolean {
