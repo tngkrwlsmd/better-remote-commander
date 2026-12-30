@@ -59,6 +59,12 @@ test('auth pages keep fields and escape hostile values', () => {
   const verify = deviceVerifyPage('ABCD-1234', 'Expired');
   assert.match(verify, /action="\/device\/verify"/);
   assert.match(verify, /name="user_code" value="ABCD-1234"/);
+  const verifyAgent = deviceVerifyPage('ABCD-1234', undefined, true, 'https://relay.example');
+  assert.match(verifyAgent, /--relay https:\/\/relay\.example --name &quot;Windows-PC&quot;/);
+  assert.match(verifyAgent, /--relay https:\/\/relay\.example --name &quot;Linux-PC&quot;/);
+  const verifyAgentNoUrl = deviceVerifyPage('ABCD-1234', undefined, true);
+  assert.ok(!/duckdns|mai-rdc/i.test(verifyAgentNoUrl));
+  assert.doesNotMatch(verifyAgentNoUrl, /--relay\s+--name/);
   const approve = deviceApprovePage('ABCD-1234', XSS);
   assert.match(approve, /action="\/device\/approve"/);
   assert.match(approve, /name="user_code" value="ABCD-1234"/);

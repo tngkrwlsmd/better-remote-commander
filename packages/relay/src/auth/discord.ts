@@ -6,9 +6,21 @@ export const groups=[
 type Group=typeof groups[number][0];
 const names:Record<string,Group>={login_failed:'login',mcp_auth_failed:'mcp',agent_auth_failed:'agent',mfa_login_failed:'mfa',mfa_change_failed:'mfa',mfa_setup_code_failed:'mfa',security_origin_rejected:'origin',login_cross_site_rejected:'origin',consent_csrf_rejected:'origin',mfa_enabled:'changes',mfa_disabled:'changes',mfa_recovery_regenerated:'changes',access_policy_changed:'changes',device_pairing_approved:'pair'};
 type Row={sealed:string;enabled:number;selected:string;last_status:string;last_at:number};
+export type DiscordLog=(level:string,message:string)=>void;
+export type DiscordOptions={publicUrl?:string;log?:DiscordLog};
 export function discordUrl(raw:string):string{
  if(raw.length>512||!/^https:\/\/discord\.com\/api\/(?:v10\/)?webhooks\/[0-9]{17,22}\/[A-Za-z0-9_-]{30,200}$/.test(raw.trim()))throw Error('invalid Discord URL');
  return raw.trim();
+}
+// Derive the security console link from the relay's configured public URL instead of a fixed host.
+export function securityConsoleUrl(publicUrl:string|undefined):string|undefined{
+ const raw=(publicUrl??'').trim();if(!raw)return undefined;
+ try{
+  const base=new URL(raw);
+  if(base.protocol!=='https:'&&base.protocol!=='http:')return undefined;
+  if(['localhost','127.0.0.1','[::1]'].includes(base.hostname))return undefined;
+  return new URL('/auth/security',base).toString();
+ }catch{return undefined;}
 }
 export class DiscordAlerts{
  private key:Buffer;
@@ -18,8 +30,12 @@ export class DiscordAlerts{
  private retryAt=0;
  private last=new Map<Group,number>();
  private hits=new Map<Group,number[]>();
- constructor(private db:DatabaseSync,secret:string,private send:typeof fetch=fetch){
+ private log:DiscordLog;
+ private publicUrl?:string;
+ constructor(private db:DatabaseSync,secret:string,private send:typeof fetch=fetch,options:DiscordOptions={}){
   this.key=createHash('sha256').update('brc:discord:v1\0').update(secret).digest();
+  this.log=options.log??(()=>{});
+  this.publicUrl=options.publicUrl;
   db.exec("CREATE TABLE IF NOT EXISTS security_discord (id INTEGER PRIMARY KEY CHECK(id=1), sealed TEXT NOT NULL, enabled INTEGER NOT NULL, selected TEXT NOT NULL, last_status TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL DEFAULT 0)");
  }
  private row():Row|undefined{return this.db.prepare('SELECT sealed,enabled,selected,last_status,last_at FROM security_discord WHERE id=1').get() as Row|undefined;}
@@ -54,12 +70,27 @@ export class DiscordAlerts{
   try{
    const url=new URL(this.open(r.sealed));url.searchParams.set('wait','true');
    const time=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Seoul',dateStyle:'short',timeStyle:'medium'}).format(Date.now());
-   const response=await this.send(url,{method:'POST',redirect:'error',signal:controller.signal,headers:{'content-type':'application/json'},body:JSON.stringify({allowed_mentions:{parse:[]},embeds:[{title:'BRC · '+title,description,color,fields:[{name:'발생 시각 (KST)',value:time},{name:'보안 관리',value:'https://mai-rdc.duckdns.org/auth/security'}]}]})});
-   if(response.status===429){const seconds=Number(response.headers.get('retry-after'));this.retryAt=Date.now()+Math.max(1000,Math.min(3600000,Number.isFinite(seconds)&&seconds>0?seconds*1000:60000));status='limited';}
-   else status=response.ok?'success':'failed';
+   const fields=[{name:'발생 시각 (KST)',value:time}];
+   const consoleUrl=securityConsoleUrl(this.publicUrl);
+   if(consoleUrl)fields.push({name:'보안 관리',value:consoleUrl});
+   const response=await this.send(url,{method:'POST',redirect:'error',signal:controller.signal,headers:{'content-type':'application/json'},body:JSON.stringify({allowed_mentions:{parse:[]},embeds:[{title:'BRC · '+title,description,color,fields}]})});
+   if(response.status===429){
+    const seconds=Number(response.headers.get('retry-after'));
+    const delay=Math.max(1000,Math.min(3600000,Number.isFinite(seconds)&&seconds>0?seconds*1000:60000));
+    this.retryAt=Date.now()+delay;status='limited';
+    this.log('warn','discord alert rate limited: status=429 retry_after_s='+Math.round(delay/1000));
+   }else{
+    status=response.ok?'success':'failed';
+    if(!response.ok)this.log('warn','discord alert failed: status='+response.status);
+   }
    await response.body?.cancel();
    return status==='success';
-  }catch{return false;}finally{
+  }catch(err){
+   const name=err instanceof Error?err.name:'unexpected';
+   const code=err instanceof Error?(err as {cause?:{code?:unknown}}).cause?.code:undefined;
+   this.log('warn','discord alert failed: error='+name+(typeof code==='string'&&/^[A-Z0-9_]{1,32}$/.test(code)?' code='+code:''));
+   return false;
+  }finally{
    clearTimeout(timer);this.busy=false;this.controller=null;
    if(!this.stopped)try{this.db.prepare('UPDATE security_discord SET last_status=?,last_at=? WHERE id=1').run(status,Date.now());}catch{}
   }
