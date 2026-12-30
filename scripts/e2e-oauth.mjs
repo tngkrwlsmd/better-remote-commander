@@ -67,7 +67,8 @@ step('mcp initialize', init.status === 200 && init.body?.result?.serverInfo?.nam
 const expectedTools = ['list_devices', 'project_context', 'search', 'read_files', 'edit_files', 'git', 'run_command', 'jobs', 'checks', 'worktrees'];
 const first = await rpc('tools/list', {}, 10);
 const firstNames = (first.body?.result?.tools ?? []).map((t) => t.name);
-step('first connection gets the ten public tools', JSON.stringify(firstNames.sort()) === JSON.stringify([...expectedTools].sort()), firstNames.join(', '));
+const expectedReadTools = ['checks', 'git', 'list_devices', 'project_context', 'read_files', 'search', 'worktrees'];
+step('first connection lists only read-only tools', JSON.stringify(firstNames.sort()) === JSON.stringify(expectedReadTools), firstNames.join(', '));
 const firstList = await rpc('tools/call', {name:'list_devices',arguments:{}}, 11);
 const firstDevices = JSON.parse(firstList.body?.result?.content?.[0]?.text ?? '{}').devices ?? [];
 step('owned device visible on first connection', firstDevices.some((d) => d.online), JSON.stringify(firstDevices.map((d) => `${d.name}:${d.online ? 'online' : 'offline'}`)));
