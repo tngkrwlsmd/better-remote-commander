@@ -16,17 +16,27 @@
 import { z } from 'zod';
 import type { ContentBlock, ToolResult } from 'brc-shared';
 import { GUI_LIMITS, scanGuiSensitivity } from 'brc-shared';
-import { checkCancelled } from '../context.js';
+import { checkCancelled, getCallContext } from '../context.js';
 import { AgentError, result } from '../runtime/errors.js';
 import { GuiActionSchema } from '../runtime/gui-actions.js';
 import { parseGuiActions } from '../runtime/gui-action-parser.js';
 import { loadGuiPolicy, type GuiPolicy } from '../runtime/gui-policy.js';
 import { guiRunner } from '../runtime/gui-runner.js';
+import { guiPlanner } from '../runtime/gui-planner.js';
+import { runGuiLoop } from '../runtime/gui-loop.js';
 import {
   guiBackend, type GuiActionOutcome, type GuiBackend, type GuiCapabilities, type GuiFrameImage, type GuiImageDelivery, type GuiObservation, type GuiObserveRequest, type GuiRect,
 } from '../runtime/gui-drivers/index.js';
 
 const IntCoord = z.number().int().min(0).max(100_000);
+
+export const GuiRunArgsSchema = z.object({
+  goal: z.string().min(1).max(2000).describe('What the planner should accomplish on the desktop, e.g. "Open Settings and turn on Dark mode".'),
+  maxSteps: z.number().int().min(1).max(GUI_LIMITS.maxSteps).describe('REQUIRED hard limit on observe/plan/act steps (1-50).'),
+  timeoutMs: z.number().int().min(GUI_LIMITS.minTimeoutMs).max(GUI_LIMITS.maxTimeoutMs).describe('REQUIRED hard time limit in milliseconds (1000-300000).'),
+  observeMode: z.enum(['hybrid', 'tree', 'image']).default('hybrid').describe('Observation mode for each planning round.'),
+  repeatLimit: z.number().int().min(1).max(GUI_LIMITS.maxRepeatLimit).default(GUI_LIMITS.defaultRepeatLimit).describe('Stop and escalate when the same (screen, action) repeats beyond this count (default 3).'),
+}).strict();
 
 export const GuiRegionSchema = z.object({
   x: IntCoord, y: IntCoord,
@@ -211,6 +221,42 @@ export async function handleGuiAct(raw: unknown): Promise<ToolResult> {
     if (error instanceof AgentError && (error.code === 'GUI_EMERGENCY_STOP' || error.code === 'CANCELLED')) throw error;
     return guiError('GUI_CAPTURE_FAILED', `Actions ran but the final screen state could not be observed: ${messageOf(error)}`, baseExtra);
   }
+}
+
+export async function handleGuiRun(raw: unknown): Promise<ToolResult> {
+  const args = GuiRunArgsSchema.parse(raw);
+  const policy = await loadGuiPolicy();
+  const denied = policyFailure(policy, 'run');
+  if (denied) return denied;
+  const goalFinding = scanGuiSensitivity({ goal: args.goal });
+  if (goalFinding.sensitive && !policy.allowSensitive) {
+    return guiError('GUI_CONFIRMATION_REQUIRED', `The gui_run goal mentions a sensitive operation (${goalFinding.reasons.join(', ')}). Ask the owner to confirm, then enable guiControl.allowSensitive (or BRC_GUI_ALLOW_SENSITIVE=1) on the agent.`, { reasons: goalFinding.reasons });
+  }
+  const ready = await requireGuiBackend();
+  if ('failure' in ready) return ready.failure;
+  const planner = guiPlanner(process.env);
+  const context = getCallContext();
+  const timeoutMs = typeof context?.deadline === 'number'
+    ? Math.max(1, Math.min(args.timeoutMs, context.deadline - Date.now()))
+    : args.timeoutMs;
+  const run = await runGuiLoop({
+    backend: ready.backend, planner, goal: args.goal, maxSteps: args.maxSteps, timeoutMs,
+    observeMode: args.observeMode, repeatLimit: args.repeatLimit, allowSensitive: policy.allowSensitive,
+    signal: context?.signal, checkCancelled,
+  });
+  const summary: Record<string, unknown> = {
+    status: run.status, steps: run.steps, maxSteps: args.maxSteps, timeoutMs, planner: planner.name,
+    driver: ready.capabilities.driver, executedActions: run.executedActions, history: run.history,
+    ...(run.reason ? { reason: run.reason } : {}),
+    ...(run.escalationCode ? { escalationCode: run.escalationCode } : {}),
+    ...(run.observation ? { observation: publicObservation(run.observation) } : {}),
+    ...(run.observation?.image ? { image: { included: true, mimeType: run.observation.image.mimeType, width: run.observation.image.width, height: run.observation.image.height, encodedBytes: run.observation.image.encodedBytes } } : {}),
+  };
+  if (run.status === 'cancelled') return guiError('CANCELLED', run.reason ?? 'gui_run was cancelled.', { ...summary, status: 'cancelled' });
+  if (run.status === 'error') return guiError('GUI_RUN_FAILED', run.reason ?? 'gui_run failed.', summary);
+  const content: ContentBlock[] = [{ type: 'text', text: JSON.stringify(summary) }];
+  if (run.observation?.image?.data) content.push({ type: 'image', data: run.observation.image.data, mimeType: run.observation.image.mimeType });
+  return { content, structuredContent: summary };
 }
 
 export type { GuiActionOutcome };

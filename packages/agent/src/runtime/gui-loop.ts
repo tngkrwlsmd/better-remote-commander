@@ -1,0 +1,138 @@
+/**
+ * Autonomous GUI run loop: observe -> planner (VLM or stub) -> execute -> repeat.
+ *
+ * This is the separate autonomous execution mode. Deterministic gui_act never enters here.
+ * Every run is bounded by explicit maxSteps and timeoutMs limits (validated by the Relay and
+ * the Agent), checks cancellation before each step/action, escalates on planner escalation,
+ * repeat loops and rejected sensitive actions, and releases inputs on cancellation/errors.
+ */
+import { scanGuiSensitivity } from 'brc-shared';
+import { parseGuiActions } from './gui-action-parser.js';
+import type { GuiAction } from './gui-actions.js';
+import type { GuiBackend, GuiObservation, GuiObservationMode } from './gui-drivers/types.js';
+import type { GuiPlanHistoryEntry, GuiPlanner } from './gui-planner.js';
+import { GuiRunner } from './gui-runner.js';
+
+export interface GuiRunOptions {
+  goal: string;
+  maxSteps: number;
+  timeoutMs: number;
+  observeMode?: GuiObservationMode;
+  repeatLimit?: number;
+  planner: GuiPlanner;
+  backend: GuiBackend;
+  allowSensitive?: boolean;
+  now?: () => number;
+  signal?: AbortSignal;
+  checkCancelled?: () => void;
+}
+
+export type GuiRunStatus = 'done' | 'escalated' | 'max_steps' | 'timeout' | 'cancelled' | 'error';
+
+export interface GuiRunResult {
+  status: GuiRunStatus;
+  steps: number;
+  reason?: string;
+  escalationCode?: string;
+  history: GuiPlanHistoryEntry[];
+  observation?: GuiObservation;
+  executedActions: number;
+}
+
+export function summarizeGuiAction(action: GuiAction): string {
+  switch (action.type) {
+    case 'click': return `click(${action.x},${action.y},${action.button})`;
+    case 'double_click': return `double_click(${action.x},${action.y})`;
+    case 'move': return `move(${action.x},${action.y})`;
+    case 'drag': return `drag(${action.fromX},${action.fromY}->${action.toX},${action.toY})`;
+    case 'scroll': return `scroll(${action.direction},${action.amount})`;
+    case 'type': return `type(${action.text.length} chars)`;
+    case 'key': return `key(${action.keys})`;
+    case 'wait': return `wait(${action.ms}ms)`;
+  }
+}
+
+function isAbortLike(error: unknown): boolean {
+  const e = error as { name?: string; code?: string } | null;
+  return e?.name === 'AbortError' || e?.name === 'TimeoutError' || e?.code === 'ABORT_ERR' || e?.code === 'CANCELLED' || e?.code === 'GUI_EMERGENCY_STOP';
+}
+
+export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> {
+  const { backend, planner, goal, maxSteps, timeoutMs } = options;
+  const now = options.now ?? Date.now;
+  const deadline = now() + timeoutMs;
+  const check = (): void => {
+    options.checkCancelled?.();
+    if (options.signal?.aborted) options.signal.throwIfAborted();
+  };
+  const runner = new GuiRunner(backend, { repeatLimit: options.repeatLimit, checkCancelled: check, now });
+  const history: GuiPlanHistoryEntry[] = [];
+  const mode: GuiObservationMode = options.observeMode ?? 'hybrid';
+  let lastObservation: GuiObservation | undefined;
+  let lastFrameId: string | undefined;
+  let executedActions = 0;
+
+  const finish = (result: Omit<GuiRunResult, 'history' | 'observation' | 'executedActions'>): GuiRunResult => ({
+    ...result, history, observation: lastObservation, executedActions,
+  });
+
+  try {
+    for (let step = 1; step <= maxSteps; step++) {
+      if (now() > deadline) return finish({ status: 'timeout', steps: step - 1, reason: `gui_run timed out after ${timeoutMs} ms before step ${step}.` });
+      check();
+      const observation = await runner.observe({ mode, includeImage: true, ...(lastFrameId ? { sinceFrameId: lastFrameId } : {}) });
+      lastObservation = observation;
+      lastFrameId = observation.frameId;
+      if (now() > deadline) return finish({ status: 'timeout', steps: step, reason: `gui_run timed out after ${timeoutMs} ms while observing step ${step}.` });
+
+      const plan = await planner.plan({ goal, step, maxSteps, observation, history }, { signal: options.signal });
+      if (now() > deadline) return finish({ status: 'timeout', steps: step, reason: `gui_run timed out after ${timeoutMs} ms while planning step ${step}.` });
+      const plannedActions = Array.isArray(plan.actions) ? plan.actions : [];
+
+      if (plan.escalate) {
+        history.push({ step, actions: [], ok: false, screenHash: observation.screenHash, changed: observation.changed, note: plan.escalationReason ?? plan.note });
+        return finish({ status: 'escalated', steps: step, escalationCode: 'GUI_PLANNER_ESCALATED', reason: plan.escalationReason ?? plan.note ?? 'The GUI planner escalated to the controlling AI.' });
+      }
+      if (plan.done && !plannedActions.length) {
+        history.push({ step, actions: [], ok: true, screenHash: observation.screenHash, changed: observation.changed, note: plan.note });
+        return finish({ status: 'done', steps: step, reason: plan.note });
+      }
+      if (!plannedActions.length) {
+        history.push({ step, actions: [], ok: false, screenHash: observation.screenHash, changed: observation.changed, note: plan.note ?? 'The planner returned no actions.' });
+        return finish({ status: 'escalated', steps: step, escalationCode: 'GUI_PLANNER_EMPTY', reason: 'The GUI planner returned no actions and did not mark the goal done.' });
+      }
+
+      const actions = parseGuiActions(plannedActions);
+      if (!options.allowSensitive) {
+        const finding = scanGuiSensitivity({ actions });
+        if (finding.sensitive) {
+          history.push({ step, actions: actions.map(summarizeGuiAction), ok: false, screenHash: observation.screenHash, changed: observation.changed, error: 'GUI_CONFIRMATION_REQUIRED' });
+          return finish({ status: 'escalated', steps: step, escalationCode: 'GUI_CONFIRMATION_REQUIRED', reason: `The planner proposed a sensitive GUI action (${finding.reasons.join(', ')}) which the agent rejected; owner confirmation is required (guiControl.allowSensitive).` });
+        }
+      }
+
+      const report = await runner.execute(actions, { stopOnError: true });
+      executedActions += report.outcomes.length;
+      const failedOutcome = report.outcomes.find((item) => !item.ok);
+      const stepOk = !report.escalation && report.outcomes.length === actions.length && !failedOutcome;
+      history.push({
+        step, actions: actions.map(summarizeGuiAction), ok: stepOk, screenHash: observation.screenHash, changed: observation.changed,
+        ...(plan.note ? { note: plan.note } : {}),
+        ...(report.escalation ? { error: report.escalation.code } : failedOutcome ? { error: (failedOutcome.error ?? 'GUI_ACTION_FAILED').slice(0, 200) } : {}),
+      });
+      if (report.escalation) {
+        return finish({ status: 'escalated', steps: step, escalationCode: report.escalation.code, reason: report.escalation.reason });
+      }
+      if (plan.done) return finish({ status: 'done', steps: step, reason: plan.note });
+    }
+    return finish({ status: 'max_steps', steps: maxSteps, reason: `gui_run reached the maxSteps limit (${maxSteps}) before the planner reported the goal done.` });
+  } catch (error) {
+    if (isAbortLike(error)) {
+      try { await backend.releaseAllInputs(); } catch { /* best effort */ }
+      return finish({ status: 'cancelled', steps: history.length, reason: 'gui_run was cancelled; held inputs were released.' });
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    const code = (error as { code?: string } | null)?.code;
+    return finish({ status: 'error', steps: history.length, reason: `${code ? code + ': ' : ''}${message.slice(0, 600)}` });
+  }
+}

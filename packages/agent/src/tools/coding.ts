@@ -17,7 +17,7 @@ import { WorkspaceBatchSchema, workspaceBatch } from './workspace-batch.js';
 import { buildWorktreeToolDefinition, handleWorktrees } from './worktrees.js';
 import { DirectCommandSchema, handleDirectCommand } from './direct-command.js';
 import { commandSessionSchema, handleCommandSession } from './command-session.js';
-import { GuiActArgsSchema, GuiObserveArgsSchema, handleGuiAct, handleGuiObserve } from './gui-tools.js';
+import { GuiActArgsSchema, GuiObserveArgsSchema, GuiRunArgsSchema, handleGuiAct, handleGuiObserve, handleGuiRun } from './gui-tools.js';
 
 const PathSchema = z.object({ path: z.string().min(1) });
 const ContextSchema = PathSchema.extend({
@@ -137,5 +137,6 @@ export const codingTools: readonly Entry[] = [
   }),
   { definition: buildWorktreeToolDefinition(), handler: raw => handleWorktrees(raw) as Promise<ToolResult> },
   tool('gui_observe', 'Observe the desktop screen of this device (read-only). Returns frameId, screenHash, screen bounds and effectively used mode; hybrid/tree prefer the accessibility tree and fall back to a compressed screenshot. Pass sinceFrameId to learn whether the screen changed. Enables the stale-state guard (expectedFrameId/expectedWindowId) for gui_act.', GuiObserveArgsSchema, handleGuiObserve, true),
-  tool('gui_act', 'Deterministically execute a batch of GUI input actions (click, double_click, move, drag, scroll, type, key, wait) on this device and return the final screen state. No local VLM is used. Actions are executed in order; stopOnError (default true) stops at the first failure. Pass expectedFrameId/expectedWindowId from gui_observe to reject a stale screen. Sensitive actions (system shortcuts, password-like input, destructive commands) are rejected unless the owner allowed them.', GuiActArgsSchema, handleGuiAct),
+  tool('gui_act', 'Deterministically execute a batch of GUI input actions (compact strings like C 10 20 / T "text" / K enter / S 300 / W 500, or structured objects) on this device and return the final screen state. No local VLM is used. Actions run in order with a repeat-loop guardrail (GUI_REPEAT_LOOP) and screen-bounds checks; stopOnError (default true) stops at the first failure. Pass expectedFrameId/expectedWindowId from gui_observe to reject a stale screen. Sensitive actions (system shortcuts, password-like input, destructive commands) are rejected unless the owner allowed them.', GuiActArgsSchema, handleGuiAct),
+  tool('gui_run', 'Autonomous GUI loop (separate mode from gui_act): observe the screen, ask the configured planner/VLM for the next actions, execute them, and repeat until the goal is done or a limit is hit. REQUIRES explicit maxSteps (1-50) and timeoutMs (1000-300000) limits. Escalates on planner escalation (default stub reports that no planner is configured), repeat loops and rejected sensitive actions. Requires the agent guiControl.run switch. Prefer gui_observe/gui_act when you already know the actions.', GuiRunArgsSchema, handleGuiRun),
 ];

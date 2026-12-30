@@ -80,7 +80,7 @@ test('GUI permissions are off by default and each switch is separate', () => {
 
 test('GUI tools are registered on the agent', () => {
   const names = listTools().map((tool) => tool.name);
-  for (const name of ['gui_observe', 'gui_act']) assert.ok(names.includes(name), name);
+  for (const name of ['gui_observe', 'gui_act', 'gui_run']) assert.ok(names.includes(name), name);
   const observe = listTools().find((tool) => tool.name === 'gui_observe');
   assert.equal(observe.annotations.readOnlyHint, true);
 });
