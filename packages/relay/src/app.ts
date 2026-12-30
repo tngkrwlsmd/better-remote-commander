@@ -355,9 +355,25 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   // Public liveness only; operational details stay behind authenticated interfaces.
 
   /* ---------- device pairing (OAuth device-authorization style) ---------- */
+  // Optional device_id offered by the agent at /device/start; returns null when absent, undefined when malformed.
+  const requestedPairingDeviceId = (value: unknown): string | null | undefined => {
+    if (value === undefined || value === null || value === '') return null;
+    if (typeof value !== 'string' || value.length > 256 || /[\x00-\x1f\x7f-\x9f]/.test(value)) return undefined;
+    return value;
+  };
+  // What approving this pairing code would do for the signed-in user: new device, replacement, or another account's device.
+  const pairingTarget = (userId: string, row: { device_id: string | null }) => {
+    const deviceId = row.device_id ?? '';
+    const existing = deviceId ? store.getDevice(deviceId) : undefined;
+    const state: 'new' | 'replace' | 'foreign' = !existing ? 'new' : existing.user_id === userId ? 'replace' : 'foreign';
+    return { deviceId, existing, state };
+  };
   app.post('/device/start', express.json({ limit: '4kb' }), (req, res) => {
-    const clientName = String((req.body as Record<string, unknown>)?.client_name ?? 'brc-agent').slice(0, 80);
-    const row = store.createDeviceCode(clientName, DEVICE_CODE_TTL_MS);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const clientName = String(body?.client_name ?? 'brc-agent').slice(0, 80);
+    const deviceId = requestedPairingDeviceId(body?.device_id);
+    if (deviceId === undefined) return res.status(400).json({ error: 'invalid_request', error_description: 'invalid device_id' });
+    const row = store.createDeviceCode(clientName, DEVICE_CODE_TTL_MS, deviceId);
     event('device_pairing_started', req.ip ?? '', true);
     res.json({
       device_code: row.device_code, user_code: row.user_code,
@@ -374,11 +390,23 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     if (row.expires_at < Date.now()) { store.deleteDeviceCode(row.device_code); return res.status(400).json({ error: 'expired_token' }); }
     if (row.denied) { store.deleteDeviceCode(row.device_code); return res.status(400).json({ error: 'access_denied' }); }
     if (!row.approved || !row.user_id) return res.status(400).json({ error: 'authorization_pending', interval: DEVICE_POLL_INTERVAL_S });
-    const deviceId = device_id || row.device_id || `dev_${row.user_code.replace('-', '').toLowerCase()}`;
+    const pinnedId = row.device_id ?? '';
+    const suppliedId = typeof device_id === 'string' ? device_id : '';
+    if (pinnedId && suppliedId && suppliedId !== pinnedId) {
+      event('pairing_device_mismatch', req.ip ?? '', false, row.user_id);
+      return res.status(400).json({ error: 'invalid_grant', error_description: 'device_id does not match the approved device' });
+    }
+    const deviceId = pinnedId || suppliedId || `dev_${row.user_code.replace('-', '').toLowerCase()}`;
     if(!store.getUser(row.user_id))return res.status(403).json({error:'access_denied'});
     if(pendingRemoval(store.db,'brc',deviceId))return res.status(409).json({error:'unregister_pending'});
     const existing=store.getDevice(deviceId);
     if(existing && existing.user_id!==row.user_id){event('pairing_owner_mismatch',req.ip??'',false,row.user_id);return res.status(403).json({error:'access_denied'});}
+    if(existing && existing.user_id===row.user_id && !(pinnedId && row.replace_approved)){
+      // Never silently re-key an existing device: replacing it needs explicit approval on the device approval page.
+      event('pairing_replace_required', req.ip ?? '', false, row.user_id);
+      store.deleteDeviceCode(row.device_code);
+      return res.status(409).json({ error: 'replacement_required', error_description: 'This device is already registered. Approve the replacement from the device approval page to re-pair it.' });
+    }
     let token: string;
     try {
       token = store.issueDeviceToken(deviceId, row.user_id, name || row.client_name, platform ?? null);
@@ -439,15 +467,26 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   app.post('/device/verify', requireLogin, requireCsrf, (req, res) => {
     const row = store.getDeviceCodeByUserCode(String(req.body.user_code ?? ''));
     if (!row || row.expires_at < Date.now()) return res.status(404).type('html').send(pages.deviceVerifyPage('', '등록 코드가 없거나 만료되었습니다.',securityAgentAvailable(),cfg.publicUrl));
-    res.type('html').send(pages.deviceApprovePage(row.user_code, row.client_name));
+    const target = pairingTarget(currentUser(req)!, row);
+    res.type('html').send(pages.deviceApprovePage(row.user_code, row.client_name, target));
   });
   app.post('/device/approve', requireLogin, requireCsrf, (req, res) => {
     const userId = currentUser(req)!;
     const row = store.getDeviceCodeByUserCode(String(req.body.user_code ?? ''));
     if (!row || row.expires_at < Date.now() || row.approved || row.denied) return res.status(404).type('html').send(pages.messagePage('코드 확인 실패', '등록 코드가 없거나 만료 또는 사용되었습니다.', false));
     if (req.body.decision !== 'allow') { store.denyDeviceCode(row.device_code); return res.type('html').send(pages.messagePage('거부됨', '기기 등록을 거부했습니다.', false)); }
-    if(!store.approveDeviceCode(row.device_code, userId, row.device_id ?? '')) return res.sendStatus(409);
-    event('device_pairing_approved', req.ip ?? '', true,currentUser(req)!);
+    const target = pairingTarget(userId, row);
+    if (target.state === 'foreign') {
+      event('pairing_owner_mismatch', req.ip ?? '', false, userId);
+      return res.status(403).type('html').send(pages.messagePage('등록 불가', '이 기기 ID는 다른 계정에 이미 등록되어 있어 승인할 수 없습니다.', false));
+    }
+    const replace = target.state === 'replace';
+    if (replace && req.body.replace !== 'yes') {
+      event('pairing_replace_required', req.ip ?? '', false, userId);
+      return res.status(400).type('html').send(pages.messagePage('교체 승인 필요', '이미 등록된 기기입니다. 기존 등록을 교체하시려면 승인 화면에서 교체 확인을 선택한 뒤 다시 승인하세요.', false));
+    }
+    if(!store.approveDeviceCode(row.device_code, userId, target.deviceId, replace)) return res.sendStatus(409);
+    event(replace ? 'device_pairing_replaced' : 'device_pairing_approved', req.ip ?? '', true, userId);
     res.type('html').send(pages.messagePage('기기 등록 승인', `${row.client_name} 기기가 연결할 수 있습니다. 에이전트가 자동으로 등록을 완료합니다.`));
   });
 

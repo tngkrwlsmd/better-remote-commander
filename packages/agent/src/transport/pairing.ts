@@ -77,7 +77,7 @@ export async function pairDevice(opts: PairOptions): Promise<DeviceCredentials> 
   if(hasPendingRemoval())throw Error('Complete pending registration removal before pairing.');
   const base = normalizeRelayUrl(opts.relayUrl), deviceId = opts.deviceId ?? randomUUID();
   opts.signal?.throwIfAborted();
-  const { status, json: start } = await postJson<StartResponse>(`${base}/device/start`, { client_name: opts.name }, opts.signal);
+  const { status, json: start } = await postJson<StartResponse>(`${base}/device/start`, { client_name: opts.name, device_id: deviceId }, opts.signal);
   if (status !== 200 || typeof start.device_code !== 'string' || !start.device_code || typeof start.user_code !== 'string' || !/^[a-zA-Z0-9-]{4,64}$/.test(start.user_code)) throw new Error(`Relay rejected pairing start (${status}).`);
   if (!Number.isFinite(start.expires_in) || start.expires_in <= 0 || start.expires_in > 3600) throw new Error('Relay returned an invalid pairing expiry.');
   // The relay can advertise a different PUBLIC_URL hostname. Opening that

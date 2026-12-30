@@ -42,7 +42,7 @@ export interface DeviceRow { device_id: string; user_id: string; name: string; t
 export class DeviceOwnershipError extends Error {
   constructor() { super('DEVICE_ALREADY_PAIRED'); this.name = 'DeviceOwnershipError'; }
 }
-export interface DeviceCodeRow { device_code: string; user_code: string; client_name: string; user_id: string | null; approved: number; denied: number; device_id: string | null; expires_at: number; created_at: number }
+export interface DeviceCodeRow { device_code: string; user_code: string; client_name: string; user_id: string | null; approved: number; denied: number; device_id: string | null; expires_at: number; created_at: number; replace_approved: number }
 export interface AuditRow { id: number; ts: number; user_id: string | null; device_id: string | null; client: string | null; tool: string; args_hash: string | null; ok: number; ms: number | null; error: string | null }
 
 export interface AuditFilter {
@@ -113,6 +113,8 @@ export class SqliteStore {
     this.ensureColumn('tokens', 'family_id', 'TEXT');
     this.ensureColumn('tokens', 'rotated_at', 'INTEGER');
     this.db.exec('CREATE INDEX IF NOT EXISTS tokens_family ON tokens(family_id)');
+    // Pairing records pin the device id requested at /device/start and whether the user explicitly approved replacing it.
+    this.ensureColumn('device_codes', 'replace_approved', 'INTEGER NOT NULL DEFAULT 0');
     this.db.exec("CREATE TABLE IF NOT EXISTS operator_disabled_devices(device_id TEXT PRIMARY KEY REFERENCES devices(device_id) ON DELETE CASCADE)");
     this.ensureApiKeys();
     this.ensureOAuthGrants();
@@ -305,13 +307,13 @@ export class SqliteStore {
   }
 
   /* ---------- device pairing codes ---------- */
-  createDeviceCode(clientName: string, ttlMs: number): DeviceCodeRow {
+  createDeviceCode(clientName: string, ttlMs: number, deviceId: string | null = null): DeviceCodeRow {
     const row: DeviceCodeRow = {
       device_code: randomToken(32), user_code: SqliteStore.userCode(), client_name: clientName,
-      user_id: null, approved: 0, denied: 0, device_id: null, expires_at: Date.now() + ttlMs, created_at: Date.now(),
+      user_id: null, approved: 0, denied: 0, device_id: deviceId, expires_at: Date.now() + ttlMs, created_at: Date.now(), replace_approved: 0,
     };
-    this.db.prepare('INSERT INTO device_codes VALUES (?,?,?,?,?,?,?,?,?)')
-      .run(row.device_code, row.user_code, row.client_name, row.user_id, row.approved, row.denied, row.device_id, row.expires_at, row.created_at);
+    this.db.prepare('INSERT INTO device_codes (device_code,user_code,client_name,user_id,approved,denied,device_id,expires_at,created_at,replace_approved) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(row.device_code, row.user_code, row.client_name, row.user_id, row.approved, row.denied, row.device_id, row.expires_at, row.created_at, row.replace_approved);
     return row;
   }
   getDeviceCode(deviceCode: string): DeviceCodeRow | undefined {
@@ -320,8 +322,26 @@ export class SqliteStore {
   getDeviceCodeByUserCode(userCode: string): DeviceCodeRow | undefined {
     return this.db.prepare('SELECT * FROM device_codes WHERE user_code = ?').get(userCode.toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^(.{4})(.{4})$/, '$1-$2')) as DeviceCodeRow | undefined;
   }
-  approveDeviceCode(deviceCode: string, userId: string, deviceId: string): boolean {
-    return Number(this.db.prepare('UPDATE device_codes SET approved=1,user_id=?,device_id=? WHERE device_code=? AND approved=0 AND denied=0 AND expires_at>?').run(userId,deviceId,deviceCode,Date.now()).changes)===1;
+  /**
+   * Approve a pairing code for `userId`. The device id pinned on the pairing record (if any) is authoritative:
+   * a mismatching id, a device owned by another account, or replacing an existing same-account device without
+   * explicit replacement approval is rejected.
+   */
+  approveDeviceCode(deviceCode: string, userId: string, deviceId: string, replaceApproved = false): boolean {
+    const row = this.getDeviceCode(deviceCode);
+    if (!row || row.approved || row.denied || row.expires_at <= Date.now()) return false;
+    const pinned = row.device_id ?? '';
+    if (pinned && deviceId && deviceId !== pinned) return false;
+    const target = pinned || deviceId;
+    if (target) {
+      const existing = this.getDevice(target);
+      if (existing) {
+        if (existing.user_id !== userId) return false;
+        if (!replaceApproved) return false;
+      }
+    }
+    return Number(this.db.prepare('UPDATE device_codes SET approved=1,user_id=?,device_id=?,replace_approved=? WHERE device_code=? AND approved=0 AND denied=0 AND expires_at>?')
+      .run(userId, pinned, replaceApproved ? 1 : 0, deviceCode, Date.now()).changes) === 1;
   }
   denyDeviceCode(deviceCode: string): void {
     this.db.prepare('UPDATE device_codes SET denied = 1 WHERE device_code = ?').run(deviceCode);
