@@ -198,7 +198,7 @@ test('OAuth audience is required, allowlisted at issuance, and exact at BRC veri
   for (const [resource, id] of [[phone, 'phone'], [emulator, 'emulator'], [issuer + '/other', 'other'], [null, 'missing']]) {
     await assert.rejects(provider.verifyAccessToken(mintForTest(resource, id)), /invalid resource audience/);
   }
-  const client = { client_id: 'arc-client' };
+  const client = { client_id: 'arc-client', redirect_uris: ['https://client.example/callback'] };
   store.insertClient({client_id:client.client_id,client_secret:null,metadata:JSON.stringify(client),created_at:Date.now()});
   const params = { resource: new URL(phone), redirectUri: 'https://client.example/callback', codeChallenge: 'pkce-challenge', scopes: ['mcp:tools'], state: 's' };
   await provider.authorize(client, params, {});

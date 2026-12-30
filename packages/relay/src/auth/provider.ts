@@ -91,8 +91,8 @@ export interface ProviderDeps {
   currentUserId: (res: Response) => string | null;
   /** Render login page that returns to `returnTo` after success. */
   renderLogin: (res: Response, returnTo: string) => void;
-  /** Render consent page; form posts back to /auth/consent with the pending id. */
-  renderConsent: (res: Response, pendingId: string, client: OAuthClientInformationFull, scopes: string[]) => void;
+  /** Render consent page for this exact validated request; form posts back to /auth/consent with the pending id. */
+  renderConsent: (res: Response, pendingId: string, client: OAuthClientInformationFull, scopes: string[], redirectUri: string) => void;
   /** Canonical OAuth issuer. Returned in every authorization response (RFC 9207). */
   issuer: string;
   /** Exact resource served by this verifier (BRC /mcp). */
@@ -105,6 +105,8 @@ export interface ProviderDeps {
   pendingClientTtlMs?: number;
   pendingClientMax?: number;
   pendingClientNow?: () => number;
+  /** Report a security-relevant OAuth event (e.g. refresh token reuse). Never receives token material. */
+  onSecurityEvent?: (kind: string, userId: string | null) => void;
 }
 
 /** Authorization request parked between login/consent and code issuance (in memory; short-lived). */
@@ -130,11 +132,13 @@ export class RelayOAuthProvider implements OAuthServerProvider {
   async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
     if(this.deps.store.oauthClientDisabled(client.client_id))throw new InvalidRequestError("client disabled");
     this.requireAllowedResource(params.resource);
+    // The consent page must only ever display a callback registered for this client.
+    if (!Array.isArray(client.redirect_uris) || !client.redirect_uris.includes(params.redirectUri)) throw new InvalidRequestError('Unregistered redirect_uri');
     const pendingId = randomToken(16);
     this.pending.set(pendingId, { client, params, createdAt: Date.now() });
     const userId = this.deps.currentUserId(res);
     if (!userId) return this.deps.renderLogin(res, `${this.deps.consentPath??'/auth/consent'}?pending=${pendingId}`);
-    return this.deps.renderConsent(res, pendingId, client, params.scopes ?? SCOPES);
+    return this.deps.renderConsent(res, pendingId, client, params.scopes ?? SCOPES, params.redirectUri);
   }
 
   /** Called by the consent POST handler after the user approved. Returns the redirect URL. */
@@ -183,7 +187,7 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     if(!this.deps.store.getUser(row.user_id)||this.deps.store.oauthClientDisabled(client.client_id))throw new InvalidGrantError("connection unavailable");
     const pending=this.clientsStore.pendingClient(client.client_id);
     if(!this.deps.store.getClient(client.client_id)&&!pending)throw new InvalidGrantError('connection unavailable');
-    const prepared=this.prepareTokens(client.client_id,row.user_id,row.scopes.split(' '),row.resource);
+    const prepared=this.prepareTokens(client.client_id,row.user_id,row.scopes.split(' '),row.resource,randomToken(16));
     // Promote a pending DCR client in the same transaction that persists its tokens and grant.
     this.deps.store.finalizeClientAuthorization(
       pending?{client_id:pending.client_id,client_secret:pending.client_secret,metadata:pending.metadata,created_at:pending.created_at}:null,
@@ -194,17 +198,36 @@ export class RelayOAuthProvider implements OAuthServerProvider {
   }
 
   async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string, scopes?: string[], resource?: URL): Promise<OAuthTokens> {
-    const row = this.deps.store.getToken(refreshToken, 'refresh');
-    if (!row || row.client_id !== client.client_id || !this.deps.store.getUser(row.user_id) || this.deps.store.oauthClientDisabled(client.client_id)) throw new InvalidGrantError('invalid refresh token');
+    const store = this.deps.store;
+    // Look up even revoked rows: a refresh token that was already rotated and is presented again is theft.
+    const row = store.findToken(refreshToken, 'refresh');
+    if (!row || row.client_id !== client.client_id) throw new InvalidGrantError('invalid refresh token');
+    if (row.rotated_at !== null && row.rotated_at !== undefined) {
+      this.revokeFamilyOnReuse(row);
+      throw new InvalidGrantError('invalid refresh token');
+    }
+    if (row.revoked || (row.expires_at !== null && row.expires_at <= Date.now()) || !store.getUser(row.user_id) || store.oauthClientDisabled(client.client_id)) throw new InvalidGrantError('invalid refresh token');
     const requestedResource = resource?.toString() ?? null;
     if (!row.resource || !this.allowedResources.has(row.resource)) throw new InvalidGrantError('invalid refresh token audience');
     if (requestedResource && requestedResource !== row.resource) throw new InvalidGrantError('resource mismatch');
-    this.deps.store.revokeToken(refreshToken);
+    const familyId = row.family_id ?? randomToken(16);
+    if (!store.rotateRefreshToken(refreshToken, familyId, Date.now())) {
+      // Lost a rotation race (or the token was revoked concurrently): never mint a second descendant.
+      const current = store.findToken(refreshToken, 'refresh');
+      if (current && current.rotated_at !== null && current.rotated_at !== undefined) this.revokeFamilyOnReuse(current);
+      throw new InvalidGrantError('invalid refresh token');
+    }
     const granted = row.scopes.split(' ');
     const wanted = scopes?.length ? scopes.filter((s) => granted.includes(s)) : granted;
-    const tokens=this.mint(client.client_id,row.user_id,wanted,row.resource);
-    this.deps.store.recordOAuthRefresh(row.user_id,client.client_id,row.resource);
+    const tokens = this.mint(client.client_id, row.user_id, wanted, row.resource, familyId);
+    store.recordOAuthRefresh(row.user_id, client.client_id, row.resource);
     return tokens;
+  }
+
+  /** Reuse of an already-rotated refresh token: revoke the whole token family and record the event. */
+  private revokeFamilyOnReuse(row: TokenRow): void {
+    if (row.family_id) this.deps.store.revokeTokenFamily(row.family_id);
+    try { this.deps.onSecurityEvent?.('oauth_refresh_token_reuse', row.user_id); } catch { /* reporting must not hide the grant rejection */ }
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
@@ -237,12 +260,12 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     return value;
   }
 
-  private prepareTokens(clientId: string, userId: string, scopes: string[], resource: string | null): { tokens: OAuthTokens; accessRow: TokenRow; refreshRow: TokenRow } {
+  private prepareTokens(clientId: string, userId: string, scopes: string[], resource: string | null, familyId: string): { tokens: OAuthTokens; accessRow: TokenRow; refreshRow: TokenRow } {
     const service=this.deps.tokenService??'brc';
     const access = `${service}_at_${randomToken(32)}`;
     const refresh = `${service}_rt_${randomToken(32)}`;
     const now = Date.now();
-    const base={client_id:clientId,user_id:userId,scopes:scopes.join(' '),resource,revoked:0};
+    const base={client_id:clientId,user_id:userId,scopes:scopes.join(' '),resource,revoked:0,family_id:familyId,rotated_at:null};
     return {
       tokens:{access_token:access,token_type:'bearer',expires_in:ACCESS_TTL_MS/1000,refresh_token:refresh,scope:scopes.join(' ')},
       accessRow:{...base,token_hash:sha256(access),kind:'access',expires_at:now+ACCESS_TTL_MS,created_at:now},
@@ -250,8 +273,8 @@ export class RelayOAuthProvider implements OAuthServerProvider {
     };
   }
 
-  private mint(clientId: string, userId: string, scopes: string[], resource: string | null): OAuthTokens {
-    const { tokens, accessRow, refreshRow } = this.prepareTokens(clientId, userId, scopes, resource);
+  private mint(clientId: string, userId: string, scopes: string[], resource: string | null, familyId: string = randomToken(16)): OAuthTokens {
+    const { tokens, accessRow, refreshRow } = this.prepareTokens(clientId, userId, scopes, resource, familyId);
     this.deps.store.insertToken(accessRow);
     this.deps.store.insertToken(refreshRow);
     return tokens;

@@ -7,7 +7,7 @@ import { RelayOAuthProvider,SCOPES,type ProviderDeps } from './provider.js';
 
 // SDK mcpAuthRouter assumes root-relative OAuth endpoints; explicitly bind
 // the same SDK handlers to ARC's issuer paths instead of leaking BRC routes.
-export function createArcOAuthRouter(deps:Pick<ProviderDeps,'store'|'currentUserId'|'renderLogin'|'renderConsent'>,publicOrigin:string){
+export function createArcOAuthRouter(deps:Pick<ProviderDeps,'store'|'currentUserId'|'renderLogin'|'renderConsent'|'onSecurityEvent'>,publicOrigin:string){
  const origin=new URL(publicOrigin);
  if(origin.protocol!=='https:'||origin.origin!==publicOrigin)throw Error('canonical_https_origin_required');
  const issuer=publicOrigin+'/arc',resource=issuer+'/mcp';

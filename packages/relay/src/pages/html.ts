@@ -96,12 +96,27 @@ ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
 <div class="row"><button class="primary" type="submit">계속</button><a class="btn secondary" href="/brc">관리 화면으로</a></div></form>`, 'auth');
 }
 
-export function deviceApprovePage(userCode: string, clientName: string): string {
-  return layout('Approve device', `<h1>컴퓨터 등록 승인</h1>
-<p>기기 <strong>${esc(clientName)}</strong>에서 다음 코드로 릴레이 등록을 요청했습니다. <code>${esc(userCode)}</code>.</p>
-<p>본인이 실행한 에이전트의 기기 이름과 등록 코드가 일치할 때만 승인하세요. 승인하면 허용된 AI 클라이언트에서 해당 기기의 파일과 원격 도구에 접근할 수 있습니다.</p>
+export interface DeviceApproveTarget { deviceId?: string; state?: 'new' | 'replace' | 'foreign'; existingName?: string | null }
+export function deviceApprovePage(userCode: string, clientName: string, target?: DeviceApproveTarget): string {
+  const state = target?.state ?? 'new';
+  const deviceId = target?.deviceId ?? '';
+  const deviceLine = deviceId ? `<p>기기 ID: <code>${esc(deviceId)}</code></p>` : '';
+  const intro = `<h1>컴퓨터 등록 승인</h1>
+<p>기기 <strong>${esc(clientName)}</strong>에서 다음 코드로 릴레이 등록을 요청했습니다. <code>${esc(userCode)}</code>.</p>${deviceLine}
+<p>본인이 실행한 에이전트의 기기 이름과 등록 코드가 일치할 때만 승인하세요. 승인하면 허용된 AI 클라이언트에서 해당 기기의 파일과 원격 도구에 접근할 수 있습니다.</p>`;
+  if (state === 'foreign') {
+    return layout('Approve device', `${intro}
+<p class="err" role="alert">이 기기 ID는 다른 계정에 이미 등록되어 있어 승인할 수 없습니다. 기존 계정에서 기기를 제거한 뒤 다시 시도하세요.</p>
+<div class="row"><a class="btn secondary" href="/brc">관리 화면으로</a></div>`, 'auth');
+  }
+  const replaceNotice = state === 'replace'
+    ? `<p class="err" role="alert">이 기기 ID는 이미 내 계정에 등록되어 있습니다${target?.existingName ? ` (<strong>${esc(target.existingName)}</strong>)` : ''}. 승인하면 기존 등록이 새 연결로 교체되고 기존 에이전트 토큰은 즉시 무효화됩니다.</p>
+<label for="pair-replace"><input id="pair-replace" type="checkbox" name="replace" value="yes" required> 기존 기기 등록을 교체하는 것에 동의합니다</label>`
+    : '';
+  return layout('Approve device', `${intro}
+${replaceNotice}
 <form method="post" action="/device/approve"><input type="hidden" name="user_code" value="${esc(userCode)}">
-<div class="row"><button class="secondary" name="decision" value="deny">거부</button><button class="primary" name="decision" value="allow">승인</button></div></form>`, 'auth');
+<div class="row"><button class="secondary" name="decision" value="deny">거부</button><button class="primary" name="decision" value="allow">${state === 'replace' ? '교체 승인' : '승인'}</button></div></form>`, 'auth');
 }
 
 export function messagePage(title: string, text: string, ok = true): string {
