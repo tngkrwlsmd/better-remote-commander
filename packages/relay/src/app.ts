@@ -151,7 +151,8 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   });
 
   const alerts = new SecurityAlerts(process.env.BRC_SECURITY_ALERT_WEBHOOK, log);
-  const discord = new DiscordAlerts(store.db,cfg.sessionSecret);
+  const discord = new DiscordAlerts(store.db,cfg.sessionSecret,fetch,{publicUrl:cfg.publicUrl,log});
+  const notifyDiscord = (kind: string) => { try { discord.notify(kind); } catch { log('warn','external security notification processing failed'); } };
   const currentUser = (req: Request) => { const id = sessions.userId(req); return id && store.getUser(id) ? id : undefined; };
   app.use((req,_res,next)=>{
     const id=currentUser(req);
@@ -181,9 +182,16 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     try { security.record(kind, ip, ok,userId??null); } catch { log('error', 'security audit write failed'); }
     try { store.recordActivity(admin.id, 'security_event', { ts: Date.now(), event: kind, ip, ok }); if(userId&&userId!==admin.id)store.recordActivity(userId,'security_event',{ts:Date.now(),event:kind,ip,ok}); } catch { log('error', 'security activity write failed'); }
     if (!ok) { log('warn', 'security event: ' + kind); alerts.notify(kind); }
-    try { discord.notify(kind); } catch { log('warn','external security notification processing failed'); }
+    notifyDiscord(kind);
   };
   const rateEventAt = new Map<string, number>();
+  // Every auth failure counts toward external alert thresholds; audit rows stay limited to one per minute.
+  const authFailure = (kind: string, throttleKey: string, ip: string) => {
+    const now = Date.now();
+    if (now - (rateEventAt.get(throttleKey) ?? 0) >= 60_000) {
+      rateEventAt.set(throttleKey, now); event(kind, ip, false);
+    } else notifyDiscord(kind);
+  };
   const limit = (kind: string, perIp: number, total: number, poll = false, back?:string) => {
     const budget = new RequestBudget(perIp, total);
     return (req: Request, res: Response, next: NextFunction) => {
@@ -568,7 +576,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   };
 
   app.use('/mcp', limit('mcp', 600, 6000));
-  app.use('/mcp',(req,res,next)=>{res.once('finish',()=>{if(res.statusCode===401||res.statusCode===403){const now=Date.now();if(now-(rateEventAt.get('mcp_auth')??0)>=60_000){rateEventAt.set('mcp_auth',now);event('mcp_auth_failed',req.ip??'',false);}}});next();});
+  app.use('/mcp',(req,res,next)=>{res.once('finish',()=>{if(res.statusCode===401||res.statusCode===403)authFailure('mcp_auth_failed','mcp_auth',req.ip??'');});next();});
   app.all('/mcp', bearer, express.json({ limit: '32mb' }), async (req, res) => {
     const auth = (req as Request & { auth?: AuthInfo }).auth!;
     const userId = String(auth.extra?.userId ?? '');
@@ -1123,7 +1131,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const h = req.headers.authorization;
     const token = typeof h === 'string' && /^Bearer\s+/i.test(h) ? h.replace(/^Bearer\s+/i, '').trim() : undefined;
     const dev = token ? store.getDeviceByToken(token) : undefined;
-    if (!dev) { const now=Date.now(); if(now-(rateEventAt.get('agent_auth')??0)>=60_000){rateEventAt.set('agent_auth',now);event('agent_auth_failed',ip,false);} socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); return socket.destroy(); }
+    if (!dev) { authFailure('agent_auth_failed','agent_auth',ip); socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); return socket.destroy(); }
     if(pendingRemoval(store.db,'brc',dev.device_id)){socket.end('HTTP/1.1 410 Gone\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');return;}
     if(!store.getUser(dev.user_id)){socket.end('HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');return;}
     wss.handleUpgrade(req, socket, head, (ws) => {

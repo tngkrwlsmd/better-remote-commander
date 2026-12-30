@@ -92,3 +92,98 @@ test('clearing all alert targets persists an empty selection without changing re
   assert.equal(after.sealed,before.sealed);assert.equal(after.enabled,before.enabled);assert.deepEqual(JSON.parse(after.selected),[]);
  }finally{relay.http.closeAllConnections();await relay.close();}
 });
+
+test('Discord alert link is derived from the configured public URL and omitted otherwise',async()=>{
+ const db=new DatabaseSync(':memory:'),secret=randomBytes(32).toString('hex'),calls=[];
+ const send=async(u,init)=>{calls.push({url:String(u),init});return new Response(null,{status:204});};
+ let a=new DiscordAlerts(db,secret,send,{publicUrl:'https://relay.example'});
+ a.save(url,false,['pair']);assert.equal(await a.test(),true);
+ let fields=JSON.parse(calls.at(-1).init.body).embeds[0].fields;
+ assert.deepEqual(fields.map(f=>f.name),['발생 시각 (KST)','보안 관리']);
+ assert.equal(fields[1].value,'https://relay.example/auth/security');
+ assert.ok(!/mai-rdc|duckdns/i.test(calls.at(-1).init.body));a.close();
+ for(const options of [undefined,{publicUrl:''},{publicUrl:'http://127.0.0.1:3000'},{publicUrl:'http://localhost:3000'},{publicUrl:'not a url'},{publicUrl:'ftp://relay.example'}]){
+  a=new DiscordAlerts(db,secret,send,options);a.save(url,false,['pair']);assert.equal(await a.test(),true);
+  fields=JSON.parse(calls.at(-1).init.body).embeds[0].fields;
+  assert.deepEqual(fields.map(f=>f.name),['발생 시각 (KST)'],JSON.stringify(options));a.close();
+ }
+ a.remove();db.close();
+});
+
+test('Discord delivery failures log safe diagnostics and honor Retry-After',async()=>{
+ const db=new DatabaseSync(':memory:'),secret=randomBytes(32).toString('hex'),logs=[],calls=[];
+ const log=(level,msg)=>logs.push({level,msg});
+ let reply=()=>new Response(null,{status:404});
+ const send=async(u,init)=>{calls.push({url:String(u),init});return reply();};
+ const a=new DiscordAlerts(db,secret,send,{log});
+ a.save(url,false,['pair']);
+ assert.equal(await a.test(),false);assert.equal(a.view().lastStatus,'failed');
+ assert.ok(logs.some(x=>x.level==='warn'&&/status=404/.test(x.msg)),JSON.stringify(logs));
+ reply=()=>{const e=new Error('socket hang up');e.name='TimeoutError';throw e;};
+ assert.equal(await a.test(),false);
+ assert.ok(logs.some(x=>x.level==='warn'&&/error=TimeoutError/.test(x.msg)),JSON.stringify(logs));
+ reply=()=>{const e=new TypeError('fetch failed');e.cause={code:'ENOTFOUND'};throw e;};
+ assert.equal(await a.test(),false);
+ assert.ok(logs.some(x=>x.level==='warn'&&/error=TypeError code=ENOTFOUND/.test(x.msg)),JSON.stringify(logs));
+ reply=()=>new Response(null,{status:429,headers:{'retry-after':'30'}});
+ const before=calls.length;
+ assert.equal(await a.test(),false);assert.equal(a.view().lastStatus,'limited');
+ assert.ok(logs.some(x=>x.level==='warn'&&/status=429/.test(x.msg)),JSON.stringify(logs));
+ assert.equal(calls.length,before+1);
+ assert.equal(await a.test(),false);assert.equal(calls.length,before+1);
+ const serialized=JSON.stringify(logs);
+ assert.ok(!serialized.includes('discord.com')&&!serialized.includes('fixture_')&&!serialized.includes('webhooks'));
+ a.remove();a.close();db.close();
+});
+
+test('burst of MCP auth failures triggers a Discord alert while audit rows stay throttled',async()=>{
+ const pw=randomBytes(24).toString('hex'),secret=randomBytes(32).toString('hex'),webhookCalls=[];
+ const realFetch=globalThis.fetch;
+ globalThis.fetch=async(u,init)=>{
+  if(String(u).startsWith('https://discord.com/api/webhooks/')){webhookCalls.push({url:String(u),init});return new Response(null,{status:204});}
+  return realFetch(u,init);
+ };
+ const relay=buildRelay({port:0,host:'127.0.0.1',publicUrl:'https://relay.example',trustProxy:false,dbFile:':memory:',sessionSecret:secret,adminUser:'fixture',adminPassword:pw,relayVersion:'test'},()=>{});
+ await new Promise(r=>relay.http.listen(0,'127.0.0.1',r));
+ const base='http://127.0.0.1:'+relay.http.address().port;
+ try{
+  const login=await realFetch(base+'/auth/login',{method:'POST',redirect:'manual',body:new URLSearchParams({username:'fixture',password:pw,returnTo:'/auth/security'})});
+  assert.equal(login.status,302);
+  const cookie=login.headers.get('set-cookie').split(';')[0];
+  const status=await (await realFetch(base+'/api/session/status',{headers:{cookie}})).json();
+  const save=await realFetch(base+'/auth/security/notifications',{method:'POST',redirect:'manual',headers:{cookie,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({action:'save',webhook:url,password:pw,events:'mcp',enabled:'yes',csrf:status.csrf})});
+  assert.equal(save.status,302);
+  for(let i=0;i<6;i++){const r=await realFetch(base+'/mcp',{method:'POST',headers:{'content-type':'application/json'},body:'{}'});assert.equal(r.status,401);await r.arrayBuffer();}
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal(webhookCalls.length,1);
+  const payload=JSON.parse(webhookCalls[0].init.body);
+  assert.match(payload.embeds[0].title,/MCP 인증 반복 실패/);
+  assert.match(payload.embeds[0].description,/5건/);
+  assert.deepEqual(payload.embeds[0].fields.map(f=>f.name),['발생 시각 (KST)','보안 관리']);
+  assert.equal(payload.embeds[0].fields[1].value,'https://relay.example/auth/security');
+  assert.ok(!/mai-rdc|duckdns/i.test(webhookCalls[0].init.body));
+  const rows=relay.store.db.prepare("select count(*) n from security_events where event='mcp_auth_failed'").get().n;
+  assert.equal(rows,1);
+  for(let i=0;i<6;i++){const r=await realFetch(base+'/mcp',{method:'POST',headers:{'content-type':'application/json'},body:'{}'});await r.arrayBuffer();}
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal(webhookCalls.length,1);
+ }finally{globalThis.fetch=realFetch;relay.http.closeAllConnections();await relay.close();}
+});
+
+test('repository source has no hardcoded stale relay domain',async()=>{
+ const {readdir,readFile}=await import('node:fs/promises'),{join}=await import('node:path'),{fileURLToPath}=await import('node:url');
+ const root=fileURLToPath(new URL('../../../',import.meta.url));
+ const skipDirs=new Set(['node_modules','.git','dist','test','.agent-package','dist-pack']);
+ const skipExt=/\.(?:tgz|gz|zip|png|jpe?g|gif|ico|pdf|exe|dll|woff2?)$/i;
+ const stale=/mai-rdc\.duckdns\.org/i;
+ let scanned=0;
+ async function* walk(dir){
+  for(const e of await readdir(dir,{withFileTypes:true})){
+   if(e.isDirectory()){if(!skipDirs.has(e.name))yield* walk(join(dir,e.name));continue;}
+   if(skipExt.test(e.name))continue;
+   yield join(dir,e.name);
+  }
+ }
+ for await(const file of walk(root)){const text=await readFile(file,'utf8');scanned++;assert.ok(!stale.test(text),file);}
+ assert.ok(scanned>50,'scanned '+scanned);
+});
