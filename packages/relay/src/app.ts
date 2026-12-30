@@ -221,8 +221,8 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     store,
     currentUserId: (res) => currentUser(res.req) ?? null,
     renderLogin: (res, returnTo) => res.redirect(`/auth/login?returnTo=${encodeURIComponent(returnTo)}`),
-    renderConsent: (res, pendingId, client, scopes) =>
-      res.type('html').send(pages.consentPage(pendingId, client.client_name ?? client.client_id, client.redirect_uris?.[0] ?? '', scopes, sessions.csrfToken(res.req))),
+    renderConsent: (res, pendingId, client, scopes, redirectUri) =>
+      res.type('html').send(pages.consentPage(pendingId, client.client_name ?? client.client_id, redirectUri, scopes, sessions.csrfToken(res.req))),
     issuer: cfg.publicUrl,
     resource: oauthResource('/mcp'),
     allowedResources: (isolated?['/mcp']:['/mcp','/arc/mcp']).map(oauthResource),
@@ -272,6 +272,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     const p = provider.pending.get(pendingId);
     if (!p) return res.status(400).type('html').send(pages.messagePage('만료됨', '인증 요청이 만료되었습니다. AI 클라이언트에서 다시 시도하세요.', false));
     if (!currentUser(req)) return res.redirect(`/auth/login?returnTo=${encodeURIComponent(req.originalUrl)}`);
+    if (!Array.isArray(p.client.redirect_uris) || !p.client.redirect_uris.includes(p.params.redirectUri)) return res.status(400).type('html').send(pages.messagePage('잘못된 요청', '등록되지 않은 콜백 주소입니다.', false));
     res.type('html').send(pages.consentPage(pendingId, p.client.client_name ?? p.client.client_id, p.params.redirectUri, p.params.scopes ?? SCOPES, sessions.csrfToken(req)));
   });
 

@@ -91,8 +91,8 @@ export interface ProviderDeps {
   currentUserId: (res: Response) => string | null;
   /** Render login page that returns to `returnTo` after success. */
   renderLogin: (res: Response, returnTo: string) => void;
-  /** Render consent page; form posts back to /auth/consent with the pending id. */
-  renderConsent: (res: Response, pendingId: string, client: OAuthClientInformationFull, scopes: string[]) => void;
+  /** Render consent page for this exact validated request; form posts back to /auth/consent with the pending id. */
+  renderConsent: (res: Response, pendingId: string, client: OAuthClientInformationFull, scopes: string[], redirectUri: string) => void;
   /** Canonical OAuth issuer. Returned in every authorization response (RFC 9207). */
   issuer: string;
   /** Exact resource served by this verifier (BRC /mcp). */
@@ -132,11 +132,13 @@ export class RelayOAuthProvider implements OAuthServerProvider {
   async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
     if(this.deps.store.oauthClientDisabled(client.client_id))throw new InvalidRequestError("client disabled");
     this.requireAllowedResource(params.resource);
+    // The consent page must only ever display a callback registered for this client.
+    if (!Array.isArray(client.redirect_uris) || !client.redirect_uris.includes(params.redirectUri)) throw new InvalidRequestError('Unregistered redirect_uri');
     const pendingId = randomToken(16);
     this.pending.set(pendingId, { client, params, createdAt: Date.now() });
     const userId = this.deps.currentUserId(res);
     if (!userId) return this.deps.renderLogin(res, `${this.deps.consentPath??'/auth/consent'}?pending=${pendingId}`);
-    return this.deps.renderConsent(res, pendingId, client, params.scopes ?? SCOPES);
+    return this.deps.renderConsent(res, pendingId, client, params.scopes ?? SCOPES, params.redirectUri);
   }
 
   /** Called by the consent POST handler after the user approved. Returns the redirect URL. */
