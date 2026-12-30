@@ -226,6 +226,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     issuer: cfg.publicUrl,
     resource: oauthResource('/mcp'),
     allowedResources: (isolated?['/mcp']:['/mcp','/arc/mcp']).map(oauthResource),
+    onSecurityEvent: (kind, userId) => event(kind, '', false, userId ?? undefined),
   });
 
   // Publish OAuth metadata explicitly so ChatGPT sees the current MCP OAuth 2.1 contract.

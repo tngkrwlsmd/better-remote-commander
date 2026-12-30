@@ -84,7 +84,7 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
  const login=(res:Response,ret:string,status=200,message='')=>res.status(status).type('html').send(arcLoginPage(ret,security.anyEnabled(),message));
  const consent=(res:Response,pending:string,client:string,uri:string,scopes:string[])=>res.type('html').send(arcConsentPage(pending,sessions.csrfToken(res.req),client,uri,scopes));
  let oauth:ReturnType<typeof createArcOAuthRouter>;
- oauth=createArcOAuthRouter({store,currentUserId:res=>currentUser(res.req)??null,renderLogin:(res,ret)=>res.redirect(loginUrl(ret)),renderConsent:(res,pending,client,scopes)=>{const p=oauth.provider.pending.get(pending);return consent(res,pending,client.client_name??client.client_id,p?.params.redirectUri??'',scopes);}},publicOrigin);
+ oauth=createArcOAuthRouter({store,currentUserId:res=>currentUser(res.req)??null,renderLogin:(res,ret)=>res.redirect(loginUrl(ret)),renderConsent:(res,pending,client,scopes)=>{const p=oauth.provider.pending.get(pending);return consent(res,pending,client.client_name??client.client_id,p?.params.redirectUri??'',scopes);},onSecurityEvent:(kind,userId)=>{try{security.record(kind,'arc',false,userId??null);}catch{/* audit write must not hide the rejection */}}},publicOrigin);
  app.use('/arc/register',limit(10,100));app.use('/arc/authorize',limit(60,600));app.use('/arc/token',limit(60,600));app.use('/arc/revoke',limit(30,300));
  app.use(oauth.router);
  app.use(express.urlencoded({extended:false,limit:'16kb'}));

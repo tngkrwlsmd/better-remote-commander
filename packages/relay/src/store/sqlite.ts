@@ -36,7 +36,7 @@ export function verifyPassword(pw: string, stored: string): boolean {
 export interface UserRow { id: string; username: string; password_hash: string; created_at: number }
 export interface ClientRow { client_id: string; client_secret: string | null; metadata: string; created_at: number }
 export interface AuthCodeRow { code: string; client_id: string; user_id: string; code_challenge: string; redirect_uri: string; scopes: string; resource: string | null; expires_at: number }
-export interface TokenRow { token_hash: string; kind: 'access' | 'refresh'; client_id: string; user_id: string; scopes: string; resource: string | null; expires_at: number | null; created_at: number; revoked: number }
+export interface TokenRow { token_hash: string; kind: 'access' | 'refresh'; client_id: string; user_id: string; scopes: string; resource: string | null; expires_at: number | null; created_at: number; revoked: number; family_id: string | null; rotated_at: number | null }
 export interface DeviceRow { device_id: string; user_id: string; name: string; token_hash: string; platform: string | null; created_at: number; last_seen: number | null; paused: number }
 
 export class DeviceOwnershipError extends Error {
@@ -109,6 +109,10 @@ export class SqliteStore {
     this.db.exec(PLUGIN_SCHEMA);
     createUnregisterSchema(this.db);
     createAccountLifecycleSchema(this.db);
+    // Additive, backward-compatible migration for databases created before token rotation tracking.
+    this.ensureColumn('tokens', 'family_id', 'TEXT');
+    this.ensureColumn('tokens', 'rotated_at', 'INTEGER');
+    this.db.exec('CREATE INDEX IF NOT EXISTS tokens_family ON tokens(family_id)');
     this.db.exec("CREATE TABLE IF NOT EXISTS operator_disabled_devices(device_id TEXT PRIMARY KEY REFERENCES devices(device_id) ON DELETE CASCADE)");
     this.ensureApiKeys();
     this.ensureOAuthGrants();
@@ -193,8 +197,8 @@ export class SqliteStore {
       } else if (known && !this.db.prepare('SELECT 1 FROM oauth_grants WHERE user_id=? AND client_id=? AND resource=?').get(userId, clientId, resource) && this.untouchedClientAccess(clientId, this.accessService(resource))) {
         this.applyDefaultClientAccess(clientId, userId, resource);
       }
-      this.db.prepare('INSERT INTO tokens VALUES (?,?,?,?,?,?,?,?,?)').run(accessToken.token_hash, accessToken.kind, accessToken.client_id, accessToken.user_id, accessToken.scopes, accessToken.resource, accessToken.expires_at, accessToken.created_at, accessToken.revoked);
-      this.db.prepare('INSERT INTO tokens VALUES (?,?,?,?,?,?,?,?,?)').run(refreshToken.token_hash, refreshToken.kind, refreshToken.client_id, refreshToken.user_id, refreshToken.scopes, refreshToken.resource, refreshToken.expires_at, refreshToken.created_at, refreshToken.revoked);
+      this.insertToken(accessToken);
+      this.insertToken(refreshToken);
       this.db.prepare('INSERT INTO oauth_grants(user_id,client_id,resource,first_connected,last_authenticated) VALUES(?,?,?,?,?) ON CONFLICT(user_id,client_id,resource) DO UPDATE SET last_authenticated=excluded.last_authenticated,revoked=0').run(userId,clientId,resource,connectedAt,connectedAt);
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
@@ -216,15 +220,35 @@ export class SqliteStore {
   }
 
   /* ---------- tokens ---------- */
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!columns.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
   insertToken(row: TokenRow): void {
-    this.db.prepare('INSERT INTO tokens VALUES (?,?,?,?,?,?,?,?,?)')
-      .run(row.token_hash, row.kind, row.client_id, row.user_id, row.scopes, row.resource, row.expires_at, row.created_at, row.revoked);
+    this.db.prepare('INSERT INTO tokens (token_hash,kind,client_id,user_id,scopes,resource,expires_at,created_at,revoked,family_id,rotated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+      .run(row.token_hash, row.kind, row.client_id, row.user_id, row.scopes, row.resource, row.expires_at, row.created_at, row.revoked, row.family_id ?? null, row.rotated_at ?? null);
   }
   getToken(raw: string, kind: 'access' | 'refresh'): TokenRow | undefined {
     const row = this.db.prepare('SELECT * FROM tokens WHERE token_hash = ? AND kind = ? AND revoked = 0').get(sha256(raw), kind) as TokenRow | undefined;
     if (!row || !this.getUser(row.user_id)) return undefined;
     if (row.expires_at !== null && row.expires_at <= Date.now()) return undefined;
     return row;
+  }
+  /** Look up a token regardless of revocation/expiry (needed to spot reuse of an already-rotated refresh token). */
+  findToken(raw: string, kind: 'access' | 'refresh'): TokenRow | undefined {
+    return this.db.prepare('SELECT * FROM tokens WHERE token_hash = ? AND kind = ?').get(sha256(raw), kind) as TokenRow | undefined;
+  }
+  /**
+   * Atomically mark an active refresh token as rotated (revoked) and attach it to a token family.
+   * Returns false when the token was already revoked/rotated, so a concurrent replay cannot mint twice.
+   */
+  rotateRefreshToken(raw: string, familyId: string, rotatedAt: number): boolean {
+    return Number(this.db.prepare('UPDATE tokens SET revoked = 1, rotated_at = ?, family_id = ? WHERE token_hash = ? AND kind = \'refresh\' AND revoked = 0 AND rotated_at IS NULL')
+      .run(rotatedAt, familyId, sha256(raw)).changes) === 1;
+  }
+  /** Revoke every access and refresh token descended from one authorization (reuse detection). */
+  revokeTokenFamily(familyId: string): void {
+    this.db.prepare('UPDATE tokens SET revoked = 1 WHERE family_id = ?').run(familyId);
   }
   revokeToken(raw: string): void {
     this.db.prepare('UPDATE tokens SET revoked = 1 WHERE token_hash = ?').run(sha256(raw));
