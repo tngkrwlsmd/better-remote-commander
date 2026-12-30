@@ -124,15 +124,42 @@ docker compose --profile local up -d --build
 
 프로필별 도메인 및 터널 설정은 .env.example과 Compose 파일을 참고합니다. 원본 이미지는 `ghcr.io/shahidx0x/better-remote-commander/relay` 및 `/agent`에 배포되는 별도 산출물입니다. Docker 없이 실행하려면 아래 소스 빌드 방법을 사용하고 WebSocket을 전달하는 HTTPS 역방향 프록시 뒤에서 운영합니다. 프록시를 사용하는 경우 `TRUST_PROXY=true`를 적절히 설정합니다.
 
-### 2. 기기 에이전트 연결
+### 2. 기기 에이전트 설치·상태 확인·업데이트·삭제
 
-GitHub에서 생성한 해당 운영체제용 에이전트 패키지를 풀고 포함된 실행 환경을 사용합니다. 소스로 빌드한 경우 다음처럼 실행할 수 있습니다.
+일반 사용자는 Node.js를 따로 설치할 필요가 없습니다. 에이전트 패키지에 실행 환경이 포함되어 있습니다.
+
+**설치** — PowerShell(관리자 권한 불필요):
+
+```powershell
+irm https://raw.githubusercontent.com/tngkrwlsmd/better-remote-commander/main/install.ps1 -OutFile install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+상태 확인·업데이트·삭제도 같은 파일을 `-File .\install.ps1 -Status`처럼 옵션만 바꿔 실행합니다.
+
+Linux/macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tngkrwlsmd/better-remote-commander/main/install.sh | bash
+```
+
+릴레이 주소를 입력하고 브라우저에서 기기 승인을 마치면 로그인 시 자동 시작까지 한 번에 설정됩니다. 설치 위치는 Windows `%LOCALAPPDATA%\Programs\brc-agent`, Linux/macOS `~/.local/share/brc-agent`이고 연결 정보와 설정은 `~/.brc`에 저장됩니다.
+
+**상태 확인** (`install.ps1 -Status` / `install.sh --status` 또는 `brc-agent --status`): 설치 버전·설치 위치·릴레이 연결·자동 시작 등록 여부를 한국어로 보여 줍니다.
+
+**업데이트** (`-Update` / `--update`): 연결 정보와 설정은 그대로 두고 설치 파일만 새 버전으로 교체합니다. 받은 압축파일을 지정하려면 `-Archive <경로>`(`--from-archive <경로>`)를 붙입니다. 압축파일 옆에 `SHA256SUMS.txt`가 있으면 검증하며, 검증이나 교체에 실패하면 기존 버전을 그대로 되돌립니다.
+
+**삭제** (`-Uninstall` / `--uninstall`): 실행 중인 BRC 에이전트만 종료하고 자동 시작을 해제한 뒤 설치 폴더를 삭제합니다. 연결 정보와 설정(`~/.brc`)은 남으며, 함께 지우려면 `-Purge`(`--purge`), 확인 질문을 생략하려면 `-Yes`(`--yes`)를 붙입니다. 오프라인이라 릴레이 등록 해제가 안 되면 `-Force`(`--force`)로 이 컴퓨터에서만 삭제할 수 있습니다. Windows에서는 설정 > 앱 > 설치된 앱의 "Better Remote Commander 에이전트"에서도 삭제할 수 있습니다.
+
+압축파일을 직접 받은 경우 풀어서 Windows는 `install.cmd`, Linux/macOS는 `./install.sh`를 실행하거나 위 스크립트에 `-Archive <경로>`(`--archive <경로>`)를 지정합니다. 아직 공개 릴리스가 게시되지 않았으면 설치 스크립트가 그 사실과 압축파일 지정 방법을 안내합니다.
+
+소스로 빌드한 경우 다음처럼 실행할 수 있습니다.
 
 ```bash
 node packages/agent/dist/cli.js --relay https://brc.example.com --name "My PC"
 ```
 
-웹의 `/device/verify`에서 등록 코드를 승인합니다. 등록 후 소스 빌드 에이전트의 자동 시작은 `node packages/agent/dist/cli.js --install-service`로 설정합니다. 이미 설치된 원본 패키지의 CLI 이름은 `brc-agent`입니다. Linux 컨테이너 에이전트는 `packages/agent/Dockerfile`을 빌드해 사용할 수 있으며 상태 디렉터리를 영속 볼륨에 보존합니다.
+웹의 `/device/verify`에서 등록 코드를 승인합니다. Linux 컨테이너 에이전트는 `packages/agent/Dockerfile`을 빌드해 사용할 수 있으며 상태 디렉터리를 영속 볼륨에 보존합니다.
 
 ### 3. AI 연결
 

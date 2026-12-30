@@ -36,6 +36,53 @@ const launch=windows
   ? '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0restore-windows-agent-links.mjs" --if-needed\r\nif errorlevel 1 exit /b 1\r\n"%~dp0runtime\\node.exe" "%~dp0dist\\cli.js" %*\r\nexit /b %errorlevel%\r\n'
   : '#!/bin/sh\nexec "$(dirname "$0")/runtime/node" "$(dirname "$0")/dist/cli.js" "$@"\n';
 await writeFile(join(root,windows?'brc-agent.cmd':'brc-agent'),launch,{mode:0o755,flag:'wx'});
+// Friendly one-step launchers for general users: install, update, uninstall.
+// Windows runs from %TEMP% so the install folder is not locked as the current directory
+// while an update swaps it; errors pause instead of closing the window silently.
+for (const name of ['install','update','uninstall']) {
+  if (windows) {
+    // update runs a temporary copy of the bundled runtime so no file in the install folder
+    // is held open while the new version swaps the folder.
+    const runner = name === 'update'
+      ? [
+          'set "BRC_RUNNER=%TEMP%\\brc-update-runner-%RANDOM%%RANDOM%.exe"',
+          'copy /y "%BRC_DIR%runtime\\node.exe" "%BRC_RUNNER%" >nul 2>&1',
+          'if errorlevel 1 (set "BRC_RUNNER=%BRC_DIR%runtime\\node.exe") else (set "BRC_TMP_RUNNER=1")',
+        ]
+      : ['set "BRC_RUNNER=%BRC_DIR%runtime\\node.exe"'];
+    const cleanup = name === 'update' ? ['if defined BRC_TMP_RUNNER if exist "%BRC_RUNNER%" del /f /q "%BRC_RUNNER%" >nul 2>&1'] : [];
+    const body = [
+      '@echo off',
+      'chcp 65001 >nul',
+      'set "BRC_DIR=%~dp0"',
+      ...runner,
+      'pushd "%TEMP%" >nul 2>&1',
+      '"%BRC_RUNNER%" "%BRC_DIR%restore-windows-agent-links.mjs" --if-needed',
+      'if errorlevel 1 goto :fail',
+      `"%BRC_RUNNER%" "%BRC_DIR%dist\\cli.js" --${name} %*`,
+      'set "BRC_CODE=%errorlevel%"',
+      'popd >nul 2>&1',
+      ...cleanup,
+      'if not "%BRC_CODE%"=="0" goto :fail',
+      'exit /b 0',
+      ':fail',
+      'popd >nul 2>&1',
+      ...cleanup,
+      'echo.',
+      'echo 문제가 생겼습니다. 위 안내를 확인한 뒤 다시 실행하세요.',
+      'pause',
+      'exit /b 1',
+      '',
+    ].join('\r\n');
+    await writeFile(join(root,`${name}.cmd`),body,{mode:0o755,flag:'wx'});
+    await access(join(root,`${name}.cmd`));
+  } else {
+    const body = `#!/bin/sh\nDIR="$(cd "$(dirname "$0")" && pwd)"\nexec "$DIR/runtime/node" "$DIR/dist/cli.js" --${name} "$@"\n`;
+    await writeFile(join(root,`${name}.sh`),body,{mode:0o755,flag:'wx'});
+    await chmod(join(root,`${name}.sh`),0o755);
+    await access(join(root,`${name}.sh`));
+  }
+}
 await writeFile(join(root,'REVISION'),revision+'\n',{flag:'wx'});
 const info=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
 await writeFile(join(root,'brc-package.json'),JSON.stringify({
