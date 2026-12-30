@@ -74,3 +74,10 @@ test('invalid compact syntax fails closed with INVALID_GUI_ACTION and an action 
   assert.throws(() => parseGuiActions('C 1 2; T "' + 'a'.repeat(10_500) + '"'), (error) => error.code === 'INVALID_GUI_ACTION');
   assert.ok(new GuiActionParseError('boom') instanceof Error);
 });
+
+test('compact expansion is capped after parsing, not only per input item', () => {
+  assert.equal(parseGuiActions('C 1 2; '.repeat(50)).length, 50);
+  assert.throws(() => parseGuiActions('C 1 2; '.repeat(51)), (error) => error.code === 'INVALID_GUI_ACTION' && /exceeds the maximum of 50/.test(error.message));
+  assert.equal(parseGuiActions('C 1 2; '.repeat(60), { maxActions: 100 }).length, 60);
+  assert.throws(() => parseGuiActions(['C 1 2; C 1 2', 'C 1 2'], { maxActions: 2 }), (error) => error.code === 'INVALID_GUI_ACTION');
+});

@@ -176,11 +176,31 @@ test('timeout between planning and acting stops without executing the planned ac
   const started = Date.now();
   const result = await runGuiLoop({ backend, planner: slowPlanner, goal: 'wait', maxSteps: 5, timeoutMs: 30, checkCancelled: () => {} });
   assert.equal(result.status, 'timeout');
-  assert.equal(result.steps, 1);
+  assert.equal(result.steps, 0);
   assert.equal(result.executedActions, 0);
   assert.match(result.reason, /timed out after 30 ms/);
   assert.equal(calls.execute.length, 0);
   assert.ok(Date.now() - started < 1500);
+});
+
+test('a hanging planner is bounded by timeoutMs and timeout during an action releases inputs', async () => {
+  const { backend, calls } = makeBackend({ images: IMAGES });
+  const hang = { name: 'hang', plan: () => new Promise(() => {}) };
+  const started = Date.now();
+  const stalled = await runGuiLoop({ backend, planner: hang, goal: 'g', maxSteps: 3, timeoutMs: 40, checkCancelled: () => {} });
+  assert.equal(stalled.status, 'timeout');
+  assert.equal(stalled.steps, 0);
+  assert.match(stalled.reason, /timed out after 40 ms/);
+  assert.ok(Date.now() - started < 600);
+
+  const waiter = plannerOf(() => ({ actions: ['W 500'] }));
+  const before = Date.now();
+  const interrupted = await runGuiLoop({ backend, planner: waiter, goal: 'g', maxSteps: 3, timeoutMs: 40, checkCancelled: () => {} });
+  assert.equal(interrupted.status, 'timeout');
+  assert.equal(interrupted.executedActions, 0);
+  assert.match(interrupted.reason, /timed out after 40 ms/);
+  assert.ok(Date.now() - before < 600);
+  assert.ok(calls.release >= 1);
 });
 
 test('planner escalation and planner failure are reported without executing actions', async () => {

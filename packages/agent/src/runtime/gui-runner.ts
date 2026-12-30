@@ -26,6 +26,8 @@ export interface GuiRunnerOptions {
   maxImageFrames?: number;
   now?: () => number;
   checkCancelled?: () => void;
+  /** Absolute epoch-ms deadline; actions after it are refused with GUI_TIMEOUT and inputs released. */
+  deadline?: number;
 }
 
 export interface GuiEscalation {
@@ -105,6 +107,55 @@ export function diffTree(previous: GuiTreeNode[], next: GuiTreeNode[]): TreeDelt
   return { added, removed, changed, ...(omitted ? { omitted } : {}) };
 }
 
+const TREE_NAME_LIMIT = 120;
+const TREE_VALUE_LIMIT = 80;
+const TREE_MAX_DEPTH = 12;
+
+/**
+ * Bound an untrusted UI tree: node budget (maxElements), depth limit and truncated strings.
+ * Applied before the tree enters the frame cache or a response, regardless of driver behavior.
+ */
+export function boundTree(roots: GuiTreeNode[], maxElements = 100): { tree: GuiTreeNode[]; truncated: boolean } {
+  const budget = Math.max(1, Math.min(GUI_LIMITS.maxObservationElements, maxElements));
+  const clip = (value: unknown, max: number): string | undefined => typeof value === 'string'
+    ? (value.length > max ? value.slice(0, max) + '\u2026' : value) : undefined;
+  const tree: GuiTreeNode[] = [];
+  let count = 0;
+  let truncated = false;
+  const copyNode = (node: GuiTreeNode, depth: number): GuiTreeNode | undefined => {
+    if (count >= budget || depth > TREE_MAX_DEPTH) { truncated = true; return undefined; }
+    count++;
+    const copy: GuiTreeNode = {};
+    if (node.id !== undefined) copy.id = clip(node.id, 80);
+    if (node.role !== undefined) copy.role = clip(node.role, 40);
+    if (node.name !== undefined) copy.name = clip(node.name, TREE_NAME_LIMIT);
+    if (node.value !== undefined) copy.value = clip(node.value, TREE_VALUE_LIMIT);
+    if (Number.isFinite(node.x)) copy.x = node.x;
+    if (Number.isFinite(node.y)) copy.y = node.y;
+    if (Number.isFinite(node.width)) copy.width = node.width;
+    if (Number.isFinite(node.height)) copy.height = node.height;
+    if (node.focused !== undefined) copy.focused = !!node.focused;
+    if (node.enabled !== undefined) copy.enabled = !!node.enabled;
+    if (Array.isArray(node.children)) {
+      const children: GuiTreeNode[] = [];
+      for (const child of node.children) {
+        const copied = child && typeof child === 'object' ? copyNode(child, depth + 1) : undefined;
+        if (copied) children.push(copied);
+        else { truncated = true; break; }
+      }
+      if (children.length) copy.children = children;
+    }
+    return copy;
+  };
+  for (const root of roots) {
+    if (!root || typeof root !== 'object') { truncated = true; continue; }
+    const copied = copyNode(root, 0);
+    if (copied) tree.push(copied);
+    else break;
+  }
+  return { tree, truncated };
+}
+
 export class GuiRunner {
   readonly backend: GuiBackend;
   private readonly repeatLimit: number;
@@ -112,6 +163,7 @@ export class GuiRunner {
   private readonly maxImageFrames: number;
   private readonly now: () => number;
   private readonly cancelCheck: () => void;
+  private readonly deadline?: number;
   private readonly frames = new Map<string, FrameRecord>();
   private lastFrameId?: string;
   private lastScreenHash?: string;
@@ -129,15 +181,21 @@ export class GuiRunner {
     this.maxImageFrames = Math.max(1, options.maxImageFrames ?? 4);
     this.now = options.now ?? Date.now;
     this.cancelCheck = options.checkCancelled ?? contextCheckCancelled;
+    this.deadline = options.deadline;
   }
 
   get currentFrameId(): string | undefined { return this.lastFrameId; }
   get screenHash(): string | undefined { return this.lastScreenHash; }
   get repeatState(): { key?: string; count: number } { return { key: this.repeatKey, count: this.repeatCount }; }
+  get cachedFrameCount(): number { return this.frames.size; }
+  get cachedImageCount(): number { return [...this.frames.values()].filter((frame) => frame.image).length; }
 
   private checkAbort(): void {
     this.cancelCheck();
     if (this.stopped) throw new AgentError('GUI_EMERGENCY_STOP', this.stopReason ?? 'GUI emergency stop: inputs released and execution aborted.');
+    if (this.deadline !== undefined && this.now() > this.deadline) {
+      throw new AgentError('GUI_TIMEOUT', 'The GUI run deadline expired; the remaining actions were not executed.');
+    }
   }
 
   /**
@@ -181,6 +239,11 @@ export class GuiRunner {
     if (!observation.screenHash) observation.screenHash = observationHash(observation);
     if (!observation.frameId) observation.frameId = 'f_' + observation.screenHash.slice(0, 16);
     if (observation.screen) this.lastScreen = { ...observation.screen };
+    if (observation.tree) {
+      const bounded = boundTree(observation.tree, request.maxElements ?? 100);
+      observation.tree = bounded.tree;
+      if (bounded.truncated) observation.treeTruncated = true;
+    }
 
     const delivery = request.imageDelivery ?? 'full';
     const currentImage: GuiFrameImage | undefined = observation.image ? { ...observation.image } : undefined;

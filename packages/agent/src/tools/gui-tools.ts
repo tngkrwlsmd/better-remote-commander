@@ -17,6 +17,7 @@ import { z } from 'zod';
 import type { ContentBlock, ToolResult } from 'brc-shared';
 import { GUI_LIMITS, scanGuiSensitivity } from 'brc-shared';
 import { checkCancelled, getCallContext } from '../context.js';
+import { maxResultFrameBytes } from '../transport/result-budget.js';
 import { AgentError, result } from '../runtime/errors.js';
 import { GuiActionSchema } from '../runtime/gui-actions.js';
 import { parseGuiActions } from '../runtime/gui-action-parser.js';
@@ -102,6 +103,74 @@ export function publicObservation(observation: GuiObservation): Record<string, u
   return rest;
 }
 
+/** Typed text is redacted from the echoed action list: the model already knows what it sent. */
+export function redactGuiOutcome(outcome: GuiActionOutcome): Record<string, unknown> {
+  const action = outcome.action as unknown as Record<string, unknown>;
+  const redacted = action && action.type === 'type' && typeof action.text === 'string'
+    ? { ...action, text: `<${action.text.length} chars redacted>` }
+    : action;
+  return { ...outcome, action: redacted };
+}
+
+/**
+ * Build a GUI tool result and guarantee its serialized WebSocket frame stays under the agent
+ * result budget (512 KiB): drop the image first, then UI-tree/diff metadata, then old history.
+ */
+export function finalizeGuiResult(summary: Record<string, unknown>, image: GuiFrameImage | undefined, isError = false): ToolResult {
+  const limit = maxResultFrameBytes();
+  const build = (data: Record<string, unknown>, img: GuiFrameImage | undefined): ToolResult => {
+    const content: ContentBlock[] = [{ type: 'text', text: JSON.stringify(data) }];
+    if (img?.data) content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+    return { content, ...(isError ? { isError: true } : {}), structuredContent: data };
+  };
+  let data = summary;
+  let img = image;
+  let out = build(data, img);
+  if (Buffer.byteLength(JSON.stringify(out), 'utf8') <= limit) return out;
+  const observationOf = (d: Record<string, unknown>): Record<string, unknown> | undefined =>
+    d.observation && typeof d.observation === 'object' && !Array.isArray(d.observation) ? d.observation as Record<string, unknown> : undefined;
+  if (img) {
+    img = undefined;
+    const obs = observationOf(data);
+    data = {
+      ...data, image: { included: false, omitted: 'frame_budget' },
+      ...(obs ? {
+        observation: {
+          ...obs,
+          ...(obs.imageMeta && typeof obs.imageMeta === 'object' ? { imageMeta: { ...(obs.imageMeta as Record<string, unknown>), omitted: 'frame_budget' } } : {}),
+          notes: [...((Array.isArray(obs.notes) ? obs.notes as string[] : [])), 'Image omitted to stay under the 512 KiB result frame budget.'],
+        },
+      } : {}),
+    };
+    out = build(data, img);
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') <= limit) return out;
+  }
+  const obs = observationOf(data);
+  if (obs && (obs.tree || obs.diff)) {
+    const { tree, diff, ...rest } = obs;
+    data = {
+      ...data,
+      observation: {
+        ...rest,
+        ...(tree ? { treeOmitted: 'frame_budget', treeTruncated: true } : {}),
+        ...(diff && typeof diff === 'object' ? { diff: { baseFrameId: (diff as Record<string, unknown>).baseFrameId, changed: (diff as Record<string, unknown>).changed, note: 'diff_metadata_omitted_for_frame_budget' } } : {}),
+      },
+    };
+    out = build(data, img);
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') <= limit) return out;
+  }
+  if (Array.isArray(data.history) && data.history.length > 5) {
+    data = { ...data, history: data.history.slice(-5), historyOmitted: true };
+    out = build(data, img);
+    if (Buffer.byteLength(JSON.stringify(out), 'utf8') <= limit) return out;
+  }
+  const minimal = {
+    status: typeof data.status === 'string' ? data.status : 'ok', omitted: 'frame_budget',
+    error: data.error ?? { code: 'RESULT_TOO_LARGE', message: 'GUI metadata exceeded the 512 KiB result frame budget.', retryable: false },
+  };
+  return build(minimal, undefined);
+}
+
 export function observationResult(observation: GuiObservation, extra: Record<string, unknown> = {}, isError = false): ToolResult {
   const image: GuiFrameImage | undefined = observation.image;
   const summary: Record<string, unknown> = {
@@ -109,9 +178,7 @@ export function observationResult(observation: GuiObservation, extra: Record<str
     observation: publicObservation(observation),
     ...(image ? { image: { included: true, mimeType: image.mimeType, width: image.width, height: image.height, encodedBytes: image.encodedBytes } } : {}),
   };
-  const content: ContentBlock[] = [{ type: 'text', text: JSON.stringify(summary) }];
-  if (image?.data) content.push({ type: 'image', data: image.data, mimeType: image.mimeType });
-  return { content, ...(isError ? { isError: true } : {}), structuredContent: summary };
+  return finalizeGuiResult(summary, image, isError);
 }
 
 /** Compare the freshly observed state with the caller's expected state before any input is sent. */
@@ -205,7 +272,7 @@ export async function handleGuiAct(raw: unknown): Promise<ToolResult> {
   const executed = report.outcomes;
   const failed = executed.some((item) => !item.ok);
   const baseExtra: Record<string, unknown> = {
-    executed, executedCount: executed.length, stoppedEarly: report.stoppedEarly,
+    executed: executed.map(redactGuiOutcome), executedCount: executed.length, stoppedEarly: report.stoppedEarly,
     ...(report.escalation ? { escalation: report.escalation } : {}),
   };
   if (report.escalation) {
@@ -254,9 +321,7 @@ export async function handleGuiRun(raw: unknown): Promise<ToolResult> {
   };
   if (run.status === 'cancelled') return guiError('CANCELLED', run.reason ?? 'gui_run was cancelled.', { ...summary, status: 'cancelled' });
   if (run.status === 'error') return guiError('GUI_RUN_FAILED', run.reason ?? 'gui_run failed.', summary);
-  const content: ContentBlock[] = [{ type: 'text', text: JSON.stringify(summary) }];
-  if (run.observation?.image?.data) content.push({ type: 'image', data: run.observation.image.data, mimeType: run.observation.image.mimeType });
-  return { content, structuredContent: summary };
+  return finalizeGuiResult(summary, run.observation?.image, false);
 }
 
 export type { GuiActionOutcome };

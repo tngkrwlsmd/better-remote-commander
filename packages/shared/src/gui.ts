@@ -67,7 +67,11 @@ const KEY_ALIASES: Record<string, string> = {
 };
 
 function keyParts(combo: string): string[] {
-  return combo.toLowerCase().split('+').map((part) => part.trim()).filter(Boolean).map((part) => KEY_ALIASES[part] ?? part);
+  return combo.toLowerCase().split('+').map((part) => part.trim()).filter(Boolean).map((part) => {
+    // Normalize nut.js style names such as Control_L / Alt_R before aliasing.
+    const bare = part.replace(/_(?:l|r)$/, '');
+    return KEY_ALIASES[bare] ?? KEY_ALIASES[part] ?? bare;
+  });
 }
 
 /** Classify a key combination such as `alt+f4`, `ctrl+alt+delete`, `meta+l` or a lone Delete. */
@@ -89,7 +93,7 @@ export function sensitiveKeyReason(combo: string): string | undefined {
 }
 
 const TEXT_RULES: Array<[RegExp, string]> = [
-  [/\b(?:password|passwd|passcode|passphrase|secret|api[\s_-]?key|access[\s_-]?token|비밀번호|비번)\b/i, 'gui_secret_input'],
+  [/\b(?:password|passwd|passcode|passphrase|secret|api[\s_-]?key|access[\s_-]?token)\b|비밀번호|비번/i, 'gui_secret_input'],
   [/(?:^|[\s;&|"'`])(?:rm|rmdir|unlink|shred)\s+(?:-\S+\s+)*\S+/i, 'gui_delete_command'],
   [/(?:^|[\s;&|"'`])(?:del|erase|rd)\s+\S+/i, 'gui_delete_command'],
   [/\bremove-item\b/i, 'gui_delete_command'],

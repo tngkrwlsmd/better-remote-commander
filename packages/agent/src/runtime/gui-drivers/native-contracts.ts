@@ -32,6 +32,7 @@ export const NATIVE_GUI_CONTRACTS: readonly GuiNativeContract[] = [
       'Tree: UI Automation (role, name, bounding rect, focused/enabled); active window id/title via GetForegroundWindow.',
       'Capture: Desktop Duplication API (DXGI) for the full frame; high-DPI and multi-monitor coordinates must be verified on a real Windows desktop (per-monitor DPI awareness V2).',
       'Input: SendInput with scan-code based keys, mouse buttons, drag and wheel; releaseAllInputs clears every held key/button.',
+      'Privacy: mask password/secret fields and follow the existing BRC privacy redaction rules before returning frames or tree values.',
     ],
   },
   {
@@ -43,6 +44,7 @@ export const NATIVE_GUI_CONTRACTS: readonly GuiNativeContract[] = [
       'Tree: Accessibility (AX) API; active window via AXFocusedApplication.',
       'Capture: ScreenCaptureKit; Input: CGEvent.',
       'Permissions: Screen Recording + Accessibility; missing permission reports needs-user (like PluginStatus needs-user).',
+      'Privacy: mask secure text fields (AXSecureTextField) and follow BRC privacy redaction rules before returning frames or tree values.',
     ],
   },
   {
@@ -55,6 +57,7 @@ export const NATIVE_GUI_CONTRACTS: readonly GuiNativeContract[] = [
       'X11: XDamage/XTest capture and input.',
       'Wayland (primary direction): XDG RemoteDesktop Portal session (Screencast + RemoteDesktop) with libei/EIS for input; ydotool/uinput is only an explicit fallback, never the default.',
       'Headless: optional Xvfb virtual display for CI/VM; otherwise report unsupported when neither DISPLAY nor WAYLAND_DISPLAY is set.',
+      'Privacy: mask password fields and follow BRC privacy redaction rules before returning frames or tree values.',
     ],
   },
 ];

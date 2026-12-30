@@ -7,6 +7,7 @@
  * repeat loops and rejected sensitive actions, and releases inputs on cancellation/errors.
  */
 import { scanGuiSensitivity } from 'brc-shared';
+import { AgentError } from './errors.js';
 import { parseGuiActions } from './gui-action-parser.js';
 import type { GuiAction } from './gui-actions.js';
 import type { GuiBackend, GuiObservation, GuiObservationMode } from './gui-drivers/types.js';
@@ -57,6 +58,44 @@ function isAbortLike(error: unknown): boolean {
   return e?.name === 'AbortError' || e?.name === 'TimeoutError' || e?.code === 'ABORT_ERR' || e?.code === 'CANCELLED' || e?.code === 'GUI_EMERGENCY_STOP';
 }
 
+/**
+ * Bound one planner call by the remaining gui_run time and the cancellation signal.
+ * The planner receives an AbortSignal; even a planner that ignores it cannot stall the loop.
+ */
+async function planWithLimits(
+  planner: GuiPlanner,
+  input: Parameters<GuiPlanner['plan']>[0],
+  remainingMs: number,
+  outerSignal?: AbortSignal,
+): Promise<Awaited<ReturnType<GuiPlanner['plan']>>> {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new AgentError('GUI_TIMEOUT', `gui_run timed out after the remaining ${Math.max(0, Math.round(remainingMs))} ms while waiting for the planner.`);
+        controller.abort(error);
+        reject(error);
+      }, Math.max(1, remainingMs));
+    });
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => {
+        controller.abort(outerSignal?.reason);
+        reject(outerSignal?.reason ?? new DOMException('Cancelled.', 'AbortError'));
+      };
+      if (outerSignal) {
+        if (outerSignal.aborted) onAbort();
+        else outerSignal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+    return await Promise.race([planner.plan(input, { signal: controller.signal }), timeout, aborted]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (outerSignal && onAbort) outerSignal.removeEventListener('abort', onAbort);
+  }
+}
+
 export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> {
   const { backend, planner, goal, maxSteps, timeoutMs } = options;
   const now = options.now ?? Date.now;
@@ -65,7 +104,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
     options.checkCancelled?.();
     if (options.signal?.aborted) options.signal.throwIfAborted();
   };
-  const runner = new GuiRunner(backend, { repeatLimit: options.repeatLimit, checkCancelled: check, now });
+  const runner = new GuiRunner(backend, { repeatLimit: options.repeatLimit, checkCancelled: check, now, deadline });
   const history: GuiPlanHistoryEntry[] = [];
   const mode: GuiObservationMode = options.observeMode ?? 'hybrid';
   let lastObservation: GuiObservation | undefined;
@@ -85,7 +124,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
       lastFrameId = observation.frameId;
       if (now() > deadline) return finish({ status: 'timeout', steps: step, reason: `gui_run timed out after ${timeoutMs} ms while observing step ${step}.` });
 
-      const plan = await planner.plan({ goal, step, maxSteps, observation, history }, { signal: options.signal });
+      const plan = await planWithLimits(planner, { goal, step, maxSteps, observation, history }, deadline - now(), options.signal);
       if (now() > deadline) return finish({ status: 'timeout', steps: step, reason: `gui_run timed out after ${timeoutMs} ms while planning step ${step}.` });
       const plannedActions = Array.isArray(plan.actions) ? plan.actions : [];
 
@@ -130,6 +169,10 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
     if (isAbortLike(error)) {
       try { await backend.releaseAllInputs(); } catch { /* best effort */ }
       return finish({ status: 'cancelled', steps: history.length, reason: 'gui_run was cancelled; held inputs were released.' });
+    }
+    if ((error as { code?: string } | null)?.code === 'GUI_TIMEOUT') {
+      try { await backend.releaseAllInputs(); } catch { /* best effort */ }
+      return finish({ status: 'timeout', steps: history.length, reason: `gui_run timed out after ${timeoutMs} ms; held inputs were released.` });
     }
     const message = error instanceof Error ? error.message : String(error);
     const code = (error as { code?: string } | null)?.code;

@@ -18,6 +18,7 @@ const { GuiRunner, diffTree, resetGuiRunner } = await import('../dist/runtime/gu
 const { parseGuiActions } = await import('../dist/runtime/gui-action-parser.js');
 const { setGuiBackend } = await import('../dist/runtime/gui-drivers/index.js');
 const { callTool } = await import('../dist/dispatcher.js');
+const { finalizeGuiResult, publicObservation } = await import('../dist/tools/gui-tools.js');
 const { configManager } = await import('../dist/core/config-manager.js');
 
 after(async () => {
@@ -342,4 +343,80 @@ test('gui_act and gui_observe handlers use the parser, runner, ROI and opt-in di
   assert.equal(escalated.structuredContent.escalation.code, 'GUI_REPEAT_LOOP');
   assert.equal(loopBackend.calls.execute.length, 3);
   delete process.env.BRC_GUI_ENABLED;
+});
+
+
+test('frame cache and stored images stay bounded', async () => {
+  const { backend } = makeBackend();
+  const runner = new GuiRunner(backend);
+  for (let i = 0; i < 30; i++) await runner.observe({ includeImage: false });
+  assert.equal(runner.cachedFrameCount, 16);
+  assert.equal(runner.cachedImageCount, 0);
+
+  const frames = [];
+  for (let i = 0; i < 6; i++) frames.push({ buffer: await solidPng(64, 32, i * 20, 0, 0), mimeType: 'image/png', width: 64, height: 32 });
+  const withImages = makeBackend({ images: frames, screen: { width: 64, height: 32 } });
+  const runner2 = new GuiRunner(withImages.backend);
+  for (let i = 0; i < 6; i++) await runner2.observe({ includeImage: true });
+  assert.equal(runner2.cachedFrameCount, 6);
+  assert.equal(runner2.cachedImageCount, 4, 'only the most recent frames keep their image');
+});
+
+test('an absolute deadline interrupts waiting actions with GUI_TIMEOUT and releases inputs', async () => {
+  const { backend, calls } = makeBackend();
+  const runner = new GuiRunner(backend, { deadline: Date.now() + 30 });
+  await runner.observe({ includeImage: false });
+  const started = Date.now();
+  await assert.rejects(() => runner.execute([{ type: 'wait', ms: 2000 }]), (error) => error.code === 'GUI_TIMEOUT');
+  assert.ok(Date.now() - started < 600);
+  assert.equal(calls.release, 1);
+  assert.equal(calls.execute.length, 0);
+});
+
+test('UI trees are bounded and long strings truncated before entering responses', async () => {
+  const children = Array.from({ length: 300 }, (_, i) => ({ id: 'n' + i, role: 'button', name: 'x'.repeat(300), value: 'v'.repeat(200) }));
+  const { backend } = makeBackend({ trees: [[{ id: 'root', role: 'window', name: 'App', children }]] });
+  const runner = new GuiRunner(backend);
+  const observation = await runner.observe({ mode: 'tree', includeImage: false, maxElements: 100 });
+  const count = (nodes) => nodes.reduce((n, node) => n + 1 + count(node.children ?? []), 0);
+  assert.equal(count(observation.tree), 100);
+  assert.equal(observation.treeTruncated, true);
+  const first = observation.tree[0].children[0];
+  assert.ok(first.name.length <= 121, `name length ${first.name.length}`);
+  assert.ok(first.value.length <= 81, `value length ${first.value.length}`);
+  assert.equal(first.id.length <= 80, true);
+});
+
+test('typed text is redacted from echoed gui_act outcomes', async () => {
+  process.env.BRC_GUI_ENABLED = '1';
+  const { backend, calls } = makeBackend();
+  setGuiBackend(backend);
+  const out = await callTool('gui_act', { actions: [{ type: 'type', text: 'hello-world' }], observe: false });
+  assert.ok(!out.isError, JSON.stringify(out.content));
+  assert.equal(calls.execute[0].text, 'hello-world', 'the driver still receives the real text');
+  assert.equal(out.structuredContent.executed[0].action.text, '<11 chars redacted>');
+  assert.equal(JSON.stringify(out).includes('hello-world'), false);
+  delete process.env.BRC_GUI_ENABLED;
+});
+
+test('final result builder keeps the serialized frame under the 512 KiB budget', () => {
+  const limit = 512 * 1024;
+  const image = { data: 'A'.repeat(340 * 1024), mimeType: 'image/png', width: 1000, height: 1000, encodedBytes: 255 * 1024 };
+  const tree = Array.from({ length: 500 }, (_, i) => ({ id: 'node-' + 'i'.repeat(70) + i, role: 'button', name: 'x'.repeat(120) + i, value: 'v'.repeat(80) }));
+  const observation = {
+    frameId: 'f', screenHash: 'h', mode: 'tree', requestedMode: 'tree', driver: 'fake', platform: 'linux', capturedAt: 0,
+    tree, imageMeta: { width: 1000, height: 1000, encodedBytes: 255 * 1024, mimeType: 'image/png', delivery: 'full' },
+  };
+  const imageNotice = { included: true, mimeType: 'image/png', width: 1000, height: 1000, encodedBytes: 255 * 1024 };
+  const fitted = finalizeGuiResult({ status: 'ok', observation: publicObservation(observation), image: imageNotice }, image);
+  assert.ok(Buffer.byteLength(JSON.stringify(fitted), 'utf8') <= limit);
+  assert.equal(fitted.structuredContent.image.included, false);
+  assert.equal(fitted.structuredContent.image.omitted, 'frame_budget');
+  assert.equal(fitted.structuredContent.observation.imageMeta.omitted, 'frame_budget');
+  assert.equal(fitted.content.some((block) => block.type === 'image'), false);
+
+  const huge = finalizeGuiResult({ status: 'ok', junk: 'z'.repeat(600 * 1024) }, undefined);
+  assert.ok(Buffer.byteLength(JSON.stringify(huge), 'utf8') <= limit);
+  assert.equal(huge.structuredContent.omitted, 'frame_budget');
+  assert.equal(huge.structuredContent.error.code, 'RESULT_TOO_LARGE');
 });

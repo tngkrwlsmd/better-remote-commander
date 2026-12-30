@@ -14,6 +14,7 @@
  *   K ctrl+c                    key combination
  *   W 500                       wait milliseconds
  */
+import { GUI_LIMITS } from 'brc-shared';
 import { AgentError } from './errors.js';
 import { GuiActionSchema, type GuiAction } from './gui-actions.js';
 
@@ -170,21 +171,29 @@ export function parseGuiActionLine(statement: string): GuiAction {
   return validate(parseStatement(statement.trim()), 0);
 }
 
-/** Parse compact statements and/or structured action objects into normalized GUI actions. */
-export function parseGuiActions(input: string | Array<string | GuiAction> | GuiAction): GuiAction[] {
+/**
+ * Parse compact statements and/or structured action objects into normalized GUI actions.
+ * The total action count is capped after compact expansion (one string may hold many statements).
+ */
+export function parseGuiActions(input: string | Array<string | GuiAction> | GuiAction, options: { maxActions?: number } = {}): GuiAction[] {
+  const limit = options.maxActions ?? GUI_LIMITS.maxActionsPerCall;
   const items = Array.isArray(input) ? input : [input];
   const actions: GuiAction[] = [];
+  const push = (action: GuiAction) => {
+    if (actions.length >= limit) throw new GuiActionParseError(`The batch exceeds the maximum of ${limit} actions.`, limit);
+    actions.push(action);
+  };
   for (const item of items) {
     if (typeof item === 'string') {
       for (const statement of splitStatements(item)) {
-        try { actions.push(validate(parseStatement(statement), actions.length)); }
+        try { push(validate(parseStatement(statement), actions.length)); }
         catch (error) {
           if (error instanceof GuiActionParseError && error.actionIndex === undefined) throw new GuiActionParseError(error.message.replace(/^Action \d+: /, ''), actions.length);
           throw error;
         }
       }
     } else {
-      actions.push(validate(item, actions.length));
+      push(validate(item, actions.length));
     }
   }
   if (!actions.length) throw new GuiActionParseError('No GUI actions were provided.');

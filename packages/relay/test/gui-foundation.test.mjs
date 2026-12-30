@@ -21,9 +21,15 @@ test('sensitive GUI actions are classified at L4 without exposing input text', (
     [{ actions: ['K alt+f4'] }, 'gui_close_window_shortcut'],
     [{ actions: [{ type: 'key', keys: 'delete' }] }, 'gui_delete_key'],
     [{ actions: [{ type: 'type', text: 'password: PRIVATE_FIXTURE_SECRET' }] }, 'gui_secret_input'],
+    [{ actions: [{ type: 'type', text: '관리자 비밀번호를 입력하세요' }] }, 'gui_secret_input'],
     [{ actions: [{ type: 'type', text: 'rm -rf /tmp/PRIVATE_FIXTURE_DIR' }] }, 'gui_delete_command'],
     [{ actions: [{ type: 'type', text: 'FORMat C:' }] }, 'gui_disk_command'],
     [{ actions: [{ type: 'click', x: 1, y: 1, sensitive: true }] }, 'gui_flagged_sensitive'],
+    [{ actions: [{ type: 'key', keys: 'Shift+Ctrl+Del' }] }, 'gui_delete_key'],
+    [{ actions: [{ type: 'key', keys: 'Control_L+Alt_L+Delete' }] }, 'gui_secure_attention_shortcut'],
+    [{ actions: [{ type: 'key', keys: 'Alt_L+F4' }] }, 'gui_close_window_shortcut'],
+    [{ actions: [{ type: 'key', keys: 'Meta_L+L' }] }, 'gui_system_window_shortcut'],
+    [{ actions: [{ type: 'key', keys: 'ctrl + alt + delete' }] }, 'gui_secure_attention_shortcut'],
   ];
   for (const [args, reason] of cases) {
     const finding = assess('gui_act', args);
