@@ -33,8 +33,9 @@ ARG SOURCE_REVISION=unknown
 ARG SOURCE_TREE=unknown
 LABEL org.opencontainers.image.revision="${SOURCE_REVISION}" io.brc.source.tree="${SOURCE_TREE}"
 ENV NODE_ENV=production PORT=3000 HOST=0.0.0.0 BRC_DB=/data/relay.sqlite
-# Alpine 보안 패치(예: busybox CVE)를 빌드 시점의 최신 패치 버전으로 받는다.
-RUN apk upgrade --no-cache busybox && addgroup -S rdp && adduser -S rdp -G rdp && mkdir -p /data && chown rdp:rdp /data
+# rdp must keep uid 100 / gid 101 (existing /data volume owner). busybox >= 1.38.0-r13
+# creates klogd with those IDs from its trigger when free, so upgrade busybox last.
+RUN addgroup -S rdp && adduser -S rdp -G rdp && mkdir -p /data && chown rdp:rdp /data && apk upgrade --no-cache busybox
 WORKDIR /app
 COPY --from=build --chown=rdp:rdp /out .
 USER rdp
