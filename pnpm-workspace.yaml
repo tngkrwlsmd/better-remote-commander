@@ -19,10 +19,11 @@ overrides:
   'exceljs>unzipper': '0.12.5'
   'exceljs>uuid': '11.1.1'
   'exceljs>archiver': '7.0.1'
-  'archiver-utils>glob': '14.0.9'
+  'archiver-utils>glob': '15.0.20'
   'md-to-pdf>puppeteer': '26.1.0'
   'semver@>=7.0.0 <7.8.6': '7.8.6'
-  'minimatch@>=11.0.0 <11.0.25': '11.0.25'
+  'minimatch@>=11.0.0 <11.0.31': '11.0.31'
+  'js-yaml@>=3.0.0 <3.15.3': '3.15.3'
 patchedDependencies:
   archiver-utils@5.0.2: patches/archiver-utils@5.0.2.patch
   md-to-pdf@5.2.5: patches/md-to-pdf@5.2.5.patch
