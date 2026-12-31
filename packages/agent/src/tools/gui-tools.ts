@@ -26,7 +26,7 @@ import { guiRunner } from '../runtime/gui-runner.js';
 import { guiPlanner } from '../runtime/gui-planner.js';
 import { runGuiLoop } from '../runtime/gui-loop.js';
 import {
-  guiBackend, type GuiActionOutcome, type GuiBackend, type GuiCapabilities, type GuiFrameImage, type GuiImageDelivery, type GuiObservation, type GuiObserveRequest, type GuiRect,
+  guiBackend, checkPasswordFieldTyping, type GuiActionOutcome, type GuiBackend, type GuiCapabilities, type GuiFrameImage, type GuiImageDelivery, type GuiObservation, type GuiObserveRequest, type GuiRect, type GuiTiming,
 } from '../runtime/gui-drivers/index.js';
 
 const IntCoord = z.number().int().min(0).max(100_000);
@@ -181,6 +181,16 @@ export function observationResult(observation: GuiObservation, extra: Record<str
   return finalizeGuiResult(summary, image, isError);
 }
 
+/** Attach per-stage timings to a GUI tool result as `_meta.guiTiming` (ms, rounded to 0.01). */
+export function withGuiTiming(output: ToolResult, timing: GuiTiming): ToolResult {
+  const clean: Record<string, number> = {};
+  for (const [key, value] of Object.entries(timing)) {
+    if (typeof value === 'number' && Number.isFinite(value)) clean[key] = Math.round(value * 100) / 100;
+  }
+  if (!Object.keys(clean).length) return output;
+  return { ...output, _meta: { ...(output._meta ?? {}), guiTiming: clean } };
+}
+
 /** Compare the freshly observed state with the caller's expected state before any input is sent. */
 export function staleStateError(
   current: Pick<GuiObservation, 'frameId' | 'windowId' | 'screenHash'>,
@@ -233,8 +243,10 @@ export async function handleGuiObserve(raw: unknown): Promise<ToolResult> {
     ...(args.region ? { roi: args.region as GuiRect } : {}),
   };
   try {
+    const observeStarted = Date.now();
     const observation = await guiRunner(ready.backend).observe(request);
-    return observationResult(observation, { status: 'ok', driver: ready.capabilities.driver });
+    const observeMs = Date.now() - observeStarted;
+    return withGuiTiming(observationResult(observation, { status: 'ok', driver: ready.capabilities.driver }), { ...(observation.timing ?? {}), observeMs });
   } catch (error) {
     checkCancelled();
     if (error instanceof AgentError) throw error;
@@ -256,19 +268,43 @@ export async function handleGuiAct(raw: unknown): Promise<ToolResult> {
   if ('failure' in ready) return ready.failure;
   const runner = guiRunner(ready.backend);
 
-  // Pre-action screen state validation: capture the current state and compare before acting.
+  // Focused password-field guard (UIA IsPassword): block typing before any keystroke is sent.
+  const passwordGuard = await checkPasswordFieldTyping(ready.backend, actions, policy.allowSensitive);
+  if (passwordGuard.blocked) {
+    return guiError('GUI_CONFIRMATION_REQUIRED', passwordGuard.reason ?? 'A password field is focused; typing is blocked unless the owner allowed sensitive GUI actions.', { reasons: ['gui_secret_input'], passwordField: true });
+  }
+
+  // Pre-action screen state validation: compare the current state before any input is sent.
+  // A driver with a cheap probe() (windows-native) verifies expectedWindowId without a screenshot.
   let baseline: GuiObservation | undefined;
+  let preCheckMs: number | undefined;
   if (args.expectedFrameId || args.expectedWindowId) {
-    try { baseline = await runner.observe({ mode: 'image', includeImage: false }); }
-    catch (error) {
-      if (error instanceof AgentError) throw error;
-      return guiError('GUI_CAPTURE_FAILED', `Screen state could not be verified before acting: ${messageOf(error)}`);
+    const preCheckStarted = Date.now();
+    let current: Pick<GuiObservation, 'frameId' | 'windowId' | 'screenHash'>;
+    if (!args.expectedFrameId && args.expectedWindowId && typeof ready.backend.probe === 'function') {
+      try {
+        const probe = await ready.backend.probe();
+        current = { frameId: probe.frameId ?? '', windowId: probe.windowId, screenHash: probe.screenHash ?? '' };
+      } catch (error) {
+        if (error instanceof AgentError) throw error;
+        return guiError('GUI_CAPTURE_FAILED', `Screen state could not be verified before acting: ${messageOf(error)}`);
+      }
+    } else {
+      try { baseline = await runner.observe({ mode: 'image', includeImage: false }); }
+      catch (error) {
+        if (error instanceof AgentError) throw error;
+        return guiError('GUI_CAPTURE_FAILED', `Screen state could not be verified before acting: ${messageOf(error)}`);
+      }
+      current = baseline;
     }
-    const stale = staleStateError(baseline, args);
+    preCheckMs = Date.now() - preCheckStarted;
+    const stale = staleStateError(current, args);
     if (stale) return stale;
   }
 
+  const executeStarted = Date.now();
   const report = await runner.execute(actions, { stopOnError: args.stopOnError });
+  const executeMs = Date.now() - executeStarted;
   const executed = report.outcomes;
   const failed = executed.some((item) => !item.ok);
   const baseExtra: Record<string, unknown> = {
@@ -279,11 +315,14 @@ export async function handleGuiAct(raw: unknown): Promise<ToolResult> {
     return guiError('GUI_REPEAT_LOOP', report.escalation.message, { ...baseExtra, status: 'escalated' });
   }
   if (!args.observe) {
-    return result({ status: failed ? 'partial' : 'ok', ...baseExtra }, failed || report.stoppedEarly);
+    return withGuiTiming(result({ status: failed ? 'partial' : 'ok', ...baseExtra }, failed || report.stoppedEarly), { ...(preCheckMs !== undefined ? { preCheckMs } : {}), executeMs });
   }
   try {
+    const observeStarted = Date.now();
     const observation = await runner.observe({ mode: 'image', includeImage: true, ...(baseline ? { sinceFrameId: baseline.frameId } : {}) });
-    return observationResult(observation, { status: failed ? 'partial' : 'ok', ...baseExtra }, failed);
+    const observeMs = Date.now() - observeStarted;
+    const output = observationResult(observation, { status: failed ? 'partial' : 'ok', ...baseExtra }, failed);
+    return withGuiTiming(output, { ...(preCheckMs !== undefined ? { preCheckMs } : {}), executeMs, ...(observation.timing ?? {}), observeMs });
   } catch (error) {
     if (error instanceof AgentError && (error.code === 'GUI_EMERGENCY_STOP' || error.code === 'CANCELLED')) throw error;
     return guiError('GUI_CAPTURE_FAILED', `Actions ran but the final screen state could not be observed: ${messageOf(error)}`, baseExtra);

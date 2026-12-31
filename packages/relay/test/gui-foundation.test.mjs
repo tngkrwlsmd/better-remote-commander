@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { assess, POLICY_VERSION } from '../dist/mcp/operation-risk.js';
 import { checkGuiInvocation } from '../dist/mcp/gui-access.js';
+import { guiRunCallTimeoutMs } from '../dist/mcp/invoke.js';
 import { readOnlyToolAllowed, readOnlyToolListed } from '../dist/mcp/server.js';
 
 test('GUI observation risk levels: observe L1, act L2, sensitive act L4', () => {
@@ -73,4 +74,14 @@ test('relay GUI access check: read scope observes only, full scope needs run lim
   assert.equal(readOnlyToolListed('gui_run'), false);
   assert.equal(readOnlyToolAllowed('gui_act', {}), false);
   assert.equal(readOnlyToolAllowed('gui_run', { goal: 'x', maxSteps: 1, timeoutMs: 1000 }), false);
+});
+
+test('gui_run relay call timeout follows its own timeoutMs beyond the 120s default', () => {
+  assert.equal(guiRunCallTimeoutMs({ timeoutMs: 30_000 }), 45_000);
+  assert.equal(guiRunCallTimeoutMs({ timeoutMs: 180_000 }), 195_000);
+  assert.equal(guiRunCallTimeoutMs({ timeoutMs: 300_000 }), 310_000);
+  assert.equal(guiRunCallTimeoutMs({ timeoutMs: 0 }), undefined);
+  assert.equal(guiRunCallTimeoutMs({ timeoutMs: 300_001 }), undefined);
+  assert.equal(guiRunCallTimeoutMs({ timeoutMs: 1500.5 }), undefined);
+  assert.equal(guiRunCallTimeoutMs({}), undefined);
 });

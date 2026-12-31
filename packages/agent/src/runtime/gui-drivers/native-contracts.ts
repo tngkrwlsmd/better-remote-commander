@@ -70,6 +70,8 @@ export function nativeGuiContract(id: string): GuiNativeContract | undefined {
 export interface GuiNativeBackendProvider {
   id: string;
   platform: NodeJS.Platform;
+  /** When present, auto mode only selects this provider if it returns true (e.g. the helper binary exists). */
+  isAvailable?(env: NodeJS.ProcessEnv): boolean;
   create(env: NodeJS.ProcessEnv): GuiBackend;
 }
 

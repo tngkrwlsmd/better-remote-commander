@@ -1,0 +1,509 @@
+/**
+ * Native Windows GUI driver: spawns the bundled Rust helper (`brc-gui-helper.exe`, static CRT)
+ * and speaks its length-prefixed stdio protocol.
+ *
+ *   request  `[u32 LE len][UTF-8 JSON]`
+ *   response `[u32 LE len][UTF-8 JSON header][u8 hasPayload][payload bytes]`
+ *
+ * Capabilities: DXGI Desktop Duplication capture with GDI BitBlt fallback, WIC JPEG encoding,
+ * SendInput scan-code keys / Unicode typing / mouse / wheel, release_all sweep and a lightweight
+ * UIA foreground + focused-element `IsPassword` probe. No npm dependency, no network access.
+ *
+ * Process lifetime: the helper starts lazily on the first call, is restarted after a crash, and is
+ * killed on timeout (the next release_all call starts a fresh helper whose sweep clears held keys).
+ */
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AgentError } from '../errors.js';
+import type { GuiAction } from '../gui-actions.js';
+import { fitFrameToBudget, frameBudgetBytes, type FrameOutput } from './gui-image.js';
+import type {
+  GuiActionOutcome, GuiBackend, GuiCapabilities, GuiFrameImage, GuiObservation, GuiObservationMode, GuiObserveRequest,
+  GuiProbeResult, GuiRect,
+} from './types.js';
+
+export const WINDOWS_NATIVE_DRIVER_ID = 'windows-native';
+export const GUI_HELPER_VERSION_PREFIX = 'brc-gui-helper ';
+const MAX_HEADER_BYTES = 1024 * 1024;
+const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
+
+const DEFAULT_TIMEOUTS: Record<string, number> = {
+  status: 3000,
+  probe: 3000,
+  capture: 8000,
+  action: 20_000,
+  release_all: 4000,
+};
+
+export interface HelperResponse {
+  header: Record<string, unknown>;
+  payload?: Buffer;
+}
+
+export interface WindowsNativeDriverOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  /** Explicit helper path (or a .mjs fake helper for tests). Overrides path discovery. */
+  helperPath?: string;
+  now?: () => number;
+  fitFrame?: (input: { data: string; mimeType: string; width?: number; height?: number }) => Promise<FrameOutput>;
+  /** Called after a helper crash/timeout so tests can observe restarts. */
+  onRestart?: (reason: string) => void;
+  /** Per-command request timeouts in ms (tests shorten these). */
+  timeouts?: Partial<Record<string, number>>;
+}
+
+function messageOf(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 500);
+}
+
+/** Candidate helper locations in priority order. */
+export function helperCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
+  const list: string[] = [];
+  const override = (env.BRC_GUI_HELPER_PATH ?? '').trim();
+  if (override) list.push(override);
+  try {
+    // dist/runtime/gui-drivers/windows-native-driver.js -> dist/native/win32-x64/brc-gui-helper.exe
+    list.push(fileURLToPath(new URL('../../native/win32-x64/brc-gui-helper.exe', import.meta.url)));
+  } catch { /* not resolvable as URL (unusual bundling) */ }
+  list.push(path.resolve(process.cwd(), 'native', 'win-gui', 'target', 'release', 'brc-gui-helper.exe'));
+  list.push(path.resolve(process.cwd(), 'native', 'win-gui', 'target', 'x86_64-pc-windows-msvc', 'release', 'brc-gui-helper.exe'));
+  return [...new Set(list)];
+}
+
+/** Resolve the helper path: explicit override first, otherwise the first existing candidate. */
+export function resolveHelperPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const override = (env.BRC_GUI_HELPER_PATH ?? '').trim();
+  if (override) return override;
+  return helperCandidates(env).find((candidate) => existsSync(candidate));
+}
+
+/** True when a helper binary (or a test fixture script via BRC_GUI_HELPER_PATH) is present. */
+export function helperAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
+  const resolved = resolveHelperPath(env);
+  return !!resolved && existsSync(resolved);
+}
+
+function errorFromHeader(header: Record<string, unknown>, fallback = 'GUI_HELPER_FAILED'): AgentError {
+  const err = header.error as { code?: unknown; message?: unknown } | undefined;
+  const code = typeof err?.code === 'string' && err.code ? err.code : fallback;
+  const message = typeof err?.message === 'string' && err.message ? err.message : 'The GUI helper reported an error.';
+  return new AgentError(code, message);
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+export class WindowsNativeDriver implements GuiBackend {
+  readonly id = WINDOWS_NATIVE_DRIVER_ID;
+  private readonly platform: NodeJS.Platform;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly explicitHelperPath?: string;
+  private readonly now: () => number;
+  private readonly fitFrame?: WindowsNativeDriverOptions['fitFrame'];
+  private readonly onRestart?: (reason: string) => void;
+  private readonly timeouts: Record<string, number>;
+  private lastScreen?: { width: number; height: number };
+
+  private child?: ChildProcessWithoutNullStreams;
+  private pending?: { resolve: (value: HelperResponse) => void; reject: (error: Error) => void; timer: NodeJS.Timeout; command: string };
+  private rx: Buffer = Buffer.alloc(0);
+  private stderrTail = '';
+  private everStarted = false;
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(options: WindowsNativeDriverOptions = {}) {
+    this.platform = options.platform ?? process.platform;
+    this.env = options.env ?? process.env;
+    this.explicitHelperPath = options.helperPath;
+    this.now = options.now ?? Date.now;
+    this.fitFrame = options.fitFrame;
+    this.onRestart = options.onRestart;
+    const mergedTimeouts: Record<string, number> = { ...DEFAULT_TIMEOUTS };
+    for (const [key, value] of Object.entries(options.timeouts ?? {})) {
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) mergedTimeouts[key] = value;
+    }
+    this.timeouts = mergedTimeouts;
+  }
+
+  private helperPath(): string | undefined {
+    if (this.explicitHelperPath) return this.explicitHelperPath;
+    return resolveHelperPath(this.env);
+  }
+
+  private ensureChild(): ChildProcessWithoutNullStreams {
+    if (this.child && this.child.exitCode === null && !this.child.killed) return this.child;
+    const helperPath = this.helperPath();
+    if (!helperPath) {
+      throw new AgentError('GUI_UNSUPPORTED', 'The native Windows GUI helper (brc-gui-helper.exe) was not found. Install an agent build that bundles it or set BRC_GUI_HELPER_PATH.');
+    }
+    if (!existsSync(helperPath)) {
+      throw new AgentError('GUI_UNSUPPORTED', `The native Windows GUI helper was not found at ${helperPath}.`);
+    }
+    // Test fixtures (and dev wrappers) are JavaScript scripts run through the bundled node runtime.
+    const isScript = /\.(?:m?js|cjs)$/i.test(helperPath);
+    const command = isScript ? process.execPath : helperPath;
+    const args = isScript ? [helperPath] : [];
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: this.env });
+    } catch (error) {
+      throw new AgentError('GUI_HELPER_UNAVAILABLE', `Could not start the GUI helper: ${messageOf(error)}`);
+    }
+    this.child = child;
+    this.rx = Buffer.alloc(0);
+    this.stderrTail = '';
+    this.everStarted = true;
+    child.stdout.on('data', (chunk: Buffer) => this.onStdout(chunk));
+    child.stderr.on('data', (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-2000);
+    });
+    child.stdin.on('error', () => { /* EPIPE after a helper crash is surfaced by the pending request */ });
+    child.on('error', (error) => this.onChildGone(child, `GUI helper process error: ${messageOf(error)}`));
+    child.on('exit', (code, signal) => {
+      const tail = this.stderrTail.trim().slice(0, 300);
+      this.onChildGone(child, `GUI helper exited (code ${code ?? 'null'}, signal ${signal ?? 'null'})${tail ? `: ${tail}` : ''}`);
+    });
+    return child;
+  }
+
+  private onChildGone(child: ChildProcessWithoutNullStreams, reason: string): void {
+    if (this.child !== child) return;
+    this.child = undefined;
+    this.rx = Buffer.alloc(0);
+    const pending = this.pending;
+    if (pending) {
+      this.pending = undefined;
+      clearTimeout(pending.timer);
+      this.onRestart?.(reason);
+      pending.reject(new AgentError('GUI_HELPER_CRASHED', reason));
+    }
+  }
+
+  private killChild(reason: string): void {
+    const child = this.child;
+    this.child = undefined;
+    this.rx = Buffer.alloc(0);
+    const pending = this.pending;
+    if (pending) {
+      this.pending = undefined;
+      clearTimeout(pending.timer);
+      this.onRestart?.(reason);
+      pending.reject(new AgentError(reason.includes('timed out') ? 'GUI_HELPER_TIMEOUT' : 'GUI_HELPER_CRASHED', reason));
+    }
+    try { child?.kill(); } catch { /* already gone */ }
+  }
+
+  private onStdout(chunk: Buffer): void {
+    this.rx = this.rx.length ? Buffer.concat([this.rx, chunk]) : chunk;
+    this.drainFrames();
+  }
+
+  private protocolError(message: string): void {
+    this.killChild(`GUI helper protocol error: ${message}`);
+  }
+
+  private drainFrames(): void {
+    for (;;) {
+      if (this.rx.length < 4) return;
+      const headerLen = this.rx.readUInt32LE(0);
+      if (headerLen === 0 || headerLen > MAX_HEADER_BYTES) return this.protocolError('invalid header length');
+      if (this.rx.length < 4 + headerLen) return;
+      let header: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(this.rx.subarray(4, 4 + headerLen).toString('utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return this.protocolError('header is not an object');
+        header = parsed as Record<string, unknown>;
+      } catch {
+        return this.protocolError('header is not valid JSON');
+      }
+      let offset = 4 + headerLen;
+      if (this.rx.length < offset + 1) return;
+      const hasPayload = this.rx[offset] === 1;
+      offset += 1;
+      let payload: Buffer | undefined;
+      if (hasPayload) {
+        const payloadBytes = Number(header.payloadBytes);
+        if (!Number.isInteger(payloadBytes) || payloadBytes < 0 || payloadBytes > MAX_PAYLOAD_BYTES) {
+          return this.protocolError('invalid payload length');
+        }
+        if (this.rx.length < offset + payloadBytes) return;
+        payload = Buffer.from(this.rx.subarray(offset, offset + payloadBytes));
+        offset += payloadBytes;
+      }
+      this.rx = offset >= this.rx.length ? Buffer.alloc(0) : Buffer.from(this.rx.subarray(offset));
+      const pending = this.pending;
+      if (!pending) continue; // stray frame from a previously timed-out request
+      this.pending = undefined;
+      clearTimeout(pending.timer);
+      pending.resolve({ header, payload });
+    }
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task, task);
+    this.queue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private request(message: Record<string, unknown>, timeoutMs?: number): Promise<HelperResponse> {
+    return this.enqueue(() => this.sendRequest(message, timeoutMs));
+  }
+
+  private sendRequest(message: Record<string, unknown>, timeoutMs?: number): Promise<HelperResponse> {
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = this.ensureChild();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const command = String(message.cmd ?? '');
+    const timeout = timeoutMs ?? this.timeouts[command] ?? 5000;
+    const body = Buffer.from(JSON.stringify(message), 'utf8');
+    const prefix = Buffer.alloc(4);
+    prefix.writeUInt32LE(body.length, 0);
+    return new Promise<HelperResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending?.timer !== timer) return;
+        this.pending = undefined;
+        this.onRestart?.(`GUI helper timed out while handling ${command}`);
+        this.killChild(`GUI helper timed out after ${timeout} ms while handling ${command}`);
+        reject(new AgentError('GUI_HELPER_TIMEOUT', `The GUI helper did not answer '${command}' within ${timeout} ms; the helper was restarted.`));
+      }, timeout);
+      this.pending = { resolve, reject, timer, command };
+      try {
+        child.stdin.write(Buffer.concat([prefix, body]));
+      } catch (error) {
+        this.pending = undefined;
+        clearTimeout(timer);
+        this.killChild(`GUI helper request could not be sent: ${messageOf(error)}`);
+        reject(new AgentError('GUI_HELPER_CRASHED', `Could not send the request to the GUI helper: ${messageOf(error)}`));
+      }
+    });
+  }
+
+  async capabilities(): Promise<GuiCapabilities> {
+    const base = { driver: this.id, platform: this.platform, display: true, tree: true, image: true, input: true, permissions: 'granted' as const };
+    if (this.platform !== 'win32') {
+      return {
+        ...base, display: false, tree: false, image: false, input: false, permissions: 'unknown', status: 'unsupported',
+        reason: 'The native Windows GUI helper (windows-native) runs only on Windows.',
+        userAction: 'Use the computer-use-mcp compatibility driver on this platform (BRC_GUI_BACKEND=computer-use-mcp).',
+      };
+    }
+    const helperPath = this.helperPath();
+    if (!helperPath || !existsSync(helperPath)) {
+      return {
+        ...base, tree: false, image: false, input: false, permissions: 'unknown', status: 'unsupported',
+        reason: helperPath
+          ? `The native Windows GUI helper was not found at ${helperPath}.`
+          : 'The native Windows GUI helper (brc-gui-helper.exe) is not bundled in this agent build.',
+        userAction: 'Install an agent build that includes dist/native/win32-x64/brc-gui-helper.exe, or set BRC_GUI_HELPER_PATH to the helper binary.',
+      };
+    }
+    let response: HelperResponse;
+    try {
+      response = await this.request({ cmd: 'status' });
+    } catch (error) {
+      return {
+        ...base, tree: false, image: false, input: false, permissions: 'unknown', status: 'unsupported',
+        reason: `The native Windows GUI helper could not start: ${messageOf(error)}`,
+        userAction: 'Check that the helper binary matches this agent build (brc-gui-helper.exe --version) and that antivirus/policy is not blocking it.',
+      };
+    }
+    const header = response.header;
+    if (header.ok !== true) {
+      const err = errorFromHeader(header, 'GUI_HELPER_FAILED');
+      return { ...base, tree: false, image: false, input: false, permissions: 'unknown', status: 'needs-user', reason: err.message, userAction: 'Complete the helper requirement on this device and retry.' };
+    }
+    const session = (header.session ?? {}) as Record<string, unknown>;
+    const interactive = session.interactive === true && session.desktopAccessible === true;
+    if (!interactive) {
+      const reason = typeof session.reason === 'string' && session.reason
+        ? session.reason
+        : `The helper session is not the interactive console session (session ${String(session.sessionId ?? '?')}, active ${String(session.activeConsoleSessionId ?? '?')}).`;
+      return {
+        ...base, status: 'needs-user', permissions: 'needed', reason,
+        userAction: 'Run the BRC agent in the logged-in user session (not as a Windows service in session 0) and unlock the desktop.',
+      };
+    }
+    const screen = (header.screen ?? {}) as Record<string, unknown>;
+    const scale = finiteNumber(screen.scale);
+    const notes = [
+      `Native Windows helper ${String(header.version ?? '?')} (protocol ${String(header.protocol ?? '?')}): DXGI Desktop Duplication with GDI fallback, WIC JPEG, SendInput scan-code input and a UIA IsPassword probe (no full accessibility tree).`,
+    ];
+    if (scale !== undefined && scale !== 1) notes.push(`Display scale is ${scale}x (per-monitor DPI aware).`);
+    return { ...base, status: 'ready', permissions: 'granted', notes };
+  }
+
+  /** Map a helper `probe` response to the GuiProbeResult contract. */
+  private probeFromHeader(header: Record<string, unknown>): GuiProbeResult {
+    const rect = header.windowRect as Record<string, unknown> | undefined;
+    const screen = header.screen as Record<string, unknown> | undefined;
+    const cursor = header.cursor as Record<string, unknown> | undefined;
+    const probe: GuiProbeResult = {
+      isPassword: header.isPassword === true,
+      isPasswordKnown: header.isPasswordKnown === true,
+      capturedAt: this.now(),
+    };
+    if (typeof header.frameId === 'string' && header.frameId) probe.frameId = header.frameId;
+    if (typeof header.screenHash === 'string' && header.screenHash) probe.screenHash = header.screenHash;
+    if (header.windowId !== undefined && header.windowId !== null) probe.windowId = String(header.windowId);
+    if (typeof header.windowTitle === 'string') probe.windowTitle = header.windowTitle;
+    if (rect && finiteNumber(rect.width) !== undefined && finiteNumber(rect.height) !== undefined) {
+      probe.windowRect = { x: Number(rect.x ?? 0), y: Number(rect.y ?? 0), width: Number(rect.width), height: Number(rect.height) } as GuiRect;
+    }
+    if (finiteNumber(header.pid) !== undefined) probe.pid = Number(header.pid);
+    if (screen && finiteNumber(screen.width) !== undefined && finiteNumber(screen.height) !== undefined) {
+      probe.screen = { width: Number(screen.width), height: Number(screen.height), ...(finiteNumber(screen.scale) !== undefined ? { scale: Number(screen.scale) } : {}) };
+    }
+    if (cursor && finiteNumber(cursor.x) !== undefined && finiteNumber(cursor.y) !== undefined) {
+      probe.cursor = { x: Number(cursor.x), y: Number(cursor.y) };
+    }
+    if (typeof header.changed === 'boolean') probe.changed = header.changed;
+    if (finiteNumber(header.ms) !== undefined) probe.ms = Number(header.ms);
+    return probe;
+  }
+
+  async probe(): Promise<GuiProbeResult> {
+    const response = await this.request({ cmd: 'probe' });
+    const header = response.header;
+    if (header.ok !== true) throw errorFromHeader(header, 'GUI_PROBE_FAILED');
+    return this.probeFromHeader(header);
+  }
+
+  private async fit(input: { data: string; mimeType: string; width?: number; height?: number }): Promise<FrameOutput> {
+    if (this.fitFrame) return this.fitFrame(input);
+    return fitFrameToBudget(input, { env: this.env });
+  }
+
+  async observe(request: GuiObserveRequest = {}): Promise<GuiObservation> {
+    const requestedMode: GuiObservationMode = request.mode ?? 'hybrid';
+    const includeImage = request.includeImage !== false;
+    const response = await this.request({ cmd: 'capture', format: 'jpeg', quality: 75, includeImage });
+    const header = response.header;
+    if (header.ok !== true) throw errorFromHeader(header, 'GUI_CAPTURE_FAILED');
+    const width = Number(header.width);
+    const height = Number(header.height);
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+      throw new AgentError('GUI_CAPTURE_FAILED', 'The GUI helper returned an invalid frame size.');
+    }
+    const screenMeta = (header.screen ?? {}) as Record<string, unknown>;
+    const scale = finiteNumber(screenMeta.scale);
+    const cursorMeta = (header.cursor ?? {}) as Record<string, unknown>;
+    const screenHash = typeof header.screenHash === 'string' ? header.screenHash : '';
+    const frameId = typeof header.frameId === 'string' ? header.frameId : '';
+    if (!screenHash || !frameId) throw new AgentError('GUI_CAPTURE_FAILED', 'The GUI helper returned no frame hash.');
+    const notes: string[] = [];
+    const effectiveMode: GuiObservationMode = requestedMode === 'tree' ? 'image' : requestedMode;
+    if (requestedMode === 'tree') notes.push('windows-native exposes only a lightweight UIA probe (no accessibility tree); tree mode fell back to an image observation.');
+    if (header.source === 'gdi') notes.push('Captured with the GDI BitBlt fallback (DXGI Desktop Duplication was unavailable).');
+    if (header.isPassword === true) notes.push('The focused element is a password field (UIA IsPassword); typing is blocked unless the owner allowed sensitive GUI actions.');
+    const observation: GuiObservation = {
+      frameId, screenHash, mode: effectiveMode, requestedMode, driver: this.id, platform: this.platform,
+      windowId: header.windowId !== undefined && header.windowId !== null ? String(header.windowId) : undefined,
+      windowTitle: typeof header.windowTitle === 'string' ? header.windowTitle : undefined,
+      screen: { width, height, ...(scale !== undefined ? { scale } : {}) },
+      ...(finiteNumber(cursorMeta.x) !== undefined && finiteNumber(cursorMeta.y) !== undefined
+        ? { cursor: { x: Number(cursorMeta.x), y: Number(cursorMeta.y) } } : {}),
+      capturedAt: this.now(),
+      timing: {
+        ...(finiteNumber(header.captureMs) !== undefined ? { helperCaptureMs: Number(header.captureMs) } : {}),
+        ...(finiteNumber(header.encodeMs) !== undefined ? { helperEncodeMs: Number(header.encodeMs) } : {}),
+        ...(finiteNumber(header.totalMs) !== undefined ? { helperTotalMs: Number(header.totalMs) } : {}),
+      },
+    };
+    if (includeImage && response.payload && response.payload.length) {
+      const mimeType = typeof header.mimeType === 'string' && header.mimeType ? header.mimeType : 'image/jpeg';
+      const data = response.payload.toString('base64');
+      const budget = frameBudgetBytes(this.env);
+      if (response.payload.length <= budget) {
+        const image: GuiFrameImage = { data, mimeType, width, height, encodedBytes: response.payload.length };
+        observation.image = image;
+        observation.imageMeta = { width, height, encodedBytes: response.payload.length, mimeType, delivery: 'full' };
+      } else {
+        const fitted = await this.fit({ data, mimeType, width, height });
+        if (fitted.data) {
+          const image: GuiFrameImage = {
+            data: fitted.data, mimeType: fitted.mimeType,
+            width: fitted.width ?? width, height: fitted.height ?? height, encodedBytes: fitted.encodedBytes,
+          };
+          observation.image = image;
+          observation.imageMeta = { width: image.width, height: image.height, encodedBytes: fitted.encodedBytes, mimeType: fitted.mimeType, delivery: 'full' };
+          notes.push('The helper frame exceeded the image budget and was shrunk and re-encoded to stay under the 256 KiB frame budget (512 KiB result frame limit).');
+        } else {
+          observation.imageMeta = { width, height, encodedBytes: fitted.encodedBytes, mimeType, omitted: fitted.omitted ?? 'frame_budget' };
+          notes.push('The screenshot could not be brought under the frame budget and was omitted; only frame metadata is returned.');
+        }
+      }
+    }
+    this.lastScreen = { width, height };
+    if (notes.length) observation.notes = notes;
+    return observation;
+  }
+
+  async execute(actions: GuiAction[]): Promise<GuiActionOutcome[]> {
+    const outcomes: GuiActionOutcome[] = [];
+    let index = 0;
+    while (index < actions.length) {
+      const action = actions[index];
+      if (action.type === 'wait') {
+        const started = this.now();
+        await new Promise<void>((resolve) => setTimeout(resolve, action.ms));
+        outcomes.push({ index, action, ok: true, ms: Math.max(0, this.now() - started) });
+        index++;
+        continue;
+      }
+      const batch: Array<{ index: number; action: GuiAction }> = [];
+      while (index < actions.length && actions[index].type !== 'wait' && batch.length < 32) {
+        batch.push({ index, action: actions[index] });
+        index++;
+      }
+      let response: HelperResponse;
+      try {
+        response = await this.request({ cmd: 'action', actions: batch.map((item) => item.action) });
+      } catch (error) {
+        // A timeout or crash may have left keys/buttons held in the session: a fresh helper sweeps them.
+        await this.releaseAllInputs().catch(() => undefined);
+        throw error;
+      }
+      const header = response.header;
+      if (header.ok !== true) {
+        await this.releaseAllInputs().catch(() => undefined);
+        throw errorFromHeader(header, 'GUI_ACTION_FAILED');
+      }
+      const helperOutcomes = Array.isArray(header.outcomes) ? header.outcomes as Array<Record<string, unknown>> : [];
+      batch.forEach((item, position) => {
+        const helperOutcome = helperOutcomes[position] ?? {};
+        const ok = helperOutcome.ok === true;
+        const ms = finiteNumber(helperOutcome.ms) ?? 0;
+        outcomes.push({
+          index: item.index, action: item.action, ok, ms,
+          ...(ok ? {} : { error: typeof helperOutcome.error === 'string' ? helperOutcome.error.slice(0, 600) : 'GUI_ACTION_FAILED' }),
+        });
+      });
+    }
+    return outcomes;
+  }
+
+  async releaseAllInputs(): Promise<void> {
+    if (!this.everStarted && !this.child) return; // nothing was ever pressed by this driver instance
+    try {
+      await this.request({ cmd: 'release_all' }, this.timeouts.release_all ?? DEFAULT_TIMEOUTS.release_all);
+    } catch {
+      // The previous helper may have died; start a fresh one and sweep again (SendInput is session-wide).
+      try { await this.request({ cmd: 'release_all' }, this.timeouts.release_all ?? DEFAULT_TIMEOUTS.release_all); } catch { /* best effort */ }
+    }
+  }
+
+  /** Stop the helper process (tests and shutdown). The next call respawns it lazily. */
+  dispose(): void {
+    const child = this.child;
+    this.child = undefined;
+    this.pending = undefined;
+    try { child?.kill(); } catch { /* already gone */ }
+  }
+}

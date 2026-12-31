@@ -75,6 +75,36 @@ export interface GuiObserveRequest {
   roi?: GuiRect;
 }
 
+/** Optional lightweight probe (no screenshot): active window, screen, cursor and focused-element state. */
+export interface GuiProbeResult {
+  frameId?: string;
+  screenHash?: string;
+  windowId?: string;
+  windowTitle?: string;
+  windowRect?: GuiRect;
+  pid?: number;
+  screen?: { width: number; height: number; scale?: number };
+  cursor?: { x: number; y: number };
+  /** True when UIA reports that the focused element is a password field (`UIA_IsPasswordPropertyId`). */
+  isPassword: boolean;
+  isPasswordKnown?: boolean;
+  /** Desktop dirty metadata (DXGI) since the last capture; undefined when unknown. */
+  changed?: boolean;
+  ms?: number;
+  capturedAt: number;
+}
+
+/** Per-stage millisecond timings surfaced in `_meta.guiTiming` and `observation.timing`. */
+export interface GuiTiming {
+  helperProbeMs?: number;
+  helperCaptureMs?: number;
+  helperEncodeMs?: number;
+  helperTotalMs?: number;
+  observeMs?: number;
+  preCheckMs?: number;
+  executeMs?: number;
+}
+
 export interface GuiObservation {
   frameId: string;
   screenHash: string;
@@ -95,6 +125,7 @@ export interface GuiObservation {
   sinceFrameId?: string;
   diff?: GuiFrameDiff;
   notes?: string[];
+  timing?: GuiTiming;
   capturedAt: number;
 }
 
@@ -113,4 +144,6 @@ export interface GuiBackend {
   execute(actions: GuiAction[]): Promise<GuiActionOutcome[]>;
   /** Release every held key/mouse button. Called on cancel, error, timeout and emergency stop. */
   releaseAllInputs(): Promise<void>;
+  /** Optional cheap probe (no screenshot) for stale-window checks and the focused password-field guard. */
+  probe?(): Promise<GuiProbeResult>;
 }

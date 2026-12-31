@@ -11,6 +11,7 @@ import { AgentError } from './errors.js';
 import { parseGuiActions } from './gui-action-parser.js';
 import type { GuiAction } from './gui-actions.js';
 import type { GuiBackend, GuiObservation, GuiObservationMode } from './gui-drivers/types.js';
+import { checkPasswordFieldTyping } from './gui-drivers/password-guard.js';
 import type { GuiPlanHistoryEntry, GuiPlanner } from './gui-planner.js';
 import { GuiRunner } from './gui-runner.js';
 
@@ -148,6 +149,12 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
           history.push({ step, actions: actions.map(summarizeGuiAction), ok: false, screenHash: observation.screenHash, changed: observation.changed, error: 'GUI_CONFIRMATION_REQUIRED' });
           return finish({ status: 'escalated', steps: step, escalationCode: 'GUI_CONFIRMATION_REQUIRED', reason: `The planner proposed a sensitive GUI action (${finding.reasons.join(', ')}) which the agent rejected; owner confirmation is required (guiControl.allowSensitive).` });
         }
+      }
+      // Focused password-field guard: block keystrokes while UIA reports a password field is focused.
+      const passwordGuard = await checkPasswordFieldTyping(backend, actions, options.allowSensitive === true);
+      if (passwordGuard.blocked) {
+        history.push({ step, actions: actions.map(summarizeGuiAction), ok: false, screenHash: observation.screenHash, changed: observation.changed, error: 'GUI_CONFIRMATION_REQUIRED' });
+        return finish({ status: 'escalated', steps: step, escalationCode: 'GUI_CONFIRMATION_REQUIRED', reason: passwordGuard.reason ?? 'A password field is focused; typing is blocked unless the owner allowed sensitive GUI actions.' });
       }
 
       const report = await runner.execute(actions, { stopOnError: true });

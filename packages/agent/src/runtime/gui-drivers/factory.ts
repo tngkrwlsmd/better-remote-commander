@@ -7,8 +7,9 @@
  *        <registered native provider id>  -> that native driver
  *        windows-uia / macos-ax / linux-atspi (not implemented here) -> contract-only backend
  *        unknown value                    -> compatibility driver (safe default)
- *   2. BRC_GUI_BACKEND unset or "auto" -> a registered native provider for this platform,
- *      otherwise the computer-use-mcp compatibility driver.
+ *   2. BRC_GUI_BACKEND unset or "auto" -> the first available registered native provider for this
+ *      platform (on win32: `windows-native` when the bundled helper binary exists), otherwise
+ *      the computer-use-mcp compatibility driver.
  * No native module is loaded at import time, so headless Linux and CI builds stay portable.
  */
 import { ComputerUseDriver, type ComputerUseDriverOptions } from './computer-use-driver.js';
@@ -47,7 +48,7 @@ export function resolveGuiBackend(options: ResolveGuiBackendOptions = {}): GuiBa
     if (contract) return new ContractOnlyGuiBackend(contract);
     return compatibility();
   }
-  const native = [...providers.values()].find((provider) => provider.platform === platform);
+  const native = [...providers.values()].find((provider) => provider.platform === platform && (provider.isAvailable ? provider.isAvailable(env) : true));
   if (native) return native.create(env);
   return compatibility();
 }
