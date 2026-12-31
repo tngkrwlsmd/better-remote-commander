@@ -8,6 +8,35 @@ use crate::rect::{normalize_dirty_rects, Rect};
 
 const MAX_DIRTY_RECTS: usize = 64;
 
+/// Sample grid used by `is_black_frame` (columns x rows across the whole frame).
+const BLACK_SAMPLE_COLS: usize = 64;
+const BLACK_SAMPLE_ROWS: usize = 36;
+
+/// True when every sampled pixel of a BGRA frame is pure black (R=G=B=0; alpha is ignored).
+/// Right after `DuplicateOutput` on Windows 11 the first Desktop Duplication frame can be an
+/// all-zero buffer before the compositor has drawn the desktop; the helper uses this detector to
+/// discard that frame, wait briefly for a real one, and fall back to GDI BitBlt when none arrives.
+pub fn is_black_frame(pixels: &[u8], width: u32, height: u32) -> bool {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || pixels.len() < w.saturating_mul(h).saturating_mul(4) {
+        return true;
+    }
+    let cols = w.min(BLACK_SAMPLE_COLS);
+    let rows = h.min(BLACK_SAMPLE_ROWS);
+    for row in 0..rows {
+        let y = if rows > 1 { row * (h - 1) / (rows - 1) } else { 0 };
+        for col in 0..cols {
+            let x = if cols > 1 { col * (w - 1) / (cols - 1) } else { 0 };
+            let offset = (y * w + x) * 4;
+            if pixels[offset] != 0 || pixels[offset + 1] != 0 || pixels[offset + 2] != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 struct EncodedCache {
     key: String,
     bytes: Vec<u8>,
@@ -63,6 +92,9 @@ impl Default for Capture {
 enum Grab {
     Frame { width: u32, height: u32, pixels: Vec<u8>, dirty_raw: Vec<(i32, i32, i32, i32)> },
     Unchanged,
+    /// The duplicator only produced all-black first frame(s); fall back to GDI for this capture
+    /// while keeping the duplicator alive so the next desktop change yields a real DXGI frame.
+    Black(String),
     Failed(String),
 }
 
@@ -113,6 +145,9 @@ impl Capture {
                         new_frame = Some((width, height, pixels, dirty_raw));
                     }
                     Grab::Unchanged => unchanged_from_dxgi = true,
+                    Grab::Black(reason) => {
+                        eprintln!("brc-gui-helper: dxgi returned a black frame, using gdi for this capture: {}", reason);
+                    }
                     Grab::Failed(reason) => {
                         eprintln!("brc-gui-helper: dxgi fallback to gdi: {}", reason);
                         // Desktop duplication can fail persistently (locked desktop, exclusive app,
@@ -224,7 +259,7 @@ impl Capture {
 
 #[cfg(windows)]
 mod dxgi {
-    use super::Grab;
+    use super::{is_black_frame, Grab};
     use windows::core::Interface;
     use windows::Win32::Foundation::{HMODULE, RECT};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0};
@@ -234,12 +269,24 @@ mod dxgi {
         DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     };
 
+    /// How long the single black-frame retry waits for a replacement desktop frame.
+    const BLACK_RETRY_WAIT_MS: u32 = 120;
+
     pub struct DxgiDuplicator {
         _device: ID3D11Device,
         _context: Option<ID3D11DeviceContext>,
         duplication: IDXGIOutputDuplication,
         width: u32,
         height: u32,
+        /// One black-frame retry per duplicator: on a static desktop no replacement frame arrives,
+        /// so waiting again on every capture would just add latency.
+        black_retry_used: bool,
+    }
+
+    enum Acquired {
+        Frame { pixels: Vec<u8>, dirty_raw: Vec<(i32, i32, i32, i32)> },
+        Timeout,
+        Fatal(String),
     }
 
     fn create() -> Result<DxgiDuplicator, String> {
@@ -272,7 +319,7 @@ mod dxgi {
             if width == 0 || height == 0 {
                 return Err("desktop duplication reported an empty mode".into());
             }
-            Ok(DxgiDuplicator { _device: device, _context: context, duplication, width, height })
+            Ok(DxgiDuplicator { _device: device, _context: context, duplication, width, height, black_retry_used: false })
         }
     }
 
@@ -297,56 +344,91 @@ mod dxgi {
             }
         }
 
+        /// Acquire one desktop frame (waiting up to `timeout_ms`), copy its BGRA pixels and
+        /// release the surface. Dirty rect metadata is best effort.
+        unsafe fn acquire(&mut self, timeout_ms: u32) -> Acquired {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+            match self.duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Acquired::Timeout,
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => return Acquired::Fatal(format!("DXGI access lost: {}", e)),
+                Err(e) => return Acquired::Fatal(format!("AcquireNextFrame failed: {}", e)),
+            }
+            let mut dirty_raw: Vec<(i32, i32, i32, i32)> = Vec::new();
+            let mut rects = [RECT::default(); 64];
+            let mut required: u32 = 0;
+            let buffer_bytes = (rects.len() * std::mem::size_of::<RECT>()) as u32;
+            if self.duplication.GetFrameDirtyRects(buffer_bytes, rects.as_mut_ptr(), &mut required).is_ok()
+                && required as usize <= buffer_bytes as usize
+            {
+                let count = (required as usize) / std::mem::size_of::<RECT>();
+                for rc in rects.iter().take(count) {
+                    dirty_raw.push((rc.left, rc.top, rc.right, rc.bottom));
+                }
+            }
+            let mapped = match self.duplication.MapDesktopSurface() {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = self.duplication.ReleaseFrame();
+                    return Acquired::Fatal(format!("MapDesktopSurface failed: {}", e));
+                }
+            };
+            let width = self.width as usize;
+            let height = self.height as usize;
+            let pitch = if mapped.Pitch > 0 { mapped.Pitch as usize } else { width * 4 };
+            let row_bytes = width * 4;
+            let mut pixels = vec![0u8; row_bytes * height];
+            if !mapped.pBits.is_null() {
+                for y in 0..height {
+                    let src = std::slice::from_raw_parts(mapped.pBits.add(y * pitch), row_bytes);
+                    let dst = &mut pixels[y * row_bytes..(y + 1) * row_bytes];
+                    dst.copy_from_slice(src);
+                }
+            }
+            let _ = self.duplication.UnMapDesktopSurface();
+            let _ = self.duplication.ReleaseFrame();
+            let _ = &info;
+            let _ = resource;
+            // Alpha is marked opaque by `grab` only after the black-frame check, so a raw
+            // all-zero frame (including alpha) is still detected as black.
+            Acquired::Frame { pixels, dirty_raw }
+        }
+
         pub fn grab(&mut self) -> Grab {
             unsafe {
-                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-                let mut resource: Option<IDXGIResource> = None;
-                match self.duplication.AcquireNextFrame(0, &mut info, &mut resource) {
-                    Ok(()) => {}
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Grab::Unchanged,
-                    Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => return Grab::Failed(format!("DXGI access lost: {}", e)),
-                    Err(e) => return Grab::Failed(format!("AcquireNextFrame failed: {}", e)),
-                }
-                // Dirty rect metadata is best effort; a failure simply falls back to the full-screen rect.
-                let mut dirty_raw: Vec<(i32, i32, i32, i32)> = Vec::new();
-                let mut rects = [RECT::default(); 64];
-                let mut required: u32 = 0;
-                let buffer_bytes = (rects.len() * std::mem::size_of::<RECT>()) as u32;
-                if self.duplication.GetFrameDirtyRects(buffer_bytes, rects.as_mut_ptr(), &mut required).is_ok()
-                    && required as usize <= buffer_bytes as usize
-                {
-                    let count = (required as usize) / std::mem::size_of::<RECT>();
-                    for rc in rects.iter().take(count) {
-                        dirty_raw.push((rc.left, rc.top, rc.right, rc.bottom));
-                    }
-                }
-                let mapped = match self.duplication.MapDesktopSurface() {
-                    Ok(m) => m,
-                    Err(e) => {
-                        let _ = self.duplication.ReleaseFrame();
-                        return Grab::Failed(format!("MapDesktopSurface failed: {}", e));
-                    }
+                let mut first = match self.acquire(0) {
+                    Acquired::Timeout => return Grab::Unchanged,
+                    Acquired::Fatal(reason) => return Grab::Failed(reason),
+                    Acquired::Frame { pixels, dirty_raw } => (pixels, dirty_raw),
                 };
-                let width = self.width as usize;
-                let height = self.height as usize;
-                let pitch = if mapped.Pitch > 0 { mapped.Pitch as usize } else { width * 4 };
-                let row_bytes = width * 4;
-                let mut pixels = vec![0u8; row_bytes * height];
-                if !mapped.pBits.is_null() {
-                    for y in 0..height {
-                        let src = std::slice::from_raw_parts(mapped.pBits.add(y * pitch), row_bytes);
-                        let dst = &mut pixels[y * row_bytes..(y + 1) * row_bytes];
-                        dst.copy_from_slice(src);
-                        for px in dst.chunks_exact_mut(4) {
-                            px[3] = 255;
+                // DXGI Desktop Duplication can hand out an all-zero first frame right after
+                // DuplicateOutput (observed on Windows 11). Discard it, wait briefly once for a
+                // real frame, and fall back to GDI when the screen is static or stays black.
+                if is_black_frame(&first.0, self.width, self.height) {
+                    if !self.black_retry_used {
+                        self.black_retry_used = true;
+                        match self.acquire(BLACK_RETRY_WAIT_MS) {
+                            Acquired::Frame { pixels, dirty_raw } => {
+                                if !is_black_frame(&pixels, self.width, self.height) {
+                                    first = (pixels, dirty_raw);
+                                } else {
+                                    return Grab::Black("DXGI returned an all-black frame twice".into());
+                                }
+                            }
+                            Acquired::Timeout => {
+                                return Grab::Black("the first DXGI frame was black and no replacement frame arrived".into());
+                            }
+                            Acquired::Fatal(reason) => return Grab::Failed(reason),
                         }
+                    } else {
+                        return Grab::Black("DXGI returned an all-black frame".into());
                     }
                 }
-                let _ = self.duplication.UnMapDesktopSurface();
-                let _ = self.duplication.ReleaseFrame();
-                let _ = &info;
-                let _ = resource;
-                Grab::Frame { width: self.width, height: self.height, pixels, dirty_raw }
+                for px in first.0.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                Grab::Frame { width: self.width, height: self.height, pixels: first.0, dirty_raw: first.1 }
             }
         }
     }
@@ -408,5 +490,58 @@ mod gdi {
             let _ = RECT::default();
             Ok((w as u32, h as u32, pixels))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_black_frame;
+
+    #[test]
+    fn all_zero_frame_is_black() {
+        let pixels = vec![0u8; 64 * 48 * 4];
+        assert!(is_black_frame(&pixels, 64, 48));
+    }
+
+    #[test]
+    fn opaque_black_frame_with_alpha_is_still_black() {
+        // The real bug: an all-zero RGB frame whose alpha channel was forced to 255.
+        let pixels: Vec<u8> = (0..64 * 48).flat_map(|_| [0u8, 0, 0, 255]).collect();
+        assert!(is_black_frame(&pixels, 64, 48));
+    }
+
+    #[test]
+    fn any_non_black_pixel_on_the_sample_grid_is_not_black() {
+        let (w, h) = (64u32, 48u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let offset = 0usize; // top-left corner is always sampled
+        pixels[offset] = 1; // a single blue channel step is enough
+        assert!(!is_black_frame(&pixels, w, h));
+
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let offset = ((h - 1) * w + (w - 1)) as usize * 4; // bottom-right corner
+        pixels[offset + 2] = 200;
+        assert!(!is_black_frame(&pixels, w, h));
+    }
+
+    #[test]
+    fn non_square_and_tiny_frames_are_classified() {
+        assert!(is_black_frame(&[0, 0, 0, 0], 1, 1));
+        assert!(!is_black_frame(&[0, 0, 255, 255], 1, 1));
+        let mut pixels = vec![0u8; 1366 * 768 * 4];
+        assert!(is_black_frame(&pixels, 1366, 768));
+        // A point on the 64x36 sampling grid: col 31 of 64, row 18 of 36.
+        let x = 31 * (1366 - 1) / (64 - 1);
+        let y = 18 * (768 - 1) / (36 - 1);
+        let mid = (y * 1366 + x) * 4;
+        pixels[mid + 1] = 90;
+        assert!(!is_black_frame(&pixels, 1366, 768));
+    }
+
+    #[test]
+    fn empty_or_truncated_buffers_are_treated_as_black() {
+        assert!(is_black_frame(&[], 10, 10));
+        assert!(is_black_frame(&[0u8; 12], 10, 10));
+        assert!(is_black_frame(&[1u8; 12], 0, 10));
     }
 }

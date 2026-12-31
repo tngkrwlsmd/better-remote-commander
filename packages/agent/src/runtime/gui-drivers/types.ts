@@ -146,4 +146,11 @@ export interface GuiBackend {
   releaseAllInputs(): Promise<void>;
   /** Optional cheap probe (no screenshot) for stale-window checks and the focused password-field guard. */
   probe?(): Promise<GuiProbeResult>;
+  /**
+   * Optional local emergency interrupt guard (Esc×2 within 1s or physical mouse movement): armed for
+   * a whole GUI control session when the driver supports it. Best effort — a driver may skip it.
+   */
+  armInterrupt?(): Promise<unknown>;
+  /** Disarm the local emergency interrupt guard installed by armInterrupt(). */
+  disarmInterrupt?(): Promise<void>;
 }

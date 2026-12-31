@@ -1,7 +1,55 @@
 //! SendInput action execution (scan-code keys, Unicode typing, mouse clicks/drag/wheel, release_all).
+use crate::cursor_fx;
+use crate::interrupt;
 use crate::keys::parse_combo;
 use crate::protocol::HelperError;
 use serde_json::Value;
+
+/// Optional cursor visibility/glide settings for one action request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecuteOptions {
+    /// Glide the pointer along an eased path and flash a click ripple (off = instant jumps).
+    pub show_cursor: bool,
+    /// Glide duration in milliseconds when `show_cursor` is on (0 = instant).
+    pub glide_ms: u32,
+    /// Show the translucent ring at click coordinates when `show_cursor` is on.
+    pub click_ripple: bool,
+}
+
+impl Default for ExecuteOptions {
+    fn default() -> Self {
+        Self { show_cursor: false, glide_ms: cursor_fx::DEFAULT_GLIDE_MS, click_ripple: true }
+    }
+}
+
+fn interrupted_message() -> String {
+    format!("GUI_USER_INTERRUPTED: the local user interrupted GUI control ({})", interrupt::reason())
+}
+
+fn animate(options: &ExecuteOptions) -> bool {
+    options.show_cursor && options.glide_ms > 0
+}
+
+fn ripple(options: &ExecuteOptions, x: i32, y: i32) {
+    if options.show_cursor && options.click_ripple {
+        cursor_fx::show_click_ripple(x, y);
+    }
+}
+
+/// Sleep up to `ms` in short slices so a local user interrupt stops a `wait` action promptly.
+fn sleep_interruptible(ms: u64) -> Result<(), String> {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        if interrupt::is_triggered() {
+            return Err(interrupted_message());
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return Ok(());
+        }
+        std::thread::sleep((end - now).min(std::time::Duration::from_millis(10)));
+    }
+}
 
 pub struct ActionOutcome {
     pub index: usize,
@@ -18,45 +66,83 @@ fn value_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(|x| x.as_str())
 }
 
-/// Execute the request's actions sequentially. Never panics on malformed action objects.
+/// Execute the request's actions sequentially with instant movement (benchmark/default path).
 pub fn execute_actions(actions: &[Value], screen: (u32, u32)) -> Vec<ActionOutcome> {
+    execute_actions_with(actions, screen, &ExecuteOptions::default())
+}
+
+/// Execute the request's actions sequentially. Never panics on malformed action objects.
+/// Stops early when the local user interrupt guard is triggered.
+pub fn execute_actions_with(actions: &[Value], screen: (u32, u32), options: &ExecuteOptions) -> Vec<ActionOutcome> {
     let mut outcomes = Vec::with_capacity(actions.len());
     for (index, action) in actions.iter().enumerate() {
+        if interrupt::is_triggered() {
+            break;
+        }
         let started = std::time::Instant::now();
-        let result = perform(action, screen);
+        let result = perform(action, screen, options);
+        let error = result.err();
         outcomes.push(ActionOutcome {
             index,
-            ok: result.is_ok(),
+            ok: error.is_none(),
             ms: started.elapsed().as_secs_f64() * 1000.0,
-            error: result.err(),
+            error,
         });
+        if interrupt::is_triggered() {
+            break;
+        }
     }
     outcomes
 }
 
-fn perform(action: &Value, screen: (u32, u32)) -> Result<(), String> {
+fn perform(action: &Value, screen: (u32, u32), options: &ExecuteOptions) -> Result<(), String> {
+    let result = perform_inner(action, screen, options);
+    if interrupt::is_triggered() {
+        return Err(interrupted_message());
+    }
+    result
+}
+
+fn perform_inner(action: &Value, screen: (u32, u32), options: &ExecuteOptions) -> Result<(), String> {
     match value_str(action, "type").unwrap_or("") {
         "click" => {
             let x = value_i64(action, "x").ok_or("click requires x")? as i32;
             let y = value_i64(action, "y").ok_or("click requires y")? as i32;
             let button = value_str(action, "button").unwrap_or("left");
-            win::mouse_click(x, y, button, screen)
+            if animate(options) {
+                win::mouse_move_glide(x, y, screen, options.glide_ms)?;
+            }
+            win::mouse_click(x, y, button, screen)?;
+            ripple(options, x, y);
+            Ok(())
         }
         "double_click" => {
             let x = value_i64(action, "x").ok_or("double_click requires x")? as i32;
             let y = value_i64(action, "y").ok_or("double_click requires y")? as i32;
-            win::mouse_double_click(x, y, screen)
+            if animate(options) {
+                win::mouse_move_glide(x, y, screen, options.glide_ms)?;
+            }
+            win::mouse_double_click(x, y, screen)?;
+            ripple(options, x, y);
+            Ok(())
         }
         "move" => {
             let x = value_i64(action, "x").ok_or("move requires x")? as i32;
             let y = value_i64(action, "y").ok_or("move requires y")? as i32;
-            win::mouse_move(x, y, screen)
+            if animate(options) {
+                win::mouse_move_glide(x, y, screen, options.glide_ms)
+            } else {
+                win::mouse_move(x, y, screen)
+            }
         }
         "drag" => {
             let x1 = value_i64(action, "fromX").or_else(|| value_i64(action, "x1")).ok_or("drag requires fromX")? as i32;
             let y1 = value_i64(action, "fromY").or_else(|| value_i64(action, "y1")).ok_or("drag requires fromY")? as i32;
             let x2 = value_i64(action, "toX").or_else(|| value_i64(action, "x2")).ok_or("drag requires toX")? as i32;
             let y2 = value_i64(action, "toY").or_else(|| value_i64(action, "y2")).ok_or("drag requires toY")? as i32;
+            if animate(options) {
+                win::mouse_move_glide(x1, y1, screen, options.glide_ms)?;
+            }
             win::mouse_drag(x1, y1, x2, y2, screen)
         }
         "scroll" => {
@@ -64,7 +150,14 @@ fn perform(action: &Value, screen: (u32, u32)) -> Result<(), String> {
             let amount = value_i64(action, "amount").unwrap_or(300).clamp(1, 10_000) as i32;
             let x = value_i64(action, "x").map(|v| v as i32);
             let y = value_i64(action, "y").map(|v| v as i32);
-            win::mouse_scroll(direction, amount, x.zip(y), screen)
+            let animated = animate(options);
+            if animated {
+                if let Some((px, py)) = x.zip(y) {
+                    win::mouse_move_glide(px, py, screen, options.glide_ms)?;
+                }
+            }
+            // The glide already placed the pointer at (x, y).
+            win::mouse_scroll(direction, amount, if animated { None } else { x.zip(y) }, screen)
         }
         "type" => {
             let text = value_str(action, "text").ok_or("type requires text")?;
@@ -81,8 +174,7 @@ fn perform(action: &Value, screen: (u32, u32)) -> Result<(), String> {
         }
         "wait" => {
             let ms = value_i64(action, "ms").unwrap_or(0).clamp(0, 30_000) as u64;
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-            Ok(())
+            sleep_interruptible(ms)
         }
         other => Err(format!("unsupported action type '{}'", other.chars().take(32).collect::<String>())),
     }
@@ -210,6 +302,47 @@ mod win {
         }
     }
 
+    pub fn cursor_position() -> (i32, i32) {
+        unsafe {
+            let mut point = windows::Win32::Foundation::POINT::default();
+            if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).is_ok() {
+                (point.x, point.y)
+            } else {
+                (0, 0)
+            }
+        }
+    }
+
+    /// Glide the pointer along the eased path from its current position to (x, y) over
+    /// `duration_ms`, checking the local user interrupt flag between steps.
+    pub fn mouse_move_glide(x: i32, y: i32, screen: (u32, u32), duration_ms: u32) -> Result<(), String> {
+        if duration_ms == 0 {
+            return mouse_move(x, y, screen);
+        }
+        let from = cursor_position();
+        let to = (x, y);
+        if from == to {
+            return Ok(());
+        }
+        let duration = duration_ms as f64;
+        let steps = cursor_fx::glide_step_count(duration_ms);
+        let started = std::time::Instant::now();
+        for step in 1..=steps {
+            if interrupt::is_triggered() {
+                return Err(interrupted_message());
+            }
+            let elapsed = (step as f64) * duration / (steps as f64);
+            let (gx, gy) = cursor_fx::glide_point(from, to, elapsed, duration);
+            mouse_move(gx, gy, screen)?;
+            let due = std::time::Duration::from_secs_f64(elapsed / 1000.0);
+            let now = started.elapsed();
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+        }
+        Ok(())
+    }
+
     pub fn mouse_move(x: i32, y: i32, screen: (u32, u32)) -> Result<(), String> {
         let (nx, ny) = absolute(x, y, screen);
         send(&[mouse_input(MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0, nx, ny, 0)])
@@ -249,6 +382,9 @@ mod win {
             ])?;
             let steps = 8;
             for step in 1..=steps {
+                if interrupt::is_triggered() {
+                    break;
+                }
                 let nx = nx1 + ((nx2 - nx1) * step) / steps;
                 let ny = ny1 + ((ny2 - ny1) * step) / steps;
                 send(&[mouse_input(MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0, nx, ny, 0)])?;
@@ -329,6 +465,8 @@ mod win {
     fn unsupported<T>() -> Result<T, String> {
         Err("SendInput is only available in the Windows helper".into())
     }
+    pub fn cursor_position() -> (i32, i32) { (0, 0) }
+    pub fn mouse_move_glide(_x: i32, _y: i32, _screen: (u32, u32), _duration_ms: u32) -> Result<(), String> { unsupported() }
     pub fn mouse_move(_x: i32, _y: i32, _screen: (u32, u32)) -> Result<(), String> { unsupported() }
     pub fn mouse_click(_x: i32, _y: i32, _button: &str, _screen: (u32, u32)) -> Result<(), String> { unsupported() }
     pub fn mouse_double_click(_x: i32, _y: i32, _screen: (u32, u32)) -> Result<(), String> { unsupported() }

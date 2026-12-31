@@ -26,12 +26,15 @@ const { setGuiBackend: setBackend } = drivers;
 const { WindowsNativeDriver, WINDOWS_NATIVE_DRIVER_ID, resolveGuiBackend, checkPasswordFieldTyping, helperAvailable } = drivers;
 const { runGuiLoop } = await import('../dist/runtime/gui-loop.js');
 const { resetGuiRunner: resetRunner } = await import('../dist/runtime/gui-runner.js');
+const { setGuiPlanner } = await import('../dist/runtime/gui-planner.js');
+const { AgentError } = await import('../dist/runtime/errors.js');
 
 const driversToDispose = [];
 const tempFiles = [home];
 
 after(async () => {
   for (const driver of driversToDispose) { try { driver.dispose(); } catch { /* ignore */ } }
+  setGuiPlanner(null);
   setBackend(null);
   resetRunner();
   await configManager.close().catch(() => {});
@@ -369,6 +372,114 @@ test('oversized helper frames are shrunk to the frame budget and _meta.guiTiming
   assert.equal(typeof act._meta.guiTiming.executeMs, 'number');
 
   driver.dispose();
+  delete process.env.BRC_GUI_ENABLED;
+  setBackend(null);
+});
+
+test('showCursor option (and env flag) is passed to action requests and interrupt arm/disarm reach the helper', async () => {
+  const on = makeDriver('normal', { options: { showCursor: true, glideMs: 120 } });
+  await on.driver.execute([{ type: 'click', x: 10, y: 20 }]);
+  const onAction = readLog(on.logPath).find((req) => req.cmd === 'action');
+  assert.equal(onAction.showCursor, true);
+  assert.equal(onAction.glideMs, 120);
+
+  const off = makeDriver('normal');
+  await off.driver.execute([{ type: 'move', x: 5, y: 6 }]);
+  const offAction = readLog(off.logPath).find((req) => req.cmd === 'action');
+  assert.equal(offAction.showCursor, false);
+  assert.equal('glideMs' in offAction, false);
+
+  const envLog = tempLog('log-showcursor-env.jsonl');
+  const envDriver = new WindowsNativeDriver({
+    platform: 'win32',
+    env: { ...process.env, FAKE_GUI_HELPER_LOG: envLog, BRC_GUI_SHOW_CURSOR: '1', BRC_GUI_CURSOR_GLIDE_MS: '90' },
+    helperPath: fixture,
+  });
+  driversToDispose.push(envDriver);
+  await envDriver.execute([{ type: 'click', x: 1, y: 2 }]);
+  const envAction = readLog(envLog).find((req) => req.cmd === 'action');
+  assert.equal(envAction.showCursor, true);
+  assert.equal(envAction.glideMs, 90);
+
+  const armed = await on.driver.armInterrupt();
+  assert.deepEqual(armed, { armed: true, available: true });
+  const status = await on.driver.interruptStatus();
+  assert.equal(status.armed, true);
+  assert.equal(status.available, true);
+  await on.driver.disarmInterrupt();
+  const commands = readLog(on.logPath).map((req) => req.cmd);
+  assert.ok(commands.includes('interrupt_arm'));
+  assert.ok(commands.includes('interrupt_status'));
+  assert.ok(commands.includes('interrupt_disarm'));
+  on.driver.dispose();
+  off.driver.dispose();
+  envDriver.dispose();
+});
+
+test('GUI_USER_INTERRUPTED stops the batch without retry, releases inputs and surfaces in gui_act and gui_run', async () => {
+  process.env.BRC_GUI_ENABLED = '1';
+  // Driver level: the helper reports the local user interrupt -> one action request, one clean release.
+  const { driver, logPath } = makeDriver('interrupt');
+  await assert.rejects(
+    () => driver.execute([{ type: 'click', x: 1, y: 2 }, { type: 'click', x: 3, y: 4 }]),
+    (error) => error.code === 'GUI_USER_INTERRUPTED' && /interrupted/.test(error.message),
+  );
+  let log = readLog(logPath);
+  assert.equal(log.filter((req) => req.cmd === 'action').length, 1, 'the interrupted batch was never replayed');
+  assert.equal(log.filter((req) => req.cmd === 'release_all').length, 1, 'held inputs were released');
+
+  // gui_act: the runner releases inputs and the tool reports GUI_USER_INTERRUPTED cleanly.
+  setBackend(driver);
+  resetRunner();
+  const act = await callTool('gui_act', { actions: [{ type: 'click', x: 10, y: 10 }, { type: 'click', x: 11, y: 11 }], observe: false });
+  assert.equal(act.isError, true);
+  assert.equal(act.structuredContent.error.code, 'GUI_USER_INTERRUPTED');
+  assert.equal(act.structuredContent.status, 'interrupted');
+  assert.equal(act.structuredContent.interrupted, true);
+  log = readLog(logPath);
+  assert.equal(log.filter((req) => req.cmd === 'action').length, 2, 'only the first action of the batch was attempted');
+  assert.ok(log.filter((req) => req.cmd === 'release_all').length >= 2, 'held inputs were released on the interrupt');
+  driver.dispose();
+
+  // gui_run: guard armed for the whole run, stopped on the first interrupted action, disarmed after.
+  process.env.BRC_GUI_RUN = '1';
+  const calls = { execute: 0, release: 0, armed: 0, disarmed: 0 };
+  const backend = {
+    id: 'fake-interrupt',
+    async capabilities() {
+      return { driver: 'fake-interrupt', platform: 'win32', status: 'ready', display: true, tree: true, image: true, input: true, permissions: 'granted' };
+    },
+    async observe() {
+      return {
+        frameId: 'f_' + 'c'.repeat(16), screenHash: 'c'.repeat(64), mode: 'image', requestedMode: 'hybrid',
+        driver: 'fake-interrupt', platform: 'win32', windowId: 'win-7', screen: { width: 1000, height: 800 }, capturedAt: Date.now(),
+      };
+    },
+    async execute() {
+      calls.execute++;
+      throw new AgentError('GUI_USER_INTERRUPTED', 'The local user interrupted GUI control (mouse_move); held inputs were released.');
+    },
+    async releaseAllInputs() { calls.release++; },
+    async armInterrupt() { calls.armed++; },
+    async disarmInterrupt() { calls.disarmed++; },
+  };
+  setBackend(backend);
+  resetRunner();
+  setGuiPlanner({ name: 'scripted', plan: async () => ({ actions: ['C 10 20', 'C 30 40'] }) });
+  const run = await callTool('gui_run', { goal: 'click the buttons', maxSteps: 3, timeoutMs: 5000 });
+  assert.equal(run.isError, true);
+  assert.equal(run.structuredContent.error.code, 'GUI_USER_INTERRUPTED');
+  assert.equal(run.structuredContent.status, 'interrupted');
+  assert.equal(run.structuredContent.interrupted, true);
+  assert.equal(run.structuredContent.escalationCode, 'GUI_USER_INTERRUPTED');
+  assert.equal(run.structuredContent.history.at(-1).error, 'GUI_USER_INTERRUPTED');
+  assert.equal(calls.execute, 1, 'the run stopped on the first interrupted action without retrying');
+  assert.ok(calls.release >= 1, 'held inputs were released');
+  assert.equal(calls.armed, 1, 'the interrupt guard was armed for the whole run');
+  assert.equal(calls.disarmed, 1, 'the interrupt guard was disarmed after the run');
+
+  setGuiPlanner(null);
+  delete process.env.BRC_GUI_RUN;
   delete process.env.BRC_GUI_ENABLED;
   setBackend(null);
 });

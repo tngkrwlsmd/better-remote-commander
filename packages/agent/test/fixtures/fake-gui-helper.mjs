@@ -4,7 +4,7 @@
 // tested on Linux without the Windows binary.
 //
 // Env switches:
-//   FAKE_GUI_HELPER_MODE   normal | session0 | password | crash-once | hang | big-frame
+//   FAKE_GUI_HELPER_MODE   normal | session0 | password | crash-once | hang | big-frame | interrupt
 //   FAKE_GUI_HELPER_LOG    append every received request as one JSON line
 //   FAKE_GUI_HELPER_STATE  marker file for crash-once
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
@@ -102,6 +102,12 @@ async function handle(req) {
     case 'action': {
       if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
       if (mode === 'hang') return new Promise(() => {});
+      if (mode === 'interrupt') {
+        return send({
+          ok: false, interrupted: true, reason: 'esc_double', outcomes: [], totalMs: 0.6, session,
+          error: { code: 'GUI_USER_INTERRUPTED', message: 'The local user interrupted GUI control (esc_double); the batch was aborted and held inputs were released.' },
+        });
+      }
       if (mode === 'crash-once' && statePath && !existsSync(statePath)) {
         writeFileSync(statePath, 'crashed\n');
         process.exit(1);
@@ -113,7 +119,19 @@ async function handle(req) {
         }
         return { index, ok: true, ms: 0.5 };
       });
-      return send({ ok: true, outcomes, totalMs: 1.5, session });
+      return send({ ok: true, outcomes, interrupted: false, totalMs: 1.5, session });
+    }
+    case 'options':
+      return send({ ok: true, options: { showCursor: req.showCursor === true, glideMs: 150, clickRipple: req.showCursor === true }, ms: 0.2 });
+    case 'interrupt_arm':
+      return send({ ok: true, armed: true, explicit: true, triggered: false, reason: 'none', available: true, escWindowMs: 1000, mouseDeadzonePx: 12, note: null, ms: 0.3 });
+    case 'interrupt_disarm': {
+      const triggered = mode === 'interrupt';
+      return send({ ok: true, armed: false, explicit: false, triggered, reason: triggered ? 'esc_double' : 'none', available: true, escWindowMs: 1000, mouseDeadzonePx: 12, note: null, ms: 0.2 });
+    }
+    case 'interrupt_status': {
+      const triggered = mode === 'interrupt';
+      return send({ ok: true, armed: true, explicit: true, triggered, reason: triggered ? 'esc_double' : 'none', available: true, escWindowMs: 1000, mouseDeadzonePx: 12, note: null, ms: 0.2 });
     }
     case 'release_all':
       return send({ ok: true, released: 259, ms: 0.6 });

@@ -3,12 +3,15 @@
 //! Speaks a length-prefixed JSON + binary stdio protocol to the agent's WindowsNativeDriver:
 //!   request  `[u32 LE len][JSON]`
 //!   response `[u32 LE len][JSON header][u8 hasPayload][payload]`
-//! Commands: `status`, `probe`, `capture`, `action`, `release_all`.
+//! Commands: `status`, `probe`, `capture`, `action`, `release_all`, `options`,
+//! `interrupt_arm`, `interrupt_disarm`, `interrupt_status`.
 //! `--version` prints the helper/protocol version; `--bench [n]` measures capture/encode/probe/input.
 mod capture;
+mod cursor_fx;
 mod encode;
 mod hash;
 mod input;
+mod interrupt;
 mod keys;
 mod protocol;
 mod rect;
@@ -24,12 +27,54 @@ use std::time::Instant;
 struct HelperState {
     capture: capture::Capture,
     uia: uia::UiaProbe,
+    /// Visible cursor glide + click ripple for human-watched operation (off by default).
+    show_cursor: bool,
+    glide_ms: u32,
+    click_ripple: bool,
 }
 
 impl Default for HelperState {
     fn default() -> Self {
-        Self { capture: capture::Capture::default(), uia: uia::UiaProbe::default() }
+        let show_cursor = env_flag("BRC_GUI_SHOW_CURSOR");
+        let glide_ms = std::env::var("BRC_GUI_CURSOR_GLIDE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(cursor_fx::DEFAULT_GLIDE_MS)
+            .min(cursor_fx::MAX_GLIDE_MS);
+        Self {
+            capture: capture::Capture::default(),
+            uia: uia::UiaProbe::default(),
+            show_cursor,
+            glide_ms,
+            click_ripple: show_cursor,
+        }
     }
+}
+
+fn env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(value) => {
+            let value = value.trim().to_ascii_lowercase();
+            matches!(value.as_str(), "1" | "true" | "on" | "yes")
+        }
+        Err(_) => false,
+    }
+}
+
+fn options_json(state: &HelperState) -> Value {
+    json!({
+        "showCursor": state.show_cursor,
+        "glideMs": state.glide_ms,
+        "clickRipple": state.click_ripple,
+    })
+}
+
+fn with_ok(mut value: Value, started: Instant) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("ok".into(), Value::Bool(true));
+        obj.insert("ms".into(), json!(ms(started)));
+    }
+    value
 }
 
 fn main() {
@@ -110,11 +155,32 @@ fn handle_request(request: &Value, state: &mut HelperState) -> (Value, Option<Ve
                     "session": info.to_json(),
                     "screen": { "width": w, "height": h, "scale": scale },
                     "cursor": { "x": cursor.0, "y": cursor.1 },
+                    "options": options_json(state),
+                    "interrupt": interrupt::status().to_json(),
                     "ms": ms(started),
                 }),
                 None,
             )
         }
+        "options" => {
+            if let Some(flag) = request.get("showCursor").and_then(|v| v.as_bool()) {
+                state.show_cursor = flag;
+                state.click_ripple = flag;
+            }
+            if let Some(flag) = request.get("clickRipple").and_then(|v| v.as_bool()) {
+                state.click_ripple = flag;
+            }
+            if let Some(glide) = request.get("glideMs").and_then(|v| v.as_u64()) {
+                state.glide_ms = glide.min(cursor_fx::MAX_GLIDE_MS as u64) as u32;
+            }
+            (
+                with_ok(json!({ "options": options_json(state), "interrupt": interrupt::status().to_json() }), started),
+                None,
+            )
+        }
+        "interrupt_arm" => (with_ok(interrupt::arm_explicit().to_json(), started), None),
+        "interrupt_disarm" => (with_ok(interrupt::disarm().to_json(), started), None),
+        "interrupt_status" => (with_ok(interrupt::status().to_json(), started), None),
         "probe" => handle_probe(state, started),
         "capture" => handle_capture(request, state, started),
         "action" => handle_action(request, state),
@@ -209,7 +275,27 @@ fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec
         return error_response(HelperError::new("INVALID_ARGUMENT", "actions must contain 1-64 items"), json!({}));
     }
     let (w, h, _, _) = uia::screen_info();
-    let outcomes = input::execute_actions(&actions, (w, h));
+    let show_cursor = request.get("showCursor").and_then(|v| v.as_bool()).unwrap_or(state.show_cursor);
+    let glide_ms = request
+        .get("glideMs")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.min(cursor_fx::MAX_GLIDE_MS as u64) as u32)
+        .unwrap_or(state.glide_ms);
+    let click_ripple = request.get("clickRipple").and_then(|v| v.as_bool()).unwrap_or(state.click_ripple);
+    let options = input::ExecuteOptions { show_cursor, glide_ms, click_ripple };
+
+    // Local user emergency interrupt (Esc x2 within 1s / physical mouse move): the hooks are armed
+    // just for this batch unless a session-wide guard is already held (gui_run).
+    let already_armed = interrupt::is_armed();
+    if !already_armed {
+        interrupt::arm_auto();
+    }
+    let outcomes = input::execute_actions_with(&actions, (w, h), &options);
+    let triggered = interrupt::is_triggered();
+    let reason = interrupt::reason();
+    if !already_armed {
+        interrupt::disarm();
+    }
     let json_outcomes: Vec<Value> = outcomes
         .iter()
         .map(|o| {
@@ -223,11 +309,29 @@ fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec
             Value::Object(m)
         })
         .collect();
-    let _ = state;
+    if triggered {
+        // The local user took over: release everything held and stop the batch without retrying.
+        let _ = input::release_all();
+        let message = format!(
+            "The local user interrupted GUI control ({}); the batch was aborted and held inputs were released.",
+            reason
+        );
+        return error_response(
+            HelperError::new("GUI_USER_INTERRUPTED", message),
+            json!({
+                "interrupted": true,
+                "reason": reason,
+                "outcomes": json_outcomes,
+                "totalMs": ms(started),
+                "session": info.to_json(),
+            }),
+        );
+    }
     (
         json!({
             "ok": true,
             "outcomes": json_outcomes,
+            "interrupted": false,
             "totalMs": ms(started),
             "session": info.to_json(),
         }),

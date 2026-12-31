@@ -303,7 +303,19 @@ export async function handleGuiAct(raw: unknown): Promise<ToolResult> {
   }
 
   const executeStarted = Date.now();
-  const report = await runner.execute(actions, { stopOnError: args.stopOnError });
+  let report: Awaited<ReturnType<typeof runner.execute>>;
+  try {
+    report = await runner.execute(actions, { stopOnError: args.stopOnError });
+  } catch (error) {
+    if (error instanceof AgentError && error.code === 'GUI_USER_INTERRUPTED') {
+      // The local user took over: the runner already released held inputs; do not retry.
+      return withGuiTiming(
+        guiError('GUI_USER_INTERRUPTED', error.message, { status: 'interrupted', interrupted: true }),
+        { ...(preCheckMs !== undefined ? { preCheckMs } : {}), executeMs: Date.now() - executeStarted },
+      );
+    }
+    throw error;
+  }
   const executeMs = Date.now() - executeStarted;
   const executed = report.outcomes;
   const failed = executed.some((item) => !item.ok);
@@ -345,11 +357,23 @@ export async function handleGuiRun(raw: unknown): Promise<ToolResult> {
   const timeoutMs = typeof context?.deadline === 'number'
     ? Math.max(1, Math.min(args.timeoutMs, context.deadline - Date.now()))
     : args.timeoutMs;
-  const run = await runGuiLoop({
-    backend: ready.backend, planner, goal: args.goal, maxSteps: args.maxSteps, timeoutMs,
-    observeMode: args.observeMode, repeatLimit: args.repeatLimit, allowSensitive: policy.allowSensitive,
-    signal: context?.signal, checkCancelled,
-  });
+  // Hold the local emergency interrupt guard (Esc×2 / physical mouse) for the whole run so the
+  // owner can take over even between steps; it is unhooked right after in the finally block.
+  if (typeof ready.backend.armInterrupt === 'function') {
+    try { await ready.backend.armInterrupt(); } catch { /* the guard is best effort */ }
+  }
+  let run: Awaited<ReturnType<typeof runGuiLoop>>;
+  try {
+    run = await runGuiLoop({
+      backend: ready.backend, planner, goal: args.goal, maxSteps: args.maxSteps, timeoutMs,
+      observeMode: args.observeMode, repeatLimit: args.repeatLimit, allowSensitive: policy.allowSensitive,
+      signal: context?.signal, checkCancelled,
+    });
+  } finally {
+    if (typeof ready.backend.disarmInterrupt === 'function') {
+      try { await ready.backend.disarmInterrupt(); } catch { /* best effort */ }
+    }
+  }
   const summary: Record<string, unknown> = {
     status: run.status, steps: run.steps, maxSteps: args.maxSteps, timeoutMs, planner: planner.name,
     driver: ready.capabilities.driver, executedActions: run.executedActions, history: run.history,
@@ -359,6 +383,9 @@ export async function handleGuiRun(raw: unknown): Promise<ToolResult> {
     ...(run.observation?.image ? { image: { included: true, mimeType: run.observation.image.mimeType, width: run.observation.image.width, height: run.observation.image.height, encodedBytes: run.observation.image.encodedBytes } } : {}),
   };
   if (run.status === 'cancelled') return guiError('CANCELLED', run.reason ?? 'gui_run was cancelled.', { ...summary, status: 'cancelled' });
+  if (run.status === 'interrupted') {
+    return guiError('GUI_USER_INTERRUPTED', run.reason ?? 'The local user interrupted gui_run; held inputs were released and the run was stopped.', { ...summary, status: 'interrupted', interrupted: true });
+  }
   if (run.status === 'error') return guiError('GUI_RUN_FAILED', run.reason ?? 'gui_run failed.', summary);
   return finalizeGuiResult(summary, run.observation?.image, false);
 }

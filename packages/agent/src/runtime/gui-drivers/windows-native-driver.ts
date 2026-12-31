@@ -35,6 +35,10 @@ const DEFAULT_TIMEOUTS: Record<string, number> = {
   capture: 8000,
   action: 20_000,
   release_all: 4000,
+  options: 2000,
+  interrupt_arm: 5000,
+  interrupt_disarm: 4000,
+  interrupt_status: 3000,
 };
 
 export interface HelperResponse {
@@ -53,6 +57,13 @@ export interface WindowsNativeDriverOptions {
   onRestart?: (reason: string) => void;
   /** Per-command request timeouts in ms (tests shorten these). */
   timeouts?: Partial<Record<string, number>>;
+  /**
+   * Optional visible cursor glide + click ripple while acting (`showCursor` request option).
+   * Defaults to the agent env flag BRC_GUI_SHOW_CURSOR (off = instant pointer jumps, max speed).
+   */
+  showCursor?: boolean;
+  /** Cursor glide duration in ms when showCursor is on (default 150, clamped 0-1000). */
+  glideMs?: number;
 }
 
 function messageOf(error: unknown): string {
@@ -106,6 +117,8 @@ export class WindowsNativeDriver implements GuiBackend {
   private readonly fitFrame?: WindowsNativeDriverOptions['fitFrame'];
   private readonly onRestart?: (reason: string) => void;
   private readonly timeouts: Record<string, number>;
+  private readonly showCursor: boolean;
+  private readonly glideMs?: number;
   private lastScreen?: { width: number; height: number };
 
   private child?: ChildProcessWithoutNullStreams;
@@ -122,6 +135,10 @@ export class WindowsNativeDriver implements GuiBackend {
     this.now = options.now ?? Date.now;
     this.fitFrame = options.fitFrame;
     this.onRestart = options.onRestart;
+    const envShowCursor = /^(?:1|true|on|yes)$/i.test((this.env.BRC_GUI_SHOW_CURSOR ?? '').trim());
+    this.showCursor = options.showCursor ?? envShowCursor;
+    const rawGlide = options.glideMs ?? Number.parseInt(this.env.BRC_GUI_CURSOR_GLIDE_MS ?? '', 10);
+    this.glideMs = Number.isFinite(rawGlide) && rawGlide >= 0 ? Math.min(1000, Math.round(rawGlide)) : undefined;
     const mergedTimeouts: Record<string, number> = { ...DEFAULT_TIMEOUTS };
     for (const [key, value] of Object.entries(options.timeouts ?? {})) {
       if (typeof value === 'number' && Number.isFinite(value) && value > 0) mergedTimeouts[key] = value;
@@ -464,7 +481,13 @@ export class WindowsNativeDriver implements GuiBackend {
       }
       let response: HelperResponse;
       try {
-        response = await this.request({ cmd: 'action', actions: batch.map((item) => item.action) });
+        const actionRequest: Record<string, unknown> = {
+          cmd: 'action',
+          actions: batch.map((item) => item.action),
+          showCursor: this.showCursor,
+          ...(this.glideMs !== undefined ? { glideMs: this.glideMs } : {}),
+        };
+        response = await this.request(actionRequest);
       } catch (error) {
         // A timeout or crash may have left keys/buttons held in the session: a fresh helper sweeps them.
         await this.releaseAllInputs().catch(() => undefined);
@@ -472,6 +495,8 @@ export class WindowsNativeDriver implements GuiBackend {
       }
       const header = response.header;
       if (header.ok !== true) {
+        // GUI_USER_INTERRUPTED lands here too: release held inputs once and stop without replaying the
+        // batch — the local user took over, so retrying would fight them.
         await this.releaseAllInputs().catch(() => undefined);
         throw errorFromHeader(header, 'GUI_ACTION_FAILED');
       }
@@ -497,6 +522,36 @@ export class WindowsNativeDriver implements GuiBackend {
       // The previous helper may have died; start a fresh one and sweep again (SendInput is session-wide).
       try { await this.request({ cmd: 'release_all' }, this.timeouts.release_all ?? DEFAULT_TIMEOUTS.release_all); } catch { /* best effort */ }
     }
+  }
+
+  /**
+   * Arm the helper's local emergency interrupt guard for a whole session: double Esc within 1s or
+   * physical mouse movement past the deadzone aborts the next/current batch with
+   * GUI_USER_INTERRUPTED. The helper reports `armed:false, available:false` when hooks are unavailable.
+   */
+  async armInterrupt(): Promise<{ armed: boolean; available: boolean; reason?: string }> {
+    const response = await this.request({ cmd: 'interrupt_arm' });
+    const header = response.header;
+    if (header.ok !== true) throw errorFromHeader(header, 'GUI_INTERRUPT_UNAVAILABLE');
+    return {
+      armed: header.armed === true,
+      available: header.available === true,
+      ...(typeof header.note === 'string' ? { reason: header.note } : {}),
+    };
+  }
+
+  /** Disarm the local emergency interrupt guard (unhooks the helper's keyboard/mouse hooks). */
+  async disarmInterrupt(): Promise<void> {
+    if (!this.child) return;
+    try { await this.request({ cmd: 'interrupt_disarm' }); } catch { /* best effort */ }
+  }
+
+  /** Current interrupt guard state reported by the helper. */
+  async interruptStatus(): Promise<Record<string, unknown>> {
+    const response = await this.request({ cmd: 'interrupt_status' });
+    const header = response.header;
+    if (header.ok !== true) throw errorFromHeader(header, 'GUI_HELPER_FAILED');
+    return header;
   }
 
   /** Stop the helper process (tests and shutdown). The next call respawns it lazily. */

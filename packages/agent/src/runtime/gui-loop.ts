@@ -29,7 +29,7 @@ export interface GuiRunOptions {
   checkCancelled?: () => void;
 }
 
-export type GuiRunStatus = 'done' | 'escalated' | 'max_steps' | 'timeout' | 'cancelled' | 'error';
+export type GuiRunStatus = 'done' | 'escalated' | 'max_steps' | 'timeout' | 'cancelled' | 'interrupted' | 'error';
 
 export interface GuiRunResult {
   status: GuiRunStatus;
@@ -173,6 +173,21 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
     }
     return finish({ status: 'max_steps', steps: maxSteps, reason: `gui_run reached the maxSteps limit (${maxSteps}) before the planner reported the goal done.` });
   } catch (error) {
+    if ((error as { code?: string } | null)?.code === 'GUI_USER_INTERRUPTED') {
+      // The local user took over (double Esc or physical mouse movement): release held inputs,
+      // stop the run immediately and never retry or fight the user.
+      try { await backend.releaseAllInputs(); } catch { /* best effort */ }
+      history.push({
+        step: Math.max(1, history.length + 1), actions: [], ok: false,
+        ...(lastObservation ? { screenHash: lastObservation.screenHash, changed: lastObservation.changed } : {}),
+        error: 'GUI_USER_INTERRUPTED',
+        note: 'The local user interrupted GUI control; the run stopped without retrying and held inputs were released.',
+      });
+      return finish({
+        status: 'interrupted', steps: history.length, escalationCode: 'GUI_USER_INTERRUPTED',
+        reason: error instanceof Error ? error.message : 'The local user interrupted GUI control; held inputs were released.',
+      });
+    }
     if (isAbortLike(error)) {
       try { await backend.releaseAllInputs(); } catch { /* best effort */ }
       return finish({ status: 'cancelled', steps: history.length, reason: 'gui_run was cancelled; held inputs were released.' });

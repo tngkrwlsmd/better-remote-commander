@@ -38,6 +38,7 @@ export function failure(err: unknown, callId?: string): ToolResult {
     GUI_STALE_STATE:'The screen changed before acting. Call gui_observe again and plan from the new frameId; nothing in this batch was executed.',
     GUI_CONFIRMATION_REQUIRED:'Sensitive GUI actions need explicit owner confirmation (guiControl.allowSensitive). Do not work around the rejection.',
     GUI_UNSUPPORTED:'This device cannot observe or control a screen with the current driver. Report the capability details to the user.',
+    GUI_USER_INTERRUPTED:'The local user interrupted GUI control (double Esc or moving the physical mouse). Held inputs were released. Do not retry automatically; ask the user what to do next.',
   };
   const next=guidance[code];
   return { isError: true, content: [{ type: 'text', text: `${code}: ${error.message}${next?'\\nNEXT ACTION: '+next:''}` }],
