@@ -287,8 +287,8 @@ async function prepareFromArchive(archivePath: string): Promise<PreparedPackage>
 /** 심볼릭 링크/Windows 정션을 보존하며 패키지 폴더를 복사한다. */
 async function copyTree(sourceRoot: string, destinationRoot: string): Promise<void> {
   const windows = process.platform === 'win32';
-  const srcRoot = await realpath(sourceRoot);
-  const dstRoot = path.resolve(destinationRoot);
+  const srcRoot = windows ? stripWindowsDevicePath(await realpath(sourceRoot)) : await realpath(sourceRoot);
+  const dstRoot = windows ? stripWindowsDevicePath(path.resolve(destinationRoot)) : path.resolve(destinationRoot);
   await mkdir(dstRoot, { recursive: true });
   async function walk(srcDir: string, dstDir: string): Promise<void> {
     for (const entry of await readdir(srcDir, { withFileTypes: true })) {

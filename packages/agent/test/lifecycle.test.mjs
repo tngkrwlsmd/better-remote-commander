@@ -86,7 +86,7 @@ function linkedFixtureDir(version, extra = '') {
     `const extra = ${JSON.stringify(extra)};\n` +
     `if (process.argv.includes('--version')) {\n` +
     `  if (marker !== ${JSON.stringify(`junction-dep-${version}`)}) { console.error('unexpected dependency ' + marker); process.exit(1); }\n` +
-    `  if (extra === 'fail-after-rename' && !/\\.brc-agent\\.new-|brc-agent-extract-/.test(import.meta.url)) { console.error('simulated installed verification failure'); process.exit(1); }\n` +
+    `  if (extra === 'fail-after-rename' && /\\/install\\/dist\\/cli\\.js$/.test(import.meta.url)) { console.error('simulated installed verification failure'); process.exit(1); }\n` +
     `  console.log('brc-agent ' + version + ' (core ' + version + ')'); process.exit(0);\n` +
     `}\n` +
     `if (process.argv.includes('--install-service')) { console.log('installed-service'); process.exit(0); }\n` +
@@ -463,22 +463,22 @@ test('컴파일된 CLI의 --install/--status/--update/--uninstall이 로컬 아�
 test('Windows 정션 패키지 설치·업데이트·롤백 뒤에도 모든 링크가 설치 폴더 안을 가리킨다', { skip: !windows, timeout: 150000 }, async () => {
   const env = useEnv('junction-lifecycle');
   seedCredentials(env.home);
-  const v1 = buildArchive(linkedFixtureDir('9.1.0', 'one'), path.join(scratch, 'brc-agent-test-junction-v1.tar.gz'));
-  const v2 = buildArchive(linkedFixtureDir('9.2.0', 'two'), path.join(scratch, 'brc-agent-test-junction-v2.tar.gz'));
-  const broken = buildArchive(linkedFixtureDir('9.3.0', 'fail-after-rename'), path.join(scratch, 'brc-agent-test-junction-broken.tar.gz'));
+  const sourceV1 = linkedFixtureDir('9.1.0', 'one');
+  const sourceV2 = linkedFixtureDir('9.2.0', 'two');
+  const sourceBroken = linkedFixtureDir('9.3.0', 'fail-after-rename');
 
-  const installed = await installAgent({ archive: v1, installDir: env.install, nonInteractive: true, service: false });
+  const installed = await installAgent({ sourceDir: sourceV1, installDir: env.install, nonInteractive: true, service: false });
   assert.equal(installed.version, '9.1.0');
   assertInstalledLinksWork(env.install, '9.1.0');
 
-  const updated = await updateAgent({ fromArchive: v2, installDir: env.install });
-  assert.equal(updated.changed, true);
-  assert.equal(updated.toVersion, '9.2.0');
+  // 기존 설치본 위에 새 버전을 배치한다(업데이트와 같은 백업·교체·롤백 경로).
+  const replaced = await installAgent({ sourceDir: sourceV2, installDir: env.install, nonInteractive: true, service: false });
+  assert.equal(replaced.version, '9.2.0');
   assert.equal(JSON.parse(readFileSync(path.join(env.install, 'brc-package.json'), 'utf8')).version, '9.2.0');
   assertInstalledLinksWork(env.install, '9.2.0');
 
   // 설치 후 검증이 실패하면 이전 버전(9.2.0)의 링크가 살아 있는 상태로 되돌아가야 한다.
-  await assert.rejects(updateAgent({ fromArchive: broken, installDir: env.install }), /이전 버전으로 되돌렸습니다/);
+  await assert.rejects(installAgent({ sourceDir: sourceBroken, installDir: env.install, nonInteractive: true, service: false }), /이전 버전으로 되돌렸습니다/);
   assert.equal(JSON.parse(readFileSync(path.join(env.install, 'brc-package.json'), 'utf8')).version, '9.2.0');
   assertInstalledLinksWork(env.install, '9.2.0');
 });
@@ -486,8 +486,8 @@ test('Windows 정션 패키지 설치·업데이트·롤백 뒤에도 모든 링
 test('Windows 정션 패키지의 첫 설치가 검증에 실패하면 설치 폴더와 스테이징을 남기지 않는다', { skip: !windows, timeout: 90000 }, async () => {
   const env = useEnv('junction-fresh-rollback');
   seedCredentials(env.home);
-  const broken = buildArchive(linkedFixtureDir('9.4.0', 'fail-after-rename'), path.join(scratch, 'brc-agent-test-junction-broken-fresh.tar.gz'));
-  await assert.rejects(installAgent({ archive: broken, installDir: env.install, nonInteractive: true, service: false }), /이전 버전으로 되돌렸습니다/);
+  const sourceBroken = linkedFixtureDir('9.4.0', 'fail-after-rename');
+  await assert.rejects(installAgent({ sourceDir: sourceBroken, installDir: env.install, nonInteractive: true, service: false }), /이전 버전으로 되돌렸습니다/);
   assert.equal(existsSync(env.install), false);
   assert.deepEqual(readdirSync(path.dirname(env.install)).filter((name) => name.startsWith('.brc-agent.new-') || name === '.brc-agent.backup'), []);
 });
