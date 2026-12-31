@@ -55,8 +55,10 @@ The response header carries `payloadBytes`; when `hasPayload` is 1 exactly that 
 ## Behaviour notes
 
 - **Session guard**: `status` reports `interactive` / `desktopAccessible`; every other command fails
-  with `GUI_NEEDS_USER` when the helper runs in session 0, outside the active console session, or
-  while the input desktop is locked/secure.
+  with `GUI_NEEDS_USER` when the helper runs in session 0, in a session whose WTS connect state is
+  not `WTSActive` (for example a disconnected Remote Desktop session), or while the input desktop
+  is locked/secure. An active Remote Desktop session counts as interactive even when the physical
+  console sits at the logon screen.
 - **Capture**: DXGI Desktop Duplication (`AcquireNextFrame(0)`), hashed over cursor-free BGRA
   pixels; when DXGI is unavailable/fails it falls back to GDI `BitBlt`, and an unchanged frame
   returns the cached encoding. WIC writes the JPEG/PNG from a BGR24 conversion of the frame.
