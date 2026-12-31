@@ -1,4 +1,5 @@
 import { writeFile, access, copyFile, mkdir, chmod, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
@@ -87,9 +88,23 @@ for (const name of ['install','update','uninstall']) {
   }
 }
 await writeFile(join(root,'REVISION'),revision+'\n',{flag:'wx'});
+// Native Windows GUI helper (Rust, static CRT): verify it is bundled and runnable, then record its sha256.
+// Linux/macOS builds have no Windows helper; the agent keeps the computer-use-mcp compatibility fallback there.
+let guiHelper;
+if(windows){
+  const helperFile='dist/native/win32-x64/brc-gui-helper.exe';
+  const helper=join(root,helperFile);
+  await access(helper);
+  const helperCheck=spawnSync(helper,['--version'],{encoding:'utf8',timeout:15000});
+  if(helperCheck.status!==0||!helperCheck.stdout.startsWith('brc-gui-helper '))
+    throw Error('GUI helper version smoke test failed: '+(helperCheck.error?.message??helperCheck.stderr??''));
+  const helperBytes=await readFile(helper);
+  guiHelper={file:helperFile,version:helperCheck.stdout.trim(),sha256:createHash('sha256').update(helperBytes).digest('hex')};
+}
 const info=JSON.parse(await readFile(join(root,'package.json'),'utf8'));
 await writeFile(join(root,'brc-package.json'),JSON.stringify({
-  schema:1,revision,version:info.version,platform:process.platform,arch:process.arch,node:process.version
+  schema:1,revision,version:info.version,platform:process.platform,arch:process.arch,node:process.version,
+  ...(guiHelper?{guiHelper}:{})
 },null,2)+'\n',{flag:'wx'});
 // Verify the copied runtime and the packaged entry point, not the developer's PATH.
 const check=spawnSync(binary,[join(root,'dist','cli.js'),'--version'],{encoding:'utf8',timeout:20000});
