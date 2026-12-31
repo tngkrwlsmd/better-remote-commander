@@ -1,0 +1,324 @@
+//! brc-gui-helper: native Windows GUI helper for BRC.
+//!
+//! Speaks a length-prefixed JSON + binary stdio protocol to the agent's WindowsNativeDriver:
+//!   request  `[u32 LE len][JSON]`
+//!   response `[u32 LE len][JSON header][u8 hasPayload][payload]`
+//! Commands: `status`, `probe`, `capture`, `action`, `release_all`.
+//! `--version` prints the helper/protocol version; `--bench [n]` measures capture/encode/probe/input.
+mod capture;
+mod encode;
+mod hash;
+mod input;
+mod keys;
+mod protocol;
+mod rect;
+mod session;
+mod uia;
+
+use protocol::{error_header, read_frame, write_response, HelperError, PROTOCOL_VERSION};
+use serde_json::{json, Map, Value};
+use std::io::{self, BufReader, BufWriter};
+use std::panic::AssertUnwindSafe;
+use std::time::Instant;
+
+struct HelperState {
+    capture: capture::Capture,
+    uia: uia::UiaProbe,
+}
+
+impl Default for HelperState {
+    fn default() -> Self {
+        Self { capture: capture::Capture::default(), uia: uia::UiaProbe::default() }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("brc-gui-helper {} (protocol {})", env!("CARGO_PKG_VERSION"), PROTOCOL_VERSION);
+        return;
+    }
+    uia::set_dpi_awareness();
+    uia::ensure_com();
+    if args.first().map(|a| a == "--bench").unwrap_or(false) {
+        let iterations = args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(20).clamp(1, 200);
+        let outcome = run_bench(iterations);
+        let ok = outcome.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        println!("{}", serde_json::to_string_pretty(&outcome).unwrap_or_default());
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    serve();
+}
+
+fn ms(started: Instant) -> f64 {
+    (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
+}
+
+fn serve() {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = BufWriter::new(stdout.lock());
+    let mut state = HelperState::default();
+    loop {
+        let frame = match read_frame(&mut reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(e) => {
+                let header = error_header("INVALID_REQUEST", &format!("could not read request frame: {}", e), json!({}));
+                let _ = write_response(&mut writer, &header, None);
+                break;
+            }
+        };
+        let (header, payload) = match serde_json::from_slice::<Value>(&frame) {
+            Ok(request) => match std::panic::catch_unwind(AssertUnwindSafe(|| handle_request(&request, &mut state))) {
+                Ok(response) => response,
+                Err(_) => (error_header("INTERNAL_ERROR", "the helper panicked while handling the request", json!({})), None),
+            },
+            Err(e) => (error_header("INVALID_REQUEST", &format!("request is not valid JSON: {}", e), json!({})), None),
+        };
+        if write_response(&mut writer, &header, payload.as_deref()).is_err() {
+            break;
+        }
+    }
+}
+
+fn error_response(err: HelperError, extra: Value) -> (Value, Option<Vec<u8>>) {
+    (error_header(err.code, &err.message, extra), None)
+}
+
+fn session_guard() -> Result<session::SessionInfo, (Value, Option<Vec<u8>>)> {
+    let info = session::check();
+    if let Err(err) = info.ensure_interactive() {
+        return Err(error_response(err, json!({ "session": info.to_json() })));
+    }
+    Ok(info)
+}
+
+fn handle_request(request: &Value, state: &mut HelperState) -> (Value, Option<Vec<u8>>) {
+    let started = Instant::now();
+    let cmd = request.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+    match cmd {
+        "status" => {
+            let info = session::check();
+            let (w, h, scale, cursor) = uia::screen_info();
+            (
+                json!({
+                    "ok": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "protocol": PROTOCOL_VERSION,
+                    "session": info.to_json(),
+                    "screen": { "width": w, "height": h, "scale": scale },
+                    "cursor": { "x": cursor.0, "y": cursor.1 },
+                    "ms": ms(started),
+                }),
+                None,
+            )
+        }
+        "probe" => handle_probe(state, started),
+        "capture" => handle_capture(request, state, started),
+        "action" => handle_action(request, state),
+        "release_all" => match input::release_all() {
+            Ok(released) => (json!({ "ok": true, "released": released, "ms": ms(started) }), None),
+            Err(err) => error_response(err, json!({})),
+        },
+        "" => error_response(HelperError::new("INVALID_REQUEST", "missing 'cmd'"), json!({})),
+        other => error_response(
+            HelperError::new("INVALID_REQUEST", format!("unknown command '{}'", other.chars().take(32).collect::<String>())),
+            json!({}),
+        ),
+    }
+}
+
+fn handle_probe(state: &mut HelperState, started: Instant) -> (Value, Option<Vec<u8>>) {
+    let info = match session_guard() {
+        Ok(info) => info,
+        Err(resp) => return resp,
+    };
+    let fg = state.uia.probe();
+    let (w, h, scale, cursor) = uia::screen_info();
+    let changed = state.capture.pending_change();
+    let last = state.capture.last_frame();
+    let mut obj = Map::new();
+    obj.insert("ok".into(), Value::Bool(true));
+    fg.write_into(&mut obj);
+    obj.insert("screen".into(), json!({ "width": w, "height": h, "scale": scale }));
+    obj.insert("cursor".into(), json!({ "x": cursor.0, "y": cursor.1 }));
+    obj.insert("session".into(), info.to_json());
+    obj.insert("frameId".into(), match &last { Some((id, _)) => Value::String(id.clone()), None => Value::Null });
+    obj.insert("screenHash".into(), match &last { Some((_, hash)) => Value::String(hash.clone()), None => Value::Null });
+    obj.insert("changed".into(), match changed { Some(flag) => Value::Bool(flag), None => Value::Null });
+    obj.insert("ms".into(), json!(ms(started)));
+    (Value::Object(obj), None)
+}
+
+fn handle_capture(request: &Value, state: &mut HelperState, started: Instant) -> (Value, Option<Vec<u8>>) {
+    let info = match session_guard() {
+        Ok(info) => info,
+        Err(resp) => return resp,
+    };
+    let format = request.get("format").and_then(|v| v.as_str()).unwrap_or("jpeg");
+    let quality = request.get("quality").and_then(|v| v.as_u64()).unwrap_or(75).clamp(1, 100) as u8;
+    let include_image = request.get("includeImage").and_then(|v| v.as_bool()).unwrap_or(true);
+    let (w, h, scale, cursor) = uia::screen_info();
+    match state.capture.capture(format, quality, include_image) {
+        Ok(result) => {
+            let fg = state.uia.probe();
+            let mut header = Map::new();
+            header.insert("ok".into(), Value::Bool(true));
+            fg.write_into(&mut header);
+            header.insert("width".into(), json!(result.width));
+            header.insert("height".into(), json!(result.height));
+            header.insert("format".into(), json!(result.format));
+            header.insert("mimeType".into(), json!(result.mime));
+            header.insert("quality".into(), json!(result.quality));
+            header.insert("encodedBytes".into(), json!(result.payload_bytes));
+            header.insert("screenHash".into(), json!(result.screen_hash));
+            header.insert("frameId".into(), json!(result.frame_id));
+            header.insert("changed".into(), json!(result.changed));
+            header.insert("dirtyRects".into(), rect::rects_json(&result.dirty));
+            header.insert("screen".into(), json!({ "width": w, "height": h, "scale": scale }));
+            header.insert("cursor".into(), json!({ "x": cursor.0, "y": cursor.1 }));
+            header.insert("source".into(), json!(result.source));
+            header.insert("cached".into(), json!(result.cached));
+            header.insert("includeImage".into(), json!(result.include_image));
+            header.insert("hasPayload".into(), json!(result.has_payload));
+            header.insert("payloadBytes".into(), json!(result.payload_bytes));
+            header.insert("captureMs".into(), json!(result.capture_ms));
+            header.insert("encodeMs".into(), json!(result.encode_ms));
+            header.insert("totalMs".into(), json!(result.total_ms));
+            header.insert("session".into(), info.to_json());
+            header.insert("ms".into(), json!(ms(started)));
+            (Value::Object(header), result.payload)
+        }
+        Err(err) => error_response(err, json!({ "session": info.to_json() })),
+    }
+}
+
+fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec<u8>>) {
+    let started = Instant::now();
+    let info = match session_guard() {
+        Ok(info) => info,
+        Err(resp) => return resp,
+    };
+    let actions = match request.get("actions").and_then(|v| v.as_array()) {
+        Some(list) => list.clone(),
+        None => return error_response(HelperError::new("INVALID_ARGUMENT", "action requires an 'actions' array"), json!({})),
+    };
+    if actions.is_empty() || actions.len() > 64 {
+        return error_response(HelperError::new("INVALID_ARGUMENT", "actions must contain 1-64 items"), json!({}));
+    }
+    let (w, h, _, _) = uia::screen_info();
+    let outcomes = input::execute_actions(&actions, (w, h));
+    let json_outcomes: Vec<Value> = outcomes
+        .iter()
+        .map(|o| {
+            let mut m = Map::new();
+            m.insert("index".into(), json!(o.index));
+            m.insert("ok".into(), Value::Bool(o.ok));
+            m.insert("ms".into(), json!((o.ms * 100.0).round() / 100.0));
+            if let Some(err) = &o.error {
+                m.insert("error".into(), Value::String(err.clone()));
+            }
+            Value::Object(m)
+        })
+        .collect();
+    let _ = state;
+    (
+        json!({
+            "ok": true,
+            "outcomes": json_outcomes,
+            "totalMs": ms(started),
+            "session": info.to_json(),
+        }),
+        None,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// --bench
+// ---------------------------------------------------------------------------
+
+fn percentile(values: &mut [f64], p: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((values.len() as f64 - 1.0) * p).round() as usize;
+    (values[idx.min(values.len() - 1)] * 100.0).round() / 100.0
+}
+
+fn stats(values: &mut Vec<f64>) -> Value {
+    let p50 = percentile(values, 0.5);
+    let p95 = percentile(values, 0.95);
+    json!({ "p50": p50, "p95": p95, "n": values.len() })
+}
+
+fn run_bench(iterations: usize) -> Value {
+    let info = session::check();
+    if let Err(err) = info.ensure_interactive() {
+        return json!({ "ok": false, "error": { "code": err.code, "message": err.message }, "session": info.to_json() });
+    }
+    let (w, h, scale, cursor) = uia::screen_info();
+    let mut state = HelperState::default();
+
+    let mut probe_ms = Vec::new();
+    let mut capture_ms = Vec::new();
+    let mut encode_ms = Vec::new();
+    let mut capture_total_ms = Vec::new();
+    let mut unchanged_ms = Vec::new();
+    let mut jpeg_bytes = Vec::new();
+    let mut action_ms = Vec::new();
+    let mut source = String::from("unknown");
+
+    for _ in 0..iterations {
+        state.uia.probe();
+        let t = Instant::now();
+        let _ = state.uia.probe();
+        probe_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+
+        let t = Instant::now();
+        match state.capture.capture("jpeg", 75, true) {
+            Ok(result) => {
+                capture_ms.push(result.capture_ms);
+                encode_ms.push(result.encode_ms);
+                capture_total_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                jpeg_bytes.push(result.payload_bytes as f64);
+                source = result.source.to_string();
+            }
+            Err(err) => {
+                return json!({ "ok": false, "error": { "code": err.code, "message": err.message } });
+            }
+        }
+        let t = Instant::now();
+        if let Ok(result) = state.capture.capture("jpeg", 75, true) {
+            unchanged_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            if result.changed {
+                // A changed screen is a fresh capture, not the unchanged fast path.
+                unchanged_ms.pop();
+            }
+        }
+        // Input round trip: move the pointer to where it already is via SendInput.
+        let t = Instant::now();
+        let moved = input::execute_actions(&[json!({ "type": "move", "x": cursor.0, "y": cursor.1 })], (w, h));
+        if moved.iter().all(|o| o.ok) {
+            action_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": PROTOCOL_VERSION,
+        "iterations": iterations,
+        "screen": { "width": w, "height": h, "scale": scale },
+        "source": source,
+        "probeMs": stats(&mut probe_ms),
+        "captureMs": stats(&mut capture_ms),
+        "encodeMs": stats(&mut encode_ms),
+        "captureTotalMs": stats(&mut capture_total_ms),
+        "unchangedCaptureMs": stats(&mut unchanged_ms),
+        "jpegBytes": stats(&mut jpeg_bytes),
+        "actionMoveMs": stats(&mut action_ms),
+    })
+}
