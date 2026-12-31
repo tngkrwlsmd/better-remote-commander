@@ -472,10 +472,10 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     res.setHeader('Cache-Control','no-store');
     return res.download(securityAgentPath,securityAgentName,{dotfiles:'deny'});
   });
-  app.get('/device/verify', requireLogin, (req, res) => res.type('html').send(pages.deviceVerifyPage(String(req.query.user_code ?? ''),undefined,securityAgentAvailable(),cfg.publicUrl)));
+  app.get('/device/verify', requireLogin, (req, res) => res.type('html').send(pages.deviceVerifyPage(String(req.query.user_code ?? ''),undefined,cfg.publicUrl)));
   app.post('/device/verify', requireLogin, requireCsrf, (req, res) => {
     const row = store.getDeviceCodeByUserCode(String(req.body.user_code ?? ''));
-    if (!row || row.expires_at < Date.now()) return res.status(404).type('html').send(pages.deviceVerifyPage('', '등록 코드가 없거나 만료되었습니다.',securityAgentAvailable(),cfg.publicUrl));
+    if (!row || row.expires_at < Date.now()) return res.status(404).type('html').send(pages.deviceVerifyPage('', '등록 코드가 없거나 만료되었습니다.',cfg.publicUrl));
     const target = pairingTarget(currentUser(req)!, row);
     res.type('html').send(pages.deviceApprovePage(row.user_code, row.client_name, target));
   });
