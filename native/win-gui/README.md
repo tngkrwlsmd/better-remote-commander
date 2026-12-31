@@ -81,11 +81,18 @@ status (including `paused` / `resumeSeq` / `overlay`) and `overlay`.
   anyone watching the screen always sees the AI. While a session is armed (`interrupt_arm`, held by
   `gui_run`) or an action batch runs with `showCursor`, one overlay thread (`brc-overlay`) shows two
   layered windows:
-  - the **AI cursor** — a teal (`#1c8a82`) arrow with a hollow halo ring that follows every
-    injected `move` / `click` / `drag` / `scroll` coordinate (glide steps included), stays visible
-    between actions and flashes a ~260 ms expanding click ring. `WS_EX_LAYERED |
-    WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`: click-through, never
-    activates, never takes focus;
+  - the **AI cursor** — a sleek rounded arrow (teal gradient `#22a59b` → `#16746d`, brand teal
+    `#1c8a82` between, crisp 1.5 px white border, soft Gaussian drop shadow, subtle radial glow
+    halo around the tip) that follows every injected `move` / `click` / `drag` / `scroll`
+    coordinate (glide steps included), stays visible between actions and plays a ~280 ms cubic
+    ease-out expanding ripple ring (alpha 0.65 → 0) on click. It is a 32-bit **premultiplied
+    alpha** layered window (`UpdateLayeredWindow` + `ULW_ALPHA` + `BLENDFUNCTION AC_SRC_ALPHA`
+    from a top-down 32bpp DIBSection) instead of a GDI color key, so every edge is anti-aliased
+    with a 4× supersampled pure-Rust software rasterizer (`src/cursor_raster.rs`, no extra crates,
+    static CRT kept). `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+    WS_EX_NOACTIVATE`: click-through, never activates, never takes focus; the fallback click ripple
+    window (when no persistent cursor is shown) uses the same renderer and layered alpha path;
+    preview sheet: `cargo run --release --example cursor_preview -- brc-ai-cursor-preview.png`;
   - the **control bar** anchored top-center of the primary monitor (scaled by DPI), non-activating
     (`WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`), clickable only on its
     two buttons (`WM_NCHITTEST` → `HTTRANSPARENT` everywhere else, `WM_MOUSEACTIVATE` →

@@ -8,6 +8,8 @@
 //! `--version` prints the helper/protocol version; `--bench [n]` measures capture/encode/probe/input.
 mod capture;
 mod cursor_fx;
+mod cursor_raster;
+mod layered;
 mod encode;
 mod hash;
 mod input;

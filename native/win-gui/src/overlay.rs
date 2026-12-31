@@ -3,10 +3,15 @@
 //! While a GUI control session is active (`interrupt_arm` … `interrupt_disarm`, or an action batch
 //! with `showCursor` on) the helper shows two layered helper windows:
 //!
-//!   * a **persistent AI cursor**: a teal (`#1c8a82`) arrow with a hollow halo ring that follows
-//!     every injected `move` / `click` / `drag` / `scroll` coordinate (glide steps included) and
-//!     stays visible between actions; a click flashes a quick expanding ring. It is click-through
-//!     (`WS_EX_TRANSPARENT`), never activates (`WS_EX_NOACTIVATE`) and never takes focus.
+//!   * a **persistent AI cursor**: a sleek rounded arrow (teal gradient `#22a59b` → `#16746d`,
+//!     crisp white border, soft Gaussian drop shadow, subtle radial glow halo around the tip)
+//!     that follows every injected `move` / `click` / `drag` / `scroll` coordinate (glide steps
+//!     included) and stays visible between actions; a click plays a cubic ease-out expanding
+//!     ripple ring (~280 ms). It is click-through (`WS_EX_TRANSPARENT`), never activates
+//!     (`WS_EX_NOACTIVATE`) and never takes focus. The cursor window is a 32-bit premultiplied-
+//!     alpha layered window (`UpdateLayeredWindow` + `ULW_ALPHA`), rasterized by the pure-Rust
+//!     4× supersampled software renderer in `cursor_raster.rs` (no GDI color key, no jagged
+//!     edges, real soft alpha).
 //!   * a **control bar** anchored top-center of the primary monitor:
 //!       active: `AI 제어 중 · Esc×2  [일시정지] [중단]`
 //!       paused: `일시정지됨  [재개] [중단]`
@@ -31,19 +36,15 @@
 //! All drawing happens on one dedicated thread (`brc-overlay`) with a small message pump. The
 //! OS-independent state machine (`OverlayState`) and the bar layout / hit-test (`bar_layout`,
 //! `hit_test_bar`) are compiled and unit-tested on every OS.
+use crate::cursor_raster;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use serde_json::{json, Value};
 
-/// Brand accent (teal `#1c8a82`).
-pub const ACCENT_RGB: (u8, u8, u8) = (0x1c, 0x8a, 0x82);
-/// Click pulse ring lifetime in milliseconds.
-pub const PULSE_TTL_MS: u64 = 260;
-/// Click pulse ring start / end radius in pixels (logical, 96 dpi).
-pub const PULSE_START_RADIUS: i32 = 5;
-pub const PULSE_END_RADIUS: i32 = 19;
+/// Click pulse ring lifetime in milliseconds (~280 ms cubic ease-out ripple).
+pub const PULSE_TTL_MS: u64 = cursor_raster::RIPPLE_TTL_MS;
 
 /// Which mode the floating bar is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,18 +217,25 @@ impl OverlayState {
         self.exclude_from_capture = ok;
     }
 
-    /// Expanding click ring radius at `now_ms`, or None when no pulse is running.
-    pub fn pulse_radius(&self, now_ms: u64) -> Option<i32> {
+    /// Normalised click ripple progress (`0.0..1.0`) at `now_ms`, or None when no ripple is
+    /// running. The renderer turns this into the eased ring radius / fading alpha.
+    pub fn pulse_progress(&self, now_ms: u64) -> Option<f32> {
         let started = self.pulse_started_ms?;
-        if now_ms < started {
-            return Some(PULSE_START_RADIUS);
+        if now_ms <= started {
+            return Some(0.0);
         }
         let elapsed = now_ms - started;
         if elapsed >= PULSE_TTL_MS {
             return None;
         }
-        let progress = elapsed as f64 / PULSE_TTL_MS as f64;
-        Some((PULSE_START_RADIUS as f64 + progress * (PULSE_END_RADIUS - PULSE_START_RADIUS) as f64).round() as i32)
+        Some((elapsed as f64 / PULSE_TTL_MS as f64) as f32)
+    }
+
+    /// Expanding click ring radius (logical px, cubic ease-out) at `now_ms`, or None when no
+    /// pulse is running.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn pulse_radius(&self, now_ms: u64) -> Option<i32> {
+        self.pulse_progress(now_ms).map(|t| cursor_raster::ripple_radius(t).round() as i32)
     }
 
     /// Drop an expired pulse. Returns true when a pulse was cleared.
@@ -511,19 +519,21 @@ pub fn shutdown() {
 #[cfg(windows)]
 mod win {
     use super::{
-        bar_label, bar_layout, hit_test_bar, primary_caption, BarState, OverlayCommand, ACCENT_RGB, STOP_CAPTION,
+        bar_label, bar_layout, hit_test_bar, primary_caption, BarState, OverlayCommand, STOP_CAPTION,
     };
+    use crate::cursor_raster::{self, CursorRasterizer, Frame};
+    use crate::layered::LayeredSurface;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::sync::{Mutex, Once, OnceLock};
     use std::thread;
     use std::time::Duration;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-        GetStockObject, InvalidateRect, Polygon, RoundRect, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DRAW_TEXT_FORMAT,
-        FW_SEMIBOLD, HBRUSH, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT, NULL_BRUSH,
+        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+        RoundRect, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH,
+        DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DRAW_TEXT_FORMAT, FW_SEMIBOLD, HBRUSH, HDC, HGDIOBJ,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
@@ -537,19 +547,13 @@ mod win {
         WS_EX_TRANSPARENT, WS_POPUP,
     };
 
-    /// Cursor window box (device px at 96 dpi); the pointer hotspot is the center of the box.
-    const CURSOR_BOX: i32 = 72;
-    const HOTSPOT: i32 = CURSOR_BOX / 2;
-    const HALO_RADIUS: i32 = 16;
-    /// Transparent color-key: an RGB(1,2,3) that never appears in the artwork.
+    /// Color-key of the GDI-painted control bar (the cursor uses 32-bit premultiplied alpha).
     const KEY_COLOR: COLORREF = COLORREF(0x0003_0201);
 
     const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
         COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
     }
 
-    const ACCENT: COLORREF = rgb(ACCENT_RGB.0, ACCENT_RGB.1, ACCENT_RGB.2);
-    const PULSE: COLORREF = rgb(0xFF, 0xB4, 0x3C);
     const WHITE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
     const PILL_BG: COLORREF = rgb(0x16, 0x1B, 0x22);
     const PILL_BORDER: COLORREF = rgb(0x3D, 0x47, 0x55);
@@ -591,8 +595,12 @@ mod win {
 
     unsafe extern "system" fn cursor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
+            // The cursor is a 32-bit premultiplied-alpha layered window uploaded with
+            // UpdateLayeredWindow, so there is nothing to GDI-paint; just validate the region.
             WM_PAINT => {
-                paint_cursor(hwnd);
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -705,57 +713,6 @@ mod win {
         let _ = DrawTextW(hdc, text_slice, rc as *mut RECT, format);
     }
 
-    unsafe fn paint_cursor(hwnd: HWND) {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        fill_solid(hdc, &rc, KEY_COLOR);
-
-        let cx = (rc.right - rc.left) / 2;
-        let cy = (rc.bottom - rc.top) / 2;
-
-        // Hollow teal halo ring around the cursor tip.
-        let halo_pen = CreatePen(PS_SOLID, 2, ACCENT);
-        let old_pen = SelectObject(hdc, HGDIOBJ(halo_pen.0));
-        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        let _ = Ellipse(hdc, cx - HALO_RADIUS, cy - HALO_RADIUS, cx + HALO_RADIUS, cy + HALO_RADIUS);
-
-        // Expanding click pulse ring (if a pulse is running).
-        let radius_now = super::lock_state().pulse_radius(super::now_ms());
-        if let Some(radius) = radius_now {
-            let pulse_pen = CreatePen(PS_SOLID, 3, PULSE);
-            SelectObject(hdc, HGDIOBJ(pulse_pen.0));
-            let _ = Ellipse(hdc, cx - radius, cy - radius, cx + radius, cy + radius);
-            SelectObject(hdc, old_pen);
-            let _ = DeleteObject(HGDIOBJ(pulse_pen.0));
-        }
-
-        // Teal arrow with a white outline; the tip sits exactly on the hotspot (cx, cy).
-        let shape: [(i32, i32); 7] = [(0, 0), (0, 18), (4, 14), (7, 21), (10, 19), (7, 12), (12, 12)];
-        let outer: Vec<POINT> = shape.iter().map(|(dx, dy)| POINT { x: cx + dx, y: cy + dy }).collect();
-        let white_brush = CreateSolidBrush(WHITE);
-        let white_pen = CreatePen(PS_SOLID, 3, WHITE);
-        SelectObject(hdc, HGDIOBJ(white_brush.0));
-        SelectObject(hdc, HGDIOBJ(white_pen.0));
-        let _ = Polygon(hdc, &outer);
-
-        let teal_brush = CreateSolidBrush(ACCENT);
-        let teal_pen = CreatePen(PS_SOLID, 1, ACCENT);
-        SelectObject(hdc, HGDIOBJ(teal_brush.0));
-        SelectObject(hdc, HGDIOBJ(teal_pen.0));
-        let _ = Polygon(hdc, &outer);
-
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(HGDIOBJ(teal_pen.0));
-        let _ = DeleteObject(HGDIOBJ(teal_brush.0));
-        let _ = DeleteObject(HGDIOBJ(white_pen.0));
-        let _ = DeleteObject(HGDIOBJ(white_brush.0));
-        let _ = DeleteObject(HGDIOBJ(halo_pen.0));
-        let _ = EndPaint(hwnd, &ps);
-    }
-
     unsafe fn paint_button(hdc: HDC, rect: (i32, i32, i32, i32), caption: &str, fill: COLORREF, scale: f64) {
         let brush = CreateSolidBrush(fill);
         let pen = CreatePen(PS_SOLID, 1, fill);
@@ -835,19 +792,34 @@ mod win {
 
     // --- overlay thread -----------------------------------------------------
 
+    /// DPI scale used by the software cursor rasterizer.
+    fn cursor_scale() -> f32 {
+        dpi_scale() as f32
+    }
+
     struct OverlayWindows {
         cursor: HWND,
         bar: HWND,
         cursor_shown: bool,
         bar_shown: bool,
         bar_paused: bool,
-        last_pulse_radius: Option<i32>,
+        /// Current cursor hotspot position in device pixels.
+        cursor_position: (i32, i32),
+        /// Pure-Rust rasterizer (cached idle frame) + 32-bit premultiplied layered surface for
+        /// the current DPI scale; created lazily on first show.
+        cursor_rasterizer: Option<CursorRasterizer>,
+        cursor_surface: Option<LayeredSurface>,
+        cursor_scale: f32,
+        /// True while an animated ripple frame (not the idle base frame) is on screen.
+        ripple_on_screen: bool,
     }
 
     impl OverlayWindows {
         unsafe fn create() -> Result<Self, String> {
             let hinst: HINSTANCE = GetModuleHandleW(PCWSTR::null()).map_err(|e| format!("GetModuleHandleW failed: {}", e))?.into();
             ensure_classes(hinst)?;
+            let scale = cursor_scale();
+            let (cursor_w, cursor_h, _, _) = cursor_raster::cursor_metrics(scale);
             let cursor_ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             let cursor = CreateWindowExW(
                 cursor_ex,
@@ -856,18 +828,17 @@ mod win {
                 WS_POPUP,
                 0,
                 0,
-                CURSOR_BOX,
-                CURSOR_BOX,
+                cursor_w as i32,
+                cursor_h as i32,
                 HWND::default(),
                 None,
                 hinst,
                 None,
             )
             .map_err(|e| format!("CreateWindowExW(ai cursor) failed: {}", e))?;
-            if let Err(e) = SetLayeredWindowAttributes(cursor, KEY_COLOR, 0, LWA_COLORKEY) {
-                let _ = DestroyWindow(cursor);
-                return Err(format!("SetLayeredWindowAttributes(cursor) failed: {}", e));
-            }
+            // The cursor window is a 32-bit premultiplied-alpha layered window: its pixels are
+            // uploaded with UpdateLayeredWindow(ULW_ALPHA) from a DIBSection, so no GDI color
+            // key (SetLayeredWindowAttributes) is used and soft alpha edges blend cleanly.
             let cursor_affinity = SetWindowDisplayAffinity(cursor, WDA_EXCLUDEFROMCAPTURE).is_ok();
 
             let bar_ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -903,12 +874,69 @@ mod win {
                 cursor_shown: false,
                 bar_shown: false,
                 bar_paused: false,
-                last_pulse_radius: None,
+                cursor_position: (0, 0),
+                cursor_rasterizer: None,
+                cursor_surface: None,
+                cursor_scale: scale,
+                ripple_on_screen: false,
             })
         }
 
-        unsafe fn place_cursor(&self, x: i32, y: i32) {
-            let _ = SetWindowPos(self.cursor, HWND_TOPMOST, x - HOTSPOT, y - HOTSPOT, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+        /// (Re)build the software rasterizer and premultiplied DIB surface when the DPI scale
+        /// changes. Returns the hotspot offset (device px) inside the cursor frame.
+        unsafe fn ensure_cursor_resources(&mut self) -> Result<(i32, i32), String> {
+            let scale = cursor_scale();
+            let rebuild = self.cursor_rasterizer.is_none()
+                || self.cursor_surface.is_none()
+                || (self.cursor_scale - scale).abs() > 1e-6;
+            if rebuild {
+                // Drop the old DIB surface first, then build the new rasterizer/surface.
+                self.cursor_surface = None;
+                self.cursor_rasterizer = None;
+                let (w, h, hx, hy) = cursor_raster::cursor_metrics(scale);
+                let rasterizer = CursorRasterizer::new(scale);
+                let surface = LayeredSurface::new(self.cursor, w as i32, h as i32)?;
+                self.cursor_rasterizer = Some(rasterizer);
+                self.cursor_surface = Some(surface);
+                self.cursor_scale = scale;
+                Ok((hx, hy))
+            } else {
+                Ok(self.cursor_rasterizer.as_ref().map(|r| r.hotspot()).unwrap_or((0, 0)))
+            }
+        }
+
+        /// Upload `frame` to the layered cursor window at the current cursor position.
+        unsafe fn upload_cursor_frame(&mut self, frame: &Frame) -> Result<(), String> {
+            let hotspot = self.cursor_rasterizer.as_ref().map(|r| r.hotspot()).unwrap_or((0, 0));
+            let origin = (self.cursor_position.0 - hotspot.0, self.cursor_position.1 - hotspot.1);
+            match self.cursor_surface.as_mut() {
+                Some(surface) => surface.present(frame, origin),
+                None => Err("cursor surface is not ready".into()),
+            }
+        }
+
+        /// Show the idle cursor frame (no click ripple).
+        unsafe fn present_idle_cursor(&mut self) -> Result<(), String> {
+            let frame = match self.cursor_rasterizer.as_ref() {
+                Some(rasterizer) => rasterizer.base_frame().clone(),
+                None => return Err("cursor rasterizer is not ready".into()),
+            };
+            self.upload_cursor_frame(&frame)?;
+            self.ripple_on_screen = false;
+            Ok(())
+        }
+
+        /// Upload the cursor frame with the ripple at normalised progress `t` (`None` = idle).
+        unsafe fn present_cursor(&mut self, ripple: Option<f32>) -> Result<(), String> {
+            match (ripple, self.cursor_rasterizer.as_ref()) {
+                (Some(t), Some(rasterizer)) => {
+                    let frame = rasterizer.frame(Some(t));
+                    self.upload_cursor_frame(&frame)?;
+                    self.ripple_on_screen = true;
+                    Ok(())
+                }
+                _ => self.present_idle_cursor(),
+            }
         }
 
         unsafe fn place_bar(&mut self, paused: bool) {
@@ -925,9 +953,11 @@ mod win {
         }
 
         unsafe fn show(&mut self, x: i32, y: i32) -> Result<(), String> {
-            self.place_cursor(x, y);
+            self.cursor_position = (x, y);
+            // Build + upload the idle frame before showing so the first visible frame is sharp.
+            self.ensure_cursor_resources()?;
+            self.present_idle_cursor()?;
             self.place_bar(false);
-            self.last_pulse_radius = None;
             if !self.bar_shown {
                 let _ = ShowWindow(self.bar, SW_SHOWNOACTIVATE);
                 self.bar_shown = true;
@@ -936,22 +966,35 @@ mod win {
                 let _ = ShowWindow(self.cursor, SW_SHOWNOACTIVATE);
                 self.cursor_shown = true;
             }
-            let _ = InvalidateRect(self.cursor, None, true);
             Ok(())
         }
 
         unsafe fn move_cursor(&mut self, x: i32, y: i32) {
-            self.place_cursor(x, y);
-            if !self.cursor_shown && super::lock_state().cursor_visible() {
-                let _ = ShowWindow(self.cursor, SW_SHOWNOACTIVATE);
-                self.cursor_shown = true;
+            self.cursor_position = (x, y);
+            if self.cursor_shown {
+                // The layered surface content is unchanged; just move the window with it.
+                if let Some(rasterizer) = self.cursor_rasterizer.as_ref() {
+                    let (hx, hy) = rasterizer.hotspot();
+                    let _ = SetWindowPos(self.cursor, HWND_TOPMOST, x - hx, y - hy, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
+                }
+            } else if super::lock_state().cursor_visible() {
+                if self.ensure_cursor_resources().is_ok() {
+                    let _ = self.present_cursor(None);
+                    if !self.cursor_shown {
+                        let _ = ShowWindow(self.cursor, SW_SHOWNOACTIVATE);
+                        self.cursor_shown = true;
+                    }
+                }
             }
         }
 
         unsafe fn pulse(&mut self, x: i32, y: i32) {
-            self.place_cursor(x, y);
-            self.last_pulse_radius = None;
-            let _ = InvalidateRect(self.cursor, None, true);
+            self.cursor_position = (x, y);
+            if !self.cursor_shown {
+                return;
+            }
+            let progress = super::lock_state().pulse_progress(super::now_ms());
+            let _ = self.present_cursor(progress);
         }
 
         unsafe fn set_paused(&mut self, paused: bool) {
@@ -960,16 +1003,18 @@ mod win {
                     let _ = ShowWindow(self.cursor, SW_HIDE);
                     self.cursor_shown = false;
                 }
-                self.last_pulse_radius = None;
+                self.ripple_on_screen = false;
                 self.place_bar(true);
             } else {
                 let position = super::lock_state().position();
-                self.place_cursor(position.0, position.1);
+                self.cursor_position = position;
+                if self.ensure_cursor_resources().is_ok() {
+                    let _ = self.present_cursor(None);
+                }
                 if !self.cursor_shown {
                     let _ = ShowWindow(self.cursor, SW_SHOWNOACTIVATE);
                     self.cursor_shown = true;
                 }
-                let _ = InvalidateRect(self.cursor, None, true);
                 self.place_bar(false);
             }
         }
@@ -983,33 +1028,39 @@ mod win {
                 let _ = ShowWindow(self.bar, SW_HIDE);
                 self.bar_shown = false;
             }
-            self.last_pulse_radius = None;
+            self.ripple_on_screen = false;
             self.bar_paused = false;
             super::set_bar_zone(None);
         }
 
-        /// Animate the click pulse ring while the cursor window is visible.
+        /// Animate the click ripple (cubic ease-out expanding ring, fading alpha) while the
+        /// cursor window is visible, then restore the idle cursor frame once it expires.
         unsafe fn tick(&mut self) {
             if !self.cursor_shown {
                 return;
             }
             let now = super::now_ms();
-            let (radius, expired) = {
+            let (progress, expired) = {
                 let mut state = super::lock_state();
-                let radius = state.pulse_radius(now);
+                let progress = state.pulse_progress(now);
                 let expired = state.clear_expired_pulse(now);
-                (radius, expired)
+                (progress, expired)
             };
-            if radius != self.last_pulse_radius || expired {
-                self.last_pulse_radius = radius;
-                let _ = InvalidateRect(self.cursor, None, true);
+            if progress.is_some() {
+                // Tick every ~8 ms while the ripple runs: re-upload the eased ripple frame.
+                let _ = self.present_cursor(progress);
+            } else if expired || self.ripple_on_screen {
+                let _ = self.present_cursor(None);
             }
         }
 
         unsafe fn destroy(self) {
             super::set_bar_zone(None);
-            let _ = DestroyWindow(self.cursor);
-            let _ = DestroyWindow(self.bar);
+            let OverlayWindows { cursor, bar, cursor_surface, .. } = self;
+            // Drop the premultiplied DIB surface before destroying its layered window.
+            drop(cursor_surface);
+            let _ = DestroyWindow(cursor);
+            let _ = DestroyWindow(bar);
             CURSOR_HWND.with(|c| c.set(0));
             BAR_HWND.with(|b| b.set(0));
         }
@@ -1173,14 +1224,24 @@ mod tests {
         let mut state = OverlayState::new();
         state.show(50, 60);
         assert_eq!(state.pulse_radius(1_000), None);
+        assert_eq!(state.pulse_progress(1_000), None);
         assert!(state.pulse(51, 61, 1_000));
         assert_eq!(state.position(), (51, 61));
-        assert_eq!(state.pulse_radius(1_000), Some(PULSE_START_RADIUS));
-        let mid = state.pulse_radius(1_130).unwrap();
-        assert!(mid > PULSE_START_RADIUS && mid < PULSE_END_RADIUS);
+        let start = cursor_raster::RIPPLE_START_RADIUS;
+        let end = cursor_raster::RIPPLE_END_RADIUS;
+        let ttl = cursor_raster::RIPPLE_TTL_MS;
+        assert_eq!(PULSE_TTL_MS, ttl);
+        assert_eq!(state.pulse_progress(1_000), Some(0.0));
+        assert_eq!(state.pulse_radius(1_000), Some(start.round() as i32));
+        // Cubic ease-out: at half time the ring has already covered ~87% of its travel.
+        assert_eq!(state.pulse_progress(1_000 + ttl / 2), Some(0.5));
+        let mid = state.pulse_radius(1_000 + ttl / 2).unwrap();
+        assert!(mid as f32 > start && (mid as f32) < end);
+        assert!(mid as f32 >= start + 0.85 * (end - start));
         let late = state.pulse_radius(1_250).unwrap();
         assert!(late > mid);
-        assert_eq!(state.pulse_radius(1_260), None);
+        assert_eq!(state.pulse_radius(1_000 + ttl), None);
+        assert_eq!(state.pulse_progress(1_000 + ttl), None);
         assert!(!state.clear_expired_pulse(1_200));
         assert!(state.clear_expired_pulse(1_300));
         assert!(!state.pulse_active());

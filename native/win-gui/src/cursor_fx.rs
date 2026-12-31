@@ -6,7 +6,9 @@
 //! pulse ring. When the overlay is not active (for example a single pulse without an active
 //! session) `show_click_ripple` falls back to a short-lived click-through, topmost, non-activating
 //! translucent ring window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
-//! WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) on its own thread for about 260 ms.
+//! WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) on its own thread for about 280 ms. Both ring windows
+//! are 32-bit premultiplied-alpha layered surfaces rasterized by `crate::cursor_raster` and
+//! uploaded with `UpdateLayeredWindow(ULW_ALPHA)` (smooth anti-aliased edges, real opacity).
 //!
 //! When the cursor is disabled, input injection stays a single instant `SendInput` jump with zero
 //! extra work and no overlay window or thread is ever created, so benchmarks keep their speed.
@@ -17,8 +19,8 @@ pub const DEFAULT_GLIDE_MS: u32 = 150;
 pub const MAX_GLIDE_MS: u32 = 1000;
 /// Roughly one SendInput step every 12 ms while gliding.
 pub const GLIDE_STEP_MS: u32 = 12;
-/// Click ring lifetime in milliseconds (~220-300 ms window).
-pub const RIPPLE_TTL_MS: u64 = 260;
+/// Click ring lifetime in milliseconds (~280 ms cubic ease-out ripple).
+pub const RIPPLE_TTL_MS: u64 = crate::cursor_raster::RIPPLE_TTL_MS;
 
 /// Cubic ease-in-out on `t` clamped to `[0, 1]` (slow start, fast middle, slow arrival).
 pub fn ease_in_out_cubic(t: f64) -> f64 {
@@ -80,36 +82,23 @@ pub fn show_click_ripple(x: i32, y: i32) {
 #[cfg(windows)]
 mod overlay {
     use super::RIPPLE_TTL_MS;
-    use std::cell::Cell;
+    use crate::cursor_raster::{self, render_ripple_frame};
+    use crate::layered::LayeredSurface;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Once, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect, GetStockObject,
-        InvalidateRect, SelectObject, HGDIOBJ, HBRUSH, PAINTSTRUCT, PS_SOLID, NULL_BRUSH,
-    };
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, PAINTSTRUCT};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, PeekMessageW,
-        RegisterClassExW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage, HICON,
-        HCURSOR, HWND_TOPMOST, LWA_COLORKEY, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SW_SHOWNOACTIVATE, WM_PAINT, WNDCLASSEXW, WNDCLASS_STYLES, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW, RegisterClassExW, ShowWindow,
+        TranslateMessage, HCURSOR, HICON, HTTRANSPARENT, MSG, PM_REMOVE, SW_SHOWNOACTIVATE, WNDCLASS_STYLES, WNDCLASSEXW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WM_ERASEBKGND,
+        WM_NCHITTEST, WM_PAINT,
     };
-
-    /// Window box around the click point (px); the ring is drawn inside it.
-    const RING_BOX: i32 = 44;
-    /// The ring is color-keyed out with this impossible-on-screen RGB(1,2,3) color.
-    const KEY_COLOR: COLORREF = COLORREF(0x0003_0201);
-    /// Ring stroke color (COLORREF is 0x00BBGGRR): warm orange-red highlight.
-    const RING_COLOR: COLORREF = COLORREF(0x0026_4BFF);
-
-    thread_local! {
-        static RING_RADIUS: Cell<i32> = const { Cell::new(6) };
-    }
 
     static CLASS_ONCE: Once = Once::new();
     static CLASS_OK: AtomicBool = AtomicBool::new(false);
@@ -120,29 +109,19 @@ mod overlay {
     }
 
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if msg == WM_PAINT {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            // Paint the whole ring box in the key color so only the ring pixels are visible.
-            let background = CreateSolidBrush(KEY_COLOR);
-            FillRect(hdc, &rc, background);
-            let _ = DeleteObject(HGDIOBJ(background.0));
-            let radius = RING_RADIUS.with(|r| r.get());
-            let cx = (rc.right - rc.left) / 2;
-            let cy = (rc.bottom - rc.top) / 2;
-            let pen = CreatePen(PS_SOLID, 3, RING_COLOR);
-            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            let _ = Ellipse(hdc, cx - radius, cy - radius, cx + radius, cy + radius);
-            SelectObject(hdc, old_brush);
-            SelectObject(hdc, old_pen);
-            let _ = DeleteObject(HGDIOBJ(pen.0));
-            let _ = EndPaint(hwnd, &ps);
-            return LRESULT(0);
+        match msg {
+            // Premultiplied-alpha layered window uploaded with UpdateLayeredWindow: nothing to
+            // GDI-paint, just validate the update region.
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
     unsafe fn ensure_class(hinst: HINSTANCE) -> Result<(), String> {
@@ -179,41 +158,51 @@ mod overlay {
         }
     }
 
-    /// Create the layered ring window, animate it for ~260 ms, then destroy it on this thread.
+    /// Create the layered ripple window, animate the silky premultiplied-alpha ring for ~280 ms
+    /// (cubic ease-out expansion + fade), then destroy it on this thread.
     pub unsafe fn run(x: i32, y: i32) -> Result<(), String> {
         let hinst: HINSTANCE = GetModuleHandleW(PCWSTR::null()).map_err(|e| format!("GetModuleHandleW failed: {}", e))?.into();
         ensure_class(hinst)?;
+        let dpi = GetDpiForSystem();
+        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        let (width, height, hx, hy) = cursor_raster::ripple_metrics(scale);
         let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let origin = (x - hx, y - hy);
         let hwnd = CreateWindowExW(
             ex_style,
             PCWSTR(class_name().as_ptr()),
             PCWSTR::null(),
             WS_POPUP,
-            x - RING_BOX / 2,
-            y - RING_BOX / 2,
-            RING_BOX,
-            RING_BOX,
+            origin.0,
+            origin.1,
+            width as i32,
+            height as i32,
             HWND::default(),
             None,
             hinst,
             None,
         )
         .map_err(|e| format!("CreateWindowExW failed: {}", e))?;
-        if let Err(e) = SetLayeredWindowAttributes(hwnd, KEY_COLOR, 0, LWA_COLORKEY) {
-            let _ = DestroyWindow(hwnd);
-            return Err(format!("SetLayeredWindowAttributes failed: {}", e));
-        }
+        let mut surface = match LayeredSurface::new(hwnd, width as i32, height as i32) {
+            Ok(surface) => surface,
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                return Err(e);
+            }
+        };
+        // Upload the first ripple frame before showing so the window is never blank.
+        let first = render_ripple_frame(scale, 0.02);
+        let _ = surface.present(&first, origin);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
         let started = Instant::now();
         while (started.elapsed().as_millis() as u64) < RIPPLE_TTL_MS {
-            let progress = started.elapsed().as_millis() as f64 / RIPPLE_TTL_MS as f64;
-            let radius = 5 + (progress * 13.0).round() as i32;
-            RING_RADIUS.with(|r| r.set(radius.min(19)));
-            let _ = InvalidateRect(hwnd, None, true);
+            let progress = (started.elapsed().as_secs_f64() * 1000.0 / RIPPLE_TTL_MS as f64) as f32;
+            let frame = render_ripple_frame(scale, progress.clamp(0.0, 1.0));
+            let _ = surface.present(&frame, origin);
             pump_messages();
             thread::sleep(Duration::from_millis(12));
         }
+        drop(surface);
         let _ = DestroyWindow(hwnd);
         Ok(())
     }
