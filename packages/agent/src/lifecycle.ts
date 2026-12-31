@@ -112,6 +112,23 @@ function insideDir(root: string, candidate: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+function stripWindowsDevicePath(value: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(value)) return `\\\\${value.slice(8)}`;
+  return value.replace(/^(?:\\\\\?\\|\\\?\?\\)/, '');
+}
+
+/** 실패 진단용 짧은 출력. 토큰처럼 긴 값과 제어문자는 지우고 길이를 제한한다. */
+function diagnosticDetail(result: { error?: Error; stdout?: string | null; stderr?: string | null }): string {
+  const raw = result.error ? result.error.message : `${result.stderr ?? ''}\n${result.stdout ?? ''}`;
+  return raw
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/(?:brc_(?:at|rt|ak)_|Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '[redacted]')
+    .replace(/\b[A-Za-z0-9_-]{40,}\b/g, '[redacted]')
+    .trim()
+    .slice(0, 200);
+}
+
 function runningInside(dir: string): boolean {
   const norm = (value: string): string => {
     const resolved = path.resolve(value);
@@ -164,8 +181,10 @@ function runPackageVersion(root: string): string {
   const cli = path.join(root, 'dist', 'cli.js');
   const result = spawnSync(runtime, [cli, '--version'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
   const text = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
-  if (result.error || result.status !== 0)
-    throw new Error('패키지 실행 파일을 확인하지 못했습니다. 압축파일이 손상되었거나 이 컴퓨터에서 실행할 수 없습니다.');
+  if (result.error || result.status !== 0) {
+    const detail = diagnosticDetail(result);
+    throw new Error('패키지 실행 파일을 확인하지 못했습니다. 압축파일이 손상되었거나 이 컴퓨터에서 실행할 수 없습니다.' + (detail ? ` (${detail})` : ''));
+  }
   if (/connecting|pairing/i.test(text)) throw new Error('패키지 확인 중 예기치 않은 동작이 감지되었습니다.');
   const matched = /^brc-agent (\S+)/.exec(text);
   if (!matched) throw new Error('패키지에서 버전 정보를 확인하지 못했습니다.');
@@ -210,12 +229,27 @@ async function verifyNoExternalLinks(root: string): Promise<void> {
   await walk(base);
 }
 
-async function restoreWindowsLinks(root: string): Promise<void> {
+function runWindowsLinkScript(root: string, runtime: string, args: string[], failureMessage: string): void {
   if (process.platform !== 'win32') return;
   const script = path.join(root, 'restore-windows-agent-links.mjs');
   if (!existsSync(script)) throw new Error('Windows 패키지에 링크 복구 스크립트(restore-windows-agent-links.mjs)가 없습니다.');
-  const result = spawnSync(process.execPath, [script], { cwd: root, encoding: 'utf8', timeout: 120000, windowsHide: true });
-  if (result.status !== 0) throw new Error('Windows 패키지의 파일 연결을 준비하지 못했습니다. 압축파일이 손상되었을 수 있습니다.');
+  const result = spawnSync(runtime, [script, ...args], { cwd: root, encoding: 'utf8', timeout: 120000, windowsHide: true });
+  if (result.status !== 0) {
+    const detail = diagnosticDetail(result);
+    throw new Error(failureMessage + (detail ? ` (${detail})` : ''));
+  }
+}
+
+async function restoreWindowsLinks(root: string): Promise<void> {
+  runWindowsLinkScript(root, process.execPath, [], 'Windows 패키지의 파일 연결을 준비하지 못했습니다. 압축파일이 손상되었을 수 있습니다.');
+}
+
+/**
+ * rename(staging, target) 뒤 스테이징 폴더를 가리키던 Windows 정션을
+ * 설치 폴더 안의 같은 상대 경로로 다시 연결한다.
+ */
+async function retargetWindowsLinks(root: string, previousRoot: string): Promise<void> {
+  runWindowsLinkScript(root, runtimeBinary(root), ['--from', previousRoot], 'Windows 패키지의 파일 연결을 새 설치 위치로 옮기지 못했습니다.');
 }
 
 interface PreparedPackage {
@@ -262,7 +296,8 @@ async function copyTree(sourceRoot: string, destinationRoot: string): Promise<vo
       const dst = path.join(dstDir, entry.name);
       const info = await lstat(src);
       if (info.isSymbolicLink()) {
-        const link = await readlink(src);
+        const rawLink = await readlink(src);
+        const link = windows ? stripWindowsDevicePath(rawLink) : rawLink;
         if (windows) {
           const resolved = path.resolve(srcDir, link);
           const rel = path.relative(srcRoot, resolved);
@@ -383,19 +418,31 @@ async function deployPreparedDirectory(preparedRoot: string, installDir: string,
   }
   let movedOld = false;
   let movedNew = false;
+  // 새 설치는 target을 지우고, 이전 설치는 원래 경로(target) 기준의 정션을
+  // 그대로 유지하므로 backup을 target으로 되돌리면 링크가 다시 유효해진다.
+  const restorePrevious = async (): Promise<void> => {
+    if (movedNew) {
+      await rm(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+      movedNew = false;
+    }
+    if (movedOld && !existsSync(target)) {
+      await rename(backup, target).catch(() => {});
+      movedOld = false;
+    }
+  };
   try {
     await rm(backup, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
     if (existsSync(target)) { await rename(target, backup); movedOld = true; }
     await rename(staging, target);
     movedNew = true;
+    await retargetWindowsLinks(target, staging);
   } catch (error) {
-    await rm(staging, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
-    if (movedOld && !movedNew && !existsSync(target)) await rename(backup, target).catch(() => {});
+    if (!movedNew) await rm(staging, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+    await restorePrevious();
     throw new Error(`설치 폴더를 교체하지 못했습니다. 실행 중인 에이전트를 종료한 뒤 다시 시도하세요. (${error instanceof Error ? error.message : String(error)})`);
   }
   const rollback = async (): Promise<void> => {
-    await rm(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
-    if (movedOld) await rename(backup, target).catch(() => {});
+    await restorePrevious();
   };
   try {
     const installedVersion = runPackageVersion(target);
@@ -405,7 +452,7 @@ async function deployPreparedDirectory(preparedRoot: string, installDir: string,
     throw new Error(`새 버전을 확인하지 못해 이전 버전으로 되돌렸습니다. (${error instanceof Error ? error.message : String(error)})`);
   }
   const commit = async (): Promise<void> => {
-    if (!existsSync(backup)) return;
+    if (!movedOld || !existsSync(backup)) return;
     if (process.platform === 'win32' && (startedInsideTarget || runningInside(backup))) scheduleWindowsDelayedDelete(backup);
     else await rm(backup, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
   };

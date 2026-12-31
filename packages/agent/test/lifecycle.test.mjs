@@ -2,7 +2,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import path from 'node:path';
@@ -66,6 +66,68 @@ function fixtureDir(version, extra = '') {
   if (!windows) chmodSync(path.join(dir, launcherName), 0o755);
   copyFileSync(path.join(repoRoot, 'scripts', 'restore-windows-agent-links.mjs'), path.join(dir, 'restore-windows-agent-links.mjs'));
   return dir;
+}
+
+// 실제 패키지처럼 node_modules 의존성을 정션으로 연결한 포터블 폴더.
+// dist/cli.js는 그 의존성을 불러와야만 --version 을 출력하므로, 설치 폴더 이름이
+// 바뀐 뒤 링크가 끊기면 설치 검증이 실제로 실패한다.
+function linkedFixtureDir(version, extra = '') {
+  const dir = fixtureDir(version, extra);
+  const dependency = path.join(dir, 'node_modules', '.pnpm', 'brc-fixture-dep@1.0.0', 'node_modules', 'brc-fixture-dep');
+  mkdirSync(dependency, { recursive: true });
+  writeFileSync(path.join(dependency, 'package.json'), JSON.stringify({ name: 'brc-fixture-dep', version: '1.0.0', type: 'module', main: 'index.js' }));
+  writeFileSync(path.join(dependency, 'index.js'), `export const marker = ${JSON.stringify(`junction-dep-${version}`)};\n`);
+  const alias = path.join(dir, 'node_modules', 'brc-fixture-dep');
+  if (windows) symlinkSync(dependency, alias, 'junction');
+  else symlinkSync(path.relative(path.dirname(alias), dependency), alias, 'dir');
+  writeFileSync(path.join(dir, 'dist', 'cli.js'),
+    `import { marker } from 'brc-fixture-dep';\n` +
+    `const version = ${JSON.stringify(version)};\n` +
+    `const extra = ${JSON.stringify(extra)};\n` +
+    `if (process.argv.includes('--version')) {\n` +
+    `  if (marker !== ${JSON.stringify(`junction-dep-${version}`)}) { console.error('unexpected dependency ' + marker); process.exit(1); }\n` +
+    `  if (extra === 'fail-after-rename' && !/\\.brc-agent\\.new-|brc-agent-extract-/.test(import.meta.url)) { console.error('simulated installed verification failure'); process.exit(1); }\n` +
+    `  console.log('brc-agent ' + version + ' (core ' + version + ')'); process.exit(0);\n` +
+    `}\n` +
+    `if (process.argv.includes('--install-service')) { console.log('installed-service'); process.exit(0); }\n` +
+    `console.log('fake-cli ' + version + ' ' + marker + ' ' + process.argv.slice(2).join(' '));\n`);
+  return dir;
+}
+
+function collectLinks(root) {
+  const links = [];
+  const pending = [root];
+  while (pending.length) {
+    const dir = pending.pop();
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const current = path.join(dir, entry.name);
+      const info = lstatSync(current);
+      if (info.isSymbolicLink()) links.push(current);
+      else if (info.isDirectory()) pending.push(current);
+    }
+  }
+  return links;
+}
+
+// 설치 폴더 안의 모든 정션이 (사라진) 스테이징 폴더가 아니라 설치 폴더 안을 가리키고,
+// 설치 복사본이 스스로 실행되는지 확인한다. 스테이징·백업 폴더도 남아 있으면 안 된다.
+function assertInstalledLinksWork(installDir, expectedVersion) {
+  const rootReal = realpathSync(installDir);
+  const links = collectLinks(installDir);
+  assert.ok(links.length >= 1, 'fixture must contain a directory junction');
+  for (const link of links) {
+    const target = readlinkSync(link);
+    assert.ok(!target.toLowerCase().includes('.brc-agent.new-'), `junction still points at the staging folder: ${link} -> ${target}`);
+    const resolved = realpathSync(link);
+    const rel = path.relative(rootReal, resolved);
+    assert.ok(rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel), `junction escapes the install folder: ${link} -> ${resolved}`);
+    assert.ok(statSync(link).isDirectory());
+  }
+  const leftovers = readdirSync(path.dirname(installDir)).filter((name) => name.startsWith('.brc-agent.new-') || name === '.brc-agent.backup');
+  assert.deepEqual(leftovers, [], 'staging/backup folders must be removed');
+  const run = spawnSync(path.join(installDir, 'runtime', runtimeName), [path.join(installDir, 'dist', 'cli.js'), '--version'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.ok(run.stdout.startsWith(`brc-agent ${expectedVersion}`), `installed copy ran with unexpected version: ${run.stdout}`);
 }
 
 function buildArchive(dir, archivePath) {
@@ -396,6 +458,38 @@ test('컴파일된 CLI의 --install/--status/--update/--uninstall이 로컬 아�
   assert.equal(removed.status, 0, removed.stdout + removed.stderr);
   assert.equal(existsSync(env.install), false);
   assert.equal(existsSync(path.join(env.home, 'device.json')), true, 'default uninstall keeps ~/.brc settings');
+});
+
+test('Windows 정션 패키지 설치·업데이트·롤백 뒤에도 모든 링크가 설치 폴더 안을 가리킨다', { skip: !windows, timeout: 150000 }, async () => {
+  const env = useEnv('junction-lifecycle');
+  seedCredentials(env.home);
+  const v1 = buildArchive(linkedFixtureDir('9.1.0', 'one'), path.join(scratch, 'brc-agent-test-junction-v1.tar.gz'));
+  const v2 = buildArchive(linkedFixtureDir('9.2.0', 'two'), path.join(scratch, 'brc-agent-test-junction-v2.tar.gz'));
+  const broken = buildArchive(linkedFixtureDir('9.3.0', 'fail-after-rename'), path.join(scratch, 'brc-agent-test-junction-broken.tar.gz'));
+
+  const installed = await installAgent({ archive: v1, installDir: env.install, nonInteractive: true, service: false });
+  assert.equal(installed.version, '9.1.0');
+  assertInstalledLinksWork(env.install, '9.1.0');
+
+  const updated = await updateAgent({ fromArchive: v2, installDir: env.install });
+  assert.equal(updated.changed, true);
+  assert.equal(updated.toVersion, '9.2.0');
+  assert.equal(JSON.parse(readFileSync(path.join(env.install, 'brc-package.json'), 'utf8')).version, '9.2.0');
+  assertInstalledLinksWork(env.install, '9.2.0');
+
+  // 설치 후 검증이 실패하면 이전 버전(9.2.0)의 링크가 살아 있는 상태로 되돌아가야 한다.
+  await assert.rejects(updateAgent({ fromArchive: broken, installDir: env.install }), /이전 버전으로 되돌렸습니다/);
+  assert.equal(JSON.parse(readFileSync(path.join(env.install, 'brc-package.json'), 'utf8')).version, '9.2.0');
+  assertInstalledLinksWork(env.install, '9.2.0');
+});
+
+test('Windows 정션 패키지의 첫 설치가 검증에 실패하면 설치 폴더와 스테이징을 남기지 않는다', { skip: !windows, timeout: 90000 }, async () => {
+  const env = useEnv('junction-fresh-rollback');
+  seedCredentials(env.home);
+  const broken = buildArchive(linkedFixtureDir('9.4.0', 'fail-after-rename'), path.join(scratch, 'brc-agent-test-junction-broken-fresh.tar.gz'));
+  await assert.rejects(installAgent({ archive: broken, installDir: env.install, nonInteractive: true, service: false }), /이전 버전으로 되돌렸습니다/);
+  assert.equal(existsSync(env.install), false);
+  assert.deepEqual(readdirSync(path.dirname(env.install)).filter((name) => name.startsWith('.brc-agent.new-') || name === '.brc-agent.backup'), []);
 });
 
 test('install.ps1 / install.sh는 원본 프로젝트·npm 전역 설치를 가리키지 않고 포터블 릴리스 단일 진입점이며 문법이 올바르다', async () => {
