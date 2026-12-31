@@ -3,7 +3,7 @@
 //! The overlay uploads [`Frame`] buffers (32-bit **premultiplied** RGBA, top-down) with
 //! `UpdateLayeredWindow(ULW_ALPHA)`, so the cursor has real per-pixel alpha instead of a GDI
 //! color key: rounded modern arrow, crisp white border, vertical teal gradient, soft Gaussian
-//! drop shadow, a subtle radial glow halo around the tip and a silky expanding click ripple.
+//! drop shadow while idle, plus a silky expanding click ripple ring (and nothing else) on click.
 //!
 //! Every pixel is filtered with a 4×4 supersample grid (16 sub-samples) and analytic SDF
 //! coverage for shape edges. The module is OS-independent: it is unit-tested on every platform
@@ -64,18 +64,6 @@ const SHADOW_OFFSET: (f32, f32) = (1.6, 2.4);
 const SHADOW_SIGMA: f32 = 2.6;
 /// Peak opacity of the blurred shadow.
 const SHADOW_ALPHA: f32 = 0.42;
-
-// --- idle glow halo ------------------------------------------------------------------
-
-const HALO_RADIUS: f32 = 15.0;
-const HALO_WIDTH: f32 = 2.8;
-const HALO_PEAK: f32 = 0.23;
-const HALO_FILL: f32 = 0.04;
-/// Glow ring opacity ceiling.
-const HALO_MAX: f32 = 0.28;
-/// The halo is exactly zero beyond this radius (logical px).
-const HALO_OUTER: f32 = 22.0;
-const HALO_RGB: (u8, u8, u8) = (0x2B, 0xB8, 0xAD);
 
 // --- click ripple --------------------------------------------------------------------
 
@@ -178,16 +166,6 @@ pub fn ripple_radius(t: f32) -> f32 {
 /// Ripple ring opacity at `t`: starts at [`RIPPLE_ALPHA`] and fades smoothly to 0.
 pub fn ripple_alpha(t: f32) -> f32 {
     RIPPLE_ALPHA * (1.0 - ease_out_cubic(t))
-}
-
-/// Soft radial glow halo opacity at logical distance `r` from the hotspot.
-pub fn halo_alpha(r: f32) -> f32 {
-    if r < 0.0 || r >= HALO_OUTER {
-        return 0.0;
-    }
-    let ring = (-((r - HALO_RADIUS) / HALO_WIDTH).powi(2)).exp() * HALO_PEAK;
-    let fill = (1.0 - (r / HALO_RADIUS).min(1.0)).powi(2) * HALO_FILL;
-    (ring + fill).min(HALO_MAX)
 }
 
 /// Soft-edged radial coverage of the ripple ring at logical distance `r`.
@@ -435,8 +413,9 @@ impl ArrowGeometry {
 // Rasterizer
 // ---------------------------------------------------------------------------
 
-/// Pre-rendered cursor rasterizer for one DPI scale. The idle cursor (shadow + halo + arrow) is
-/// rendered once; animating frames only re-composite the ripple ring over that cached base.
+/// Pre-rendered cursor rasterizer for one DPI scale. The idle cursor (soft shadow + rounded
+/// arrow, no halo) is rendered once; animating frames only re-composite the ripple ring over
+/// that cached base.
 pub struct CursorRasterizer {
     scale: f32,
     width: u32,
@@ -633,7 +612,6 @@ fn render_base(
     let mut pixels = vec![0u8; w * h * 4];
     let step = 1.0 / SUPERSAMPLE as f32;
     let inv_samples = 1.0 / (SUPERSAMPLE * SUPERSAMPLE) as f32;
-    let halo = [HALO_RGB.0 as f32 / 255.0, HALO_RGB.1 as f32 / 255.0, HALO_RGB.2 as f32 / 255.0];
     let teal_top = [TEAL_TOP_RGB.0 as f32 / 255.0, TEAL_TOP_RGB.1 as f32 / 255.0, TEAL_TOP_RGB.2 as f32 / 255.0];
     let teal_bottom = [
         TEAL_BOTTOM_RGB.0 as f32 / 255.0,
@@ -660,13 +638,8 @@ fn render_base(
                     let mut b = 0.0f32;
                     let mut a = shadow;
 
-                    // Layer 1: subtle radial glow halo centered on the tip/hotspot.
-                    let ha = halo_alpha((lx * lx + ly * ly).sqrt());
-                    if ha > 0.0005 {
-                        over(&mut r, &mut g, &mut b, &mut a, halo[0] * ha, halo[1] * ha, halo[2] * ha, ha);
-                    }
-
-                    // Layer 2 + 3: rounded arrow - white border silhouette, then teal gradient fill.
+                    // Layer 1 + 2: rounded arrow - white border silhouette, then teal gradient
+                    // fill. Idle state draws only the arrow + its drop shadow (no constant halo).
                     let sd_outer = geometry.outer_sd(lx, ly) * scale;
                     let cov_outer = (0.5 - sd_outer).clamp(0.0, 1.0);
                     if cov_outer > 0.0 {
@@ -959,7 +932,7 @@ mod tests {
             assert!(body[1] > body[0] + 40 && body[1] > body[2], "scale {scale}: body must be teal, got {body:?}");
 
             // The arrow's extent scales with the DPI factor (bounding box of the >58% opaque
-            // arrow pixels - halo peaks at ~28% and the shadow below 42%, so they stay out).
+            // arrow pixels - the soft shadow peaks below 42%, so it stays out).
             let mut min_x = i32::MAX;
             let mut max_x = i32::MIN;
             let mut min_y = i32::MAX;
@@ -991,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn arrow_has_vertical_teal_gradient_and_halo() {
+    fn arrow_has_vertical_teal_gradient_and_no_idle_halo() {
         let rast = CursorRasterizer::new(1.5);
         let frame = rast.base_frame();
         let top = pixel_at_logical(frame, 1.5, 3.2, 5.0);
@@ -999,15 +972,20 @@ mod tests {
         assert!(top[3] >= 240 && bottom[3] >= 240, "gradient samples must be inside the teal fill");
         assert!(top[1] > bottom[1] + 15, "teal must get darker down the arrow: {top:?} vs {bottom:?}");
         assert!(top[1] > top[2], "teal channels");
-        // Halo peak at r = 15 is a subtle glow, never a hard opaque ring.
-        let peak = halo_alpha(HALO_RADIUS);
-        assert!(peak > 0.15 && peak <= HALO_MAX);
-        assert_eq!(halo_alpha(HALO_OUTER), 0.0);
-        assert!(halo_alpha(HALO_RADIUS) > halo_alpha(HALO_RADIUS + 4.0));
-        assert!(halo_alpha(HALO_RADIUS) > halo_alpha(HALO_RADIUS - 5.0));
-        // On the dark background the halo is visible around the tip (semi-transparent pixels).
-        let halo_px = pixel_at_logical(frame, 1.5, -15.0, 0.0);
-        assert!(halo_px[3] > 20 && halo_px[3] < 180, "halo pixel should be translucent, got {halo_px:?}");
+
+        // Idle cursor: ONLY the arrow + its soft shadow. No constant circular halo ring around
+        // the tip: pixels at 12-24 logical px left/up/right of the hotspot stay fully transparent.
+        for (lx, ly) in [(-15.0f32, 0.0f32), (0.0, -15.0), (15.0, -6.0), (-11.0, -10.0), (-18.0, 4.0)] {
+            let px = pixel_at_logical(frame, 1.5, lx, ly);
+            assert_eq!(px[3], 0, "idle cursor must have no halo at ({lx},{ly}), got {px:?}");
+        }
+        // A click brings the thin ripple ring through that same area.
+        let click = rast.frame(Some(0.25));
+        let r = ripple_radius(0.25);
+        let ring_px = pixel_at_logical(&click, 1.5, -r, 0.0);
+        assert!(ring_px[3] > 30, "click ripple ring should appear left of the tip, got {ring_px:?}");
+        let idle_same = pixel_at_logical(frame, 1.5, -r, 0.0);
+        assert_eq!(idle_same[3], 0, "no ring at that radius while idle");
     }
 
     #[test]

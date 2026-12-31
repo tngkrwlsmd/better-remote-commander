@@ -4,10 +4,10 @@
 //! with `showCursor` on) the helper shows two layered helper windows:
 //!
 //!   * a **persistent AI cursor**: a sleek rounded arrow (teal gradient `#22a59b` → `#16746d`,
-//!     crisp white border, soft Gaussian drop shadow, subtle radial glow halo around the tip)
-//!     that follows every injected `move` / `click` / `drag` / `scroll` coordinate (glide steps
-//!     included) and stays visible between actions; a click plays a cubic ease-out expanding
-//!     ripple ring (~280 ms). It is click-through (`WS_EX_TRANSPARENT`), never activates
+//!     crisp white border, soft Gaussian drop shadow — nothing else while idle) that follows
+//!     every injected `move` / `click` / `drag` / `scroll` coordinate (glide steps included)
+//!     and stays visible between actions; a click plays a cubic ease-out expanding ripple ring
+//!     (~280 ms). It is click-through (`WS_EX_TRANSPARENT`), never activates
 //!     (`WS_EX_NOACTIVATE`) and never takes focus. The cursor window is a 32-bit premultiplied-
 //!     alpha layered window (`UpdateLayeredWindow` + `ULW_ALPHA`), rasterized by the pure-Rust
 //!     4× supersampled software renderer in `cursor_raster.rs` (no GDI color key, no jagged

@@ -82,10 +82,10 @@ status (including `paused` / `resumeSeq` / `overlay`) and `overlay`.
   `gui_run`) or an action batch runs with `showCursor`, one overlay thread (`brc-overlay`) shows two
   layered windows:
   - the **AI cursor** — a sleek rounded arrow (teal gradient `#22a59b` → `#16746d`, brand teal
-    `#1c8a82` between, crisp 1.5 px white border, soft Gaussian drop shadow, subtle radial glow
-    halo around the tip) that follows every injected `move` / `click` / `drag` / `scroll`
-    coordinate (glide steps included), stays visible between actions and plays a ~280 ms cubic
-    ease-out expanding ripple ring (alpha 0.65 → 0) on click. It is a 32-bit **premultiplied
+    `#1c8a82` between, crisp 1.5 px white border, soft Gaussian drop shadow — no halo while idle)
+    that follows every injected `move` / `click` / `drag` / `scroll` coordinate (glide steps
+    included), stays visible between actions and plays a ~280 ms cubic ease-out expanding thin
+    ripple ring (alpha 0.65 → 0) on click. It is a 32-bit **premultiplied
     alpha** layered window (`UpdateLayeredWindow` + `ULW_ALPHA` + `BLENDFUNCTION AC_SRC_ALPHA`
     from a top-down 32bpp DIBSection) instead of a GDI color key, so every edge is anti-aliased
     with a 4× supersampled pure-Rust software rasterizer (`src/cursor_raster.rs`, no extra crates,
