@@ -129,6 +129,7 @@ function main() {
   const buffer = readFileSync(arg);
   const imports = parsePeImports(buffer);
   const forbidden = findForbiddenImports(imports);
+  console.log(`PE file: ${arg} (${buffer.length} bytes)`);
   console.log(`PE imports (${imports.length}): ${imports.join(', ') || '(none)'}`);
   if (forbidden.length) {
     console.error(`FORBIDDEN dynamic CRT imports found: ${forbidden.join(', ')}`);
