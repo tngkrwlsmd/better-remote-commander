@@ -6,17 +6,23 @@ type Key=ReturnType<SqliteStore['managedApiKeys']>[number];
 type Grant=ReturnType<SqliteStore['oauthGrants']>[number];
 const badge=(state:string,active=false)=>'<span class="pill '+(active?'ok':'muted')+'">'+esc(state)+'</span>';
 const hidden=(n:string,v:string)=>'<input type="hidden" name="'+esc(n)+'" value="'+esc(v)+'">';
-const action=(url:string,fields:string,label:string)=>'<form method="post" data-confirm="이 인증 정보를 철회하시겠습니까?" action="'+url+'">'+fields+'<button class="secondary danger" type="submit">'+esc(label)+'</button></form>';
+const action=(url:string,fields:string,label:string,confirm='이 인증 정보를 철회하시겠습니까?')=>'<form method="post" data-confirm="'+esc(confirm)+'" action="'+url+'">'+fields+'<button class="secondary danger" type="submit">'+esc(label)+'</button></form>';
+const GRANT_DELETE_CONFIRM='해제된 OAuth 연결 기록을 삭제하시겠습니까?';
+const GRANT_DELETE_ALL_CONFIRM='해제된 OAuth 연결 기록을 모두 삭제하시겠습니까?';
 const service=(resource:string)=>{try{return new URL(resource).pathname==='/arc/mcp'?'ARC':new URL(resource).pathname==='/mcp'?'BRC':'기타';}catch{return '기타';}};
 export function grantSection(rows:Grant[],admin=false,publicUrl?:string,access?:ConnectionAccessOptions):string {
  const headers=['클라이언트',...(admin?['사용자']:[]),'서비스','상태','최초 연결','최근 인증·갱신','최근 사용','액세스 만료','권한',...(access?['접근 권한']:[]),'관리'];
- return '<section class="section credential-table"><h2>사용자별 OAuth 연결</h2><p class="muted">활성은 유효한 접근 또는 갱신 권한이 있다는 뜻입니다. 실시간 접속 상태가 아닙니다. 일시는 한국 표준시(KST)입니다. 최초 연결 시각과 최근 인증 시각이 확인되지 않는 기존 연결은 기록 없음으로 표시합니다.</p>'+table(headers,rows.map(g=>{
+ const deletePath=admin?'/auth/clients/grants/delete':'/auth/connections/delete';
+ const disconnectPath=admin?'/auth/clients/disconnect':'/auth/connections/disconnect';
+ const clearHistory=rows.some(g=>g.revoked&&!g.disabled)?'<div class="section-head"><form method="post" data-confirm="'+GRANT_DELETE_ALL_CONFIRM+'" action="'+deletePath+'">'+hidden('all','yes')+'<button class="secondary danger" type="submit">해제 기록 전체 삭제</button></form></div>':'';
+ return '<section class="section credential-table"><h2>사용자별 OAuth 연결</h2><p class="muted">활성은 유효한 접근 또는 갱신 권한이 있다는 뜻입니다. 실시간 접속 상태가 아닙니다. 일시는 한국 표준시(KST)입니다. 최초 연결 시각과 최근 인증 시각이 확인되지 않는 기존 연결은 기록 없음으로 표시합니다.</p>'+clearHistory+table(headers,rows.map(g=>{
    let name=g.client_id;try{name=JSON.parse(g.metadata).client_name||name;}catch{}
    const supported=!publicUrl||['/mcp','/arc/mcp'].some(path=>new URL(path,publicUrl).toString()===g.resource);
    const state=g.disabled?'비활성화':g.revoked?'연결 해제':!supported?'이전 연결 주소':g.active?'활성':g.expired?'만료':'유효 권한 없음';
    const fields=hidden('client_id',g.client_id)+hidden('resource',g.resource)+(admin?hidden('user_id',g.user_id):'');
    const accessCell=access?'<td>'+connectionAccessCell(access.action,access.csrf,access.views.get(connectionAccessKey(g.client_id,g.resource)))+'</td>':'';
-   return '<tr><td>'+esc(name)+'<br><small class="muted">'+esc(g.client_id)+'</small></td>'+(admin?'<td>'+esc(g.username)+'</td>':'')+'<td title="'+esc(g.resource)+'">'+service(g.resource)+'</td><td>'+badge(state,state==='활성')+'</td><td>'+esc(when(g.first_connected))+'</td><td>'+esc(when(g.last_authenticated))+'</td><td>'+esc(when(g.last_used))+'</td><td>'+esc(when(g.access_expires))+'</td><td>'+esc(g.scopes||'—')+'</td>'+accessCell+'<td>'+(!g.revoked&&!g.disabled?action(admin?'/auth/clients/disconnect':'/auth/connections/disconnect',fields,'연결 해제'):'—')+'</td></tr>';
+   const manage=g.revoked&&!g.disabled?action(deletePath,fields,'기록 삭제',GRANT_DELETE_CONFIRM):!g.revoked&&!g.disabled?action(disconnectPath,fields,'연결 해제'):'—';
+   return '<tr><td>'+esc(name)+'<br><small class="muted">'+esc(g.client_id)+'</small></td>'+(admin?'<td>'+esc(g.username)+'</td>':'')+'<td title="'+esc(g.resource)+'">'+service(g.resource)+'</td><td>'+badge(state,state==='활성')+'</td><td>'+esc(when(g.first_connected))+'</td><td>'+esc(when(g.last_authenticated))+'</td><td>'+esc(when(g.last_used))+'</td><td>'+esc(when(g.access_expires))+'</td><td>'+esc(g.scopes||'—')+'</td>'+accessCell+'<td>'+manage+'</td></tr>';
  }))+'</section>';
 }
 export function connectionsPage(rows:Grant[],publicUrl?:string,access?:ConnectionAccessOptions):string {

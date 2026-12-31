@@ -588,6 +588,29 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   });
   app.post('/auth/connections/disconnect',requireLogin,requireCsrf,limit('oauth_disconnect',20,100),disconnect(false));
   app.post('/auth/clients/disconnect',requireLogin,requireCsrf,limit('oauth_admin_disconnect',20,100),disconnect(true));
+  // History cleanup for revoked OAuth grants. Mirrors the API key history deletion:
+  // only rows whose state is "연결 해제" (revoked and not a disabled client) can ever be removed;
+  // active grants, client registrations, tokens and access policies are left untouched.
+  const deleteGrants=(adminMode:boolean)=>(req:Request,res:Response)=>{
+    if(crossSite(req)||req.get('sec-fetch-site')==='same-site')return res.sendStatus(403);
+    const back=adminMode?'/auth/clients':'/auth/connections',actor=currentUser(req)!;
+    const body=(req.body??{}) as Record<string,unknown>;
+    if(body.all==='yes'){
+      if(['client_id','resource','user_id'].some(k=>body[k]!==undefined))return res.sendStatus(400);
+      const n=store.deleteRevokedOAuthGrants(adminMode?undefined:actor);
+      if(!n)return res.sendStatus(404);
+    }else{
+      if(body.all!==undefined||(!adminMode&&body.user_id!==undefined))return res.sendStatus(400);
+      const owner=adminMode?(typeof body.user_id==='string'?body.user_id:''):actor;
+      const clientId=typeof body.client_id==='string'?body.client_id:'',resource=typeof body.resource==='string'?body.resource:'';
+      if(!owner||!clientId||!resource||clientId.length>256||resource.length>2048)return res.sendStatus(400);
+      if(!store.deleteRevokedOAuthGrant(owner,clientId,resource))return res.sendStatus(404);
+    }
+    event('oauth_grant_record_deleted',req.ip??'',true,actor);
+    return res.redirect(303,back);
+  };
+  app.post('/auth/connections/delete',requireLogin,requireCsrf,limit('oauth_grant_delete',20,100),deleteGrants(false));
+  app.post('/auth/clients/grants/delete',requireLogin,requireCsrf,limit('oauth_grant_admin_delete',20,100),deleteGrants(true));
   app.post('/auth/clients/status',requireLogin,requireCsrf,limit('oauth_client_status',20,100),(req,res)=>{
     const clientId=String(req.body.client_id??''),status=String(req.body.status??'');
     if(!store.getClient(clientId)||!['disable','enable'].includes(status))return res.sendStatus(400);

@@ -165,6 +165,22 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
   record('oauth_connection_revoked',req,true,userId);
   return res.redirect(303,CONNECTIONS);
  });
+ // Only the user's own revoked ARC grant records can be deleted; active grants and disabled clients stay.
+ app.post(CONNECTIONS+'/delete',requireLogin,requireCsrf,limit(20,100),(req,res)=>{
+  if(crossSite(req))return res.sendStatus(403);
+  const userId=currentUser(req)!;
+  const body=(req.body??{}) as Record<string,unknown>;
+  if(body.all==='yes'){
+   if(['client_id','resource','user_id'].some(k=>body[k]!==undefined))return res.sendStatus(400);
+   if(!store.deleteRevokedOAuthGrants(userId,arcResource))return res.sendStatus(404);
+  }else{
+   const clientId=typeof body.client_id==='string'?body.client_id:'',resource=typeof body.resource==='string'?body.resource:'';
+   if(body.all!==undefined||body.user_id!==undefined||!clientId||clientId.length>256||resource!==arcResource)return res.sendStatus(400);
+   if(!store.deleteRevokedOAuthGrant(userId,clientId,resource))return res.sendStatus(404);
+  }
+  record('oauth_grant_record_deleted',req,true,userId);
+  return res.redirect(303,CONNECTIONS);
+ });
 
  /* ---------- ARC API keys ---------- */
  const renderKeys=(req:Request,res:Response,created?:{name:string;raw:string})=>res.set('Cache-Control','no-store').type('html').send(arcApiKeysPage(store.managedApiKeys(currentUser(req)!),publicOrigin,sessions.csrfToken(req),created));
@@ -413,6 +429,20 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
   if(!userId||!clientId||resource!==arcResource||!store.oauthGrants(userId).some(g=>g.client_id===clientId&&g.resource===resource))return res.sendStatus(404);
   store.revokeOAuthGrant(userId,clientId,resource);
   record('oauth_connection_revoked',req,true,adminId());
+  return res.redirect(303,ADMIN_CLIENTS);
+ });
+ app.post(ADMIN_CLIENTS+'/grants/delete',requireLogin,operatorOnly,requireCsrf,limit(20,100),(req,res)=>{
+  if(crossSite(req))return res.sendStatus(403);
+  const body=(req.body??{}) as Record<string,unknown>;
+  if(body.all==='yes'){
+   if(['user_id','client_id','resource'].some(k=>body[k]!==undefined))return res.sendStatus(400);
+   if(!store.deleteRevokedOAuthGrants(undefined,arcResource))return res.sendStatus(404);
+  }else{
+   const userId=typeof body.user_id==='string'?body.user_id:'',clientId=typeof body.client_id==='string'?body.client_id:'',resource=typeof body.resource==='string'?body.resource:'';
+   if(body.all!==undefined||!userId||!clientId||clientId.length>256||resource!==arcResource)return res.sendStatus(400);
+   if(!store.deleteRevokedOAuthGrant(userId,clientId,resource))return res.sendStatus(404);
+  }
+  record('oauth_grant_record_deleted',req,true,adminId());
   return res.redirect(303,ADMIN_CLIENTS);
  });
 

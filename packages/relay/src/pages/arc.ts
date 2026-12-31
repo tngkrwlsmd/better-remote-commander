@@ -179,14 +179,19 @@ export function arcConnectionsPage(rows: GrantRow[], publicOrigin: string, csrf:
     try { name = JSON.parse(g.metadata).client_name || name; } catch { /* keep client id */ }
     const state = g.disabled ? '비활성화' : g.revoked ? '연결 해제' : g.active ? '활성' : g.expired ? '만료' : '유효 권한 없음';
     const fields = hidden('csrf', csrf) + hidden('client_id', g.client_id) + hidden('resource', g.resource);
-    const manage = !g.revoked && !g.disabled
-      ? '<form method="post" action="/arc/auth/connections/disconnect" data-confirm="이 인증 정보를 철회하시겠습니까?">' + fields + '<button class="secondary danger" type="submit">연결 해제</button></form>'
-      : '—';
+    const manage = g.revoked && !g.disabled
+      ? '<form method="post" action="/arc/auth/connections/delete" data-confirm="해제된 OAuth 연결 기록을 삭제하시겠습니까?">' + fields + '<button class="secondary danger" type="submit">기록 삭제</button></form>'
+      : !g.revoked && !g.disabled
+        ? '<form method="post" action="/arc/auth/connections/disconnect" data-confirm="이 인증 정보를 철회하시겠습니까?">' + fields + '<button class="secondary danger" type="submit">연결 해제</button></form>'
+        : '—';
     const accessCell = access ? '<td>' + connectionAccessCell(access.action, access.csrf, access.views.get(connectionAccessKey(g.client_id, g.resource))) + '</td>' : '';
     return '<tr><td>' + esc(name) + '<br><small class="muted">' + esc(g.client_id) + '</small></td><td>' + badge(state, state === '활성') + '</td><td>' + esc(formatKst(g.first_connected)) + '</td><td>' + esc(formatKst(g.last_authenticated)) + '</td><td>' + esc(formatKst(g.last_used)) + '</td><td>' + esc(formatKst(g.access_expires)) + '</td><td>' + esc(g.scopes || '—') + '</td>' + accessCell + '<td>' + manage + '</td></tr>';
   });
+  const clearHistory = list.some((g) => g.revoked && !g.disabled)
+    ? '<div class="section-head"><form method="post" action="/arc/auth/connections/delete" data-confirm="해제된 OAuth 연결 기록을 모두 삭제하시겠습니까?">' + hidden('csrf', csrf) + hidden('all', 'yes') + '<button class="secondary danger" type="submit">해제 기록 전체 삭제</button></form></div>'
+    : '';
   return arcLayout('OAuth 연결 관리', '<div class="section-head"><div><h1>OAuth 연결 관리</h1><p>사용자별 OAuth 연결 상태입니다. 활성은 유효한 접근 또는 갱신 권한이 있다는 뜻이며 실시간 접속 상태가 아닙니다. 일시는 한국 표준시(KST)입니다.</p></div></div>' + connectionAccessNotice(access?.notice) +
-    arcTable(headers, tableRows), 'wide');
+    '<section class="section credential-table">' + clearHistory + arcTable(headers, tableRows) + '</section>', 'wide');
 }
 
 const passwordField = (id: string) => '<label for="' + id + '">현재 비밀번호</label><input id="' + id + '" name="password" type="password" autocomplete="current-password" required>';
@@ -314,14 +319,18 @@ export function arcAdminClientsPage(clients: ArcAdminClientView[], grants: ArcAd
   const grantRows = grants.map((g) => {
     let name = g.client_id; try { name = JSON.parse(g.metadata).client_name || name; } catch { /* keep id */ }
     const state = g.disabled ? '비활성화' : g.revoked ? '연결 해제' : g.active ? '활성' : g.expired ? '만료' : '유효 권한 없음';
-    const manage = !g.revoked && !g.disabled
-      ? '<form method="post" action="/arc/admin/clients/disconnect" data-confirm="이 인증 정보를 철회하시겠습니까?">' + hidden('csrf', csrf) + hidden('user_id', g.user_id) + hidden('client_id', g.client_id) + hidden('resource', g.resource) + '<button class="secondary danger" type="submit">연결 해제</button></form>'
-      : '—';
+    const fields = hidden('csrf', csrf) + hidden('user_id', g.user_id) + hidden('client_id', g.client_id) + hidden('resource', g.resource);
+    const manage = g.revoked && !g.disabled
+      ? '<form method="post" action="/arc/admin/clients/grants/delete" data-confirm="해제된 OAuth 연결 기록을 삭제하시겠습니까?">' + fields + '<button class="secondary danger" type="submit">기록 삭제</button></form>'
+      : !g.revoked && !g.disabled
+        ? '<form method="post" action="/arc/admin/clients/disconnect" data-confirm="이 인증 정보를 철회하시겠습니까?">' + fields + '<button class="secondary danger" type="submit">연결 해제</button></form>'
+        : '—';
     return '<tr><td>' + esc(name) + '<br><small class="muted">' + esc(g.client_id) + '</small></td><td>' + esc(g.username) + '</td><td>' + badge(state, state === '활성') + '</td><td>' + esc(formatKst(g.first_connected)) + '</td><td>' + esc(formatKst(g.last_authenticated)) + '</td><td>' + esc(formatKst(g.last_used)) + '</td><td>' + esc(formatKst(g.access_expires)) + '</td><td>' + esc(g.scopes || '—') + '</td><td>' + manage + '</td></tr>';
   });
   return arcLayout('OAuth 클라이언트 관리', '<div class="section-head"><div><h1>OAuth 클라이언트 관리</h1><p>ARC 클라이언트 등록 상태와 사용자별 연결을 구분하여 관리합니다. 비활성화하면 해당 클라이언트의 모든 사용자 연결이 철회됩니다.</p></div></div>' +
     note + review + '<section class="section"><h2>등록된 클라이언트</h2>' + cards + '</section>' +
     '<section class="section credential-table"><h2>사용자별 OAuth 연결</h2><p class="muted">활성은 유효한 접근 또는 갱신 권한이 있다는 뜻이며 실시간 접속 상태가 아닙니다. 일시는 한국 표준시(KST)입니다.</p>' +
+    (grants.some((g) => g.revoked && !g.disabled) ? '<div class="section-head"><form method="post" action="/arc/admin/clients/grants/delete" data-confirm="해제된 OAuth 연결 기록을 모두 삭제하시겠습니까?">' + hidden('csrf', csrf) + hidden('all', 'yes') + '<button class="secondary danger" type="submit">해제 기록 전체 삭제</button></form></div>' : '') +
     arcTable(['클라이언트', '사용자', '상태', '최초 연결', '최근 인증·갱신', '최근 사용', '액세스 만료', '권한', '관리'], grantRows) + '</section>', 'wide');
 }
 

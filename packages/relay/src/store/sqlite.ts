@@ -556,6 +556,19 @@ export class SqliteStore {
       this.db.exec('COMMIT');
     } catch(e){this.db.exec('ROLLBACK');throw e;}
   }
+  /** Histories of 연결 해제 grants may be cleared; active grants and grants of disabled clients are never touched. */
+  deleteRevokedOAuthGrant(userId:string,clientId:string,resource:string):number {
+    const r=this.db.prepare('DELETE FROM oauth_grants WHERE user_id=? AND client_id=? AND resource=? AND revoked=1 AND NOT EXISTS(SELECT 1 FROM oauth_disabled_clients d WHERE d.client_id=oauth_grants.client_id)').run(userId,clientId,resource);
+    return Number(r.changes);
+  }
+  deleteRevokedOAuthGrants(userId?:string,resource?:string):number {
+    const where=['revoked=1','NOT EXISTS(SELECT 1 FROM oauth_disabled_clients d WHERE d.client_id=oauth_grants.client_id)'];
+    const args:string[]=[];
+    if(userId!==undefined){where.push('user_id=?');args.push(userId);}
+    if(resource!==undefined){where.push('resource=?');args.push(resource);}
+    const r=this.db.prepare('DELETE FROM oauth_grants WHERE '+where.join(' AND ')).run(...args);
+    return Number(r.changes);
+  }
   oauthGrants(userId?:string){
     const sql="SELECT g.*,u.username,c.metadata,EXISTS(SELECT 1 FROM oauth_disabled_clients d WHERE d.client_id=g.client_id) AS disabled,EXISTS(SELECT 1 FROM tokens t WHERE t.user_id=g.user_id AND t.client_id=g.client_id AND t.resource=g.resource AND t.revoked=0 AND t.kind IN ('access','refresh') AND (' '||t.scopes||' ') LIKE '% mcp:tools %' AND t.expires_at>?) AS active,EXISTS(SELECT 1 FROM tokens t WHERE t.user_id=g.user_id AND t.client_id=g.client_id AND t.resource=g.resource AND t.revoked=0 AND t.expires_at<=?) AS expired,(SELECT MAX(t.expires_at) FROM tokens t WHERE t.user_id=g.user_id AND t.client_id=g.client_id AND t.resource=g.resource AND t.revoked=0 AND t.kind='access') AS access_expires,(SELECT GROUP_CONCAT(DISTINCT t.scopes) FROM tokens t WHERE t.user_id=g.user_id AND t.client_id=g.client_id AND t.resource=g.resource AND t.revoked=0 AND t.expires_at>?) AS scopes FROM oauth_grants g JOIN users u ON u.id=g.user_id JOIN oauth_clients c ON c.client_id=g.client_id";
     const now=Date.now();
