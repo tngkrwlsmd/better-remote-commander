@@ -330,10 +330,8 @@ function runPowerShell(script: string, env: Record<string, string>): string {
 }
 
 /** Windows 앱 및 기능(제어판) 제거 항목과 사용자 PATH를 등록한다. 관리자 권한이 필요 없다. */
-function registerWindowsIntegration(installDir: string, version: string): boolean {
-  if (process.platform !== 'win32') return false;
-  const dir = path.resolve(installDir).replace(/[\\/]+$/, '');
-  const script = [
+export function windowsIntegrationScript(): string {
+  return [
     "$ErrorActionPreference = 'Stop'",
     '$dir = $env:BRC_INTEGRATION_DIR',
     `$key = '${WINDOWS_UNINSTALL_KEY}'`,
@@ -342,12 +340,21 @@ function registerWindowsIntegration(installDir: string, version: string): boolea
     'Set-ItemProperty -Path $key -Name DisplayVersion -Value $env:BRC_INTEGRATION_VERSION',
     "Set-ItemProperty -Path $key -Name Publisher -Value 'Better Remote Commander'",
     'Set-ItemProperty -Path $key -Name InstallLocation -Value $dir',
-    "Set-ItemProperty -Path $key -Name DisplayIcon -Value (Join-Path $dir 'brc-agent.cmd')",
+    // 실제 아이콘(.ico)이 있으면 그것을 표시하고, 없는 이전 패키지에서만 실행 스크립트로 돌아간다.
+    "$icon = Join-Path $dir 'brc-agent.ico'",
+    "if (-not (Test-Path -LiteralPath $icon)) { $icon = Join-Path $dir 'brc-agent.cmd' }",
+    'Set-ItemProperty -Path $key -Name DisplayIcon -Value $icon',
     '$q = [char]34',
     "Set-ItemProperty -Path $key -Name UninstallString -Value ($q + (Join-Path $dir 'uninstall.cmd') + $q)",
     "Set-ItemProperty -Path $key -Name QuietUninstallString -Value ($q + (Join-Path $dir 'runtime\\node.exe') + $q + ' ' + $q + (Join-Path $dir 'dist\\cli.js') + $q + ' --uninstall --yes')",
     'New-ItemProperty -Path $key -Name NoModify -Value 1 -PropertyType DWord -Force | Out-Null',
     'New-ItemProperty -Path $key -Name NoRepair -Value 1 -PropertyType DWord -Force | Out-Null',
+    // 제어판의 '크기' 열은 EstimatedSize(KB, DWORD)를 읽는다. 계산에 실패해도 등록은 계속한다.
+    'try {',
+    '  $measured = (Get-ChildItem -LiteralPath $dir -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum',
+    '  $sizeKb = if ($measured) { [int][Math]::Ceiling([double]$measured / 1KB) } else { 0 }',
+    '  if ($sizeKb -gt 0) { New-ItemProperty -Path $key -Name EstimatedSize -Value $sizeKb -PropertyType DWord -Force | Out-Null } else { Remove-ItemProperty -Path $key -Name EstimatedSize -ErrorAction SilentlyContinue }',
+    '} catch { }',
     "$current = [Environment]::GetEnvironmentVariable('Path', 'User')",
     "$parts = @(); if ($current) { $parts = @($current.Split(';') | Where-Object { $_ -ne '' }) }",
     "$norm = $dir.TrimEnd('\\').ToLowerInvariant()",
@@ -355,6 +362,13 @@ function registerWindowsIntegration(installDir: string, version: string): boolea
     "$next = (@($dir) + $kept) -join ';'",
     "[Environment]::SetEnvironmentVariable('Path', $next, 'User')",
   ].join('\n');
+}
+
+/** Windows 앱 및 기능(제어판) 제거 항목과 사용자 PATH를 등록한다. 관리자 권한이 필요 없다. */
+function registerWindowsIntegration(installDir: string, version: string): boolean {
+  if (process.platform !== 'win32') return false;
+  const dir = path.resolve(installDir).replace(/[\\/]+$/, '');
+  const script = windowsIntegrationScript();
   try {
     runPowerShell(script, { BRC_INTEGRATION_DIR: dir, BRC_INTEGRATION_VERSION: version, BRC_INTEGRATION_NAME: WINDOWS_DISPLAY_NAME });
     return true;

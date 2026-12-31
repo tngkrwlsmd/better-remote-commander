@@ -10,6 +10,9 @@ if(!/^[a-f0-9]{40}$/.test(revision??''))throw Error('GITHUB_SHA must be the veri
 if(process.versions.node.split('.')[0]!=='24')throw Error('Package with the supported Node.js 24 runtime');
 await access(join(root,'dist','cli.js'));
 await preparePortableLinks(root, resolve('packages/agent'));
+// Windows 앱 및 기능(제어판)의 제거 항목이 실제 아이콘을 표시하도록 포터블 루트에 복사한다.
+await copyFile(resolve('packages/agent/assets/brc-agent.ico'), join(root,'brc-agent.ico'));
+await access(join(root,'brc-agent.ico'));
 const windows=process.platform==='win32';
 if(windows)await copyFile(resolve('scripts/restore-windows-agent-links.mjs'), join(root,'restore-windows-agent-links.mjs'));
 const runtime=join(root,'runtime');

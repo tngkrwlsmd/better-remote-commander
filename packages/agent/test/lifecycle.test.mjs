@@ -64,6 +64,7 @@ function fixtureDir(version, extra = '') {
   }
   writeFileSync(path.join(dir, launcherName), windows ? '@echo off\r\n' : '#!/bin/sh\nexec "$(dirname "$0")/runtime/node" "$(dirname "$0")/dist/cli.js" "$@"\n');
   if (!windows) chmodSync(path.join(dir, launcherName), 0o755);
+  copyFileSync(path.join(repoRoot, 'packages', 'agent', 'assets', 'brc-agent.ico'), path.join(dir, 'brc-agent.ico'));
   copyFileSync(path.join(repoRoot, 'scripts', 'restore-windows-agent-links.mjs'), path.join(dir, 'restore-windows-agent-links.mjs'));
   return dir;
 }
@@ -183,6 +184,7 @@ test('설치 전에는 미설치로 보이고, 로컬 아카이브로 설치하�
   assert.ok(existsSync(path.join(env.install, 'dist', 'cli.js')));
   assert.ok(existsSync(path.join(env.install, 'runtime', runtimeName)));
   assert.ok(existsSync(path.join(env.install, launcherName)));
+  assert.equal(sha256(path.join(env.install, 'brc-agent.ico')), sha256(path.join(repoRoot, 'packages', 'agent', 'assets', 'brc-agent.ico')), 'install must copy the Windows icon into the install folder');
   const lines = result.lines.join('\n');
   assert.match(lines, /설치 완료 \(v9\.1\.0\)/);
   assert.ok(lines.includes(env.install));
