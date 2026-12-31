@@ -87,10 +87,6 @@ impl InterruptDetector {
         }
     }
 
-    pub fn reason(&self) -> InterruptReason {
-        self.reason
-    }
-
     pub fn triggered(&self) -> bool {
         self.reason != InterruptReason::None
     }
@@ -513,7 +509,7 @@ mod tests {
         assert_eq!(det.on_key(VK_ESCAPE, false, false, 1_050), InterruptReason::None);
         assert_eq!(det.on_key(VK_ESCAPE, true, false, 1_600), InterruptReason::EscDouble);
         assert!(det.triggered());
-        assert_eq!(det.reason().as_str(), "esc_double");
+        assert_eq!(det.reason.as_str(), "esc_double");
     }
 
     #[test]
@@ -558,7 +554,7 @@ mod tests {
         assert!(!det.triggered());
         assert_eq!(det.on_mouse_move(113, 100, false), InterruptReason::MouseMove);
         assert!(det.triggered());
-        assert_eq!(det.reason().as_str(), "mouse_move");
+        assert_eq!(det.reason.as_str(), "mouse_move");
     }
 
     #[test]
@@ -592,7 +588,7 @@ mod tests {
         assert_eq!(det.on_key(VK_ESCAPE, true, false, 300), InterruptReason::EscDouble);
         det.reset_with_origin(Some((10, 10)));
         assert!(!det.triggered());
-        assert_eq!(det.reason(), InterruptReason::None);
+        assert_eq!(det.reason, InterruptReason::None);
         // A single press right after reset is only a first press again.
         assert_eq!(det.on_key(VK_ESCAPE, true, false, 350), InterruptReason::None);
     }
