@@ -32,7 +32,8 @@ ARG SOURCE_REVISION=unknown
 ARG SOURCE_TREE=unknown
 LABEL org.opencontainers.image.revision="${SOURCE_REVISION}" io.brc.source.tree="${SOURCE_TREE}"
 ENV NODE_ENV=production
-RUN addgroup -S rdp && adduser -S rdp -G rdp
+# Alpine 보안 패치(예: busybox CVE)를 빌드 시점의 최신 패치 버전으로 받는다.
+RUN apk upgrade --no-cache busybox && addgroup -S rdp && adduser -S rdp -G rdp
 WORKDIR /app
 COPY --from=build --chown=rdp:rdp /out/ .
 WORKDIR /app/arc-relay
