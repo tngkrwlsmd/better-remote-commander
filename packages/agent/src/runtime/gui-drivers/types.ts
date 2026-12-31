@@ -142,6 +142,76 @@ export interface GuiTiming {
   staleRetries?: number;
   /** Times the local user paused the run from the floating bar and resumed it. */
   pauses?: number;
+  /** Planner (VLM) calls made (Phase 4 hybrid reflex telemetry). */
+  vlmCalls?: number;
+  reflexActions?: number;
+  reflexHits?: number;
+  reflexMisses?: number;
+  reflexMedianMs?: number;
+  reflexTotalMs?: number;
+}
+
+/** Local colour reflex request (`find_color`): RGB target plus optional scan bounds. */
+export interface GuiColorQuery {
+  rgb: [number, number, number];
+  tolerance?: number;
+  roi?: GuiRect;
+  minPixels?: number;
+  clusterRadius?: number;
+  prefer?: 'largest' | 'nearest_center' | 'first';
+  maxResults?: number;
+}
+
+export interface GuiColorMatch {
+  x: number;
+  y: number;
+  pixels: number;
+  bbox: GuiRect;
+}
+
+export interface GuiColorResult {
+  found: boolean;
+  matches: GuiColorMatch[];
+  frameId?: string;
+  screenHash?: string;
+  scanMs?: number;
+  source?: string;
+  width?: number;
+  height?: number;
+  windowId?: string;
+  windowTitle?: string;
+  isPassword?: boolean;
+  isPasswordKnown?: boolean;
+}
+
+/** Local UIA reflex request (`uia_find`): find a visible control in the active window. */
+export interface GuiUiaQuery {
+  name?: string;
+  exact?: boolean;
+  controlType?: string;
+  windowId?: string;
+  maxResults?: number;
+}
+
+export interface GuiUiaMatch {
+  name: string;
+  controlType: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  centerX: number;
+  centerY: number;
+  isPassword: boolean;
+  enabled: boolean;
+}
+
+export interface GuiUiaResult {
+  matches: GuiUiaMatch[];
+  windowId?: string;
+  windowTitle?: string;
+  windowMatched?: boolean;
+  scanMs?: number;
 }
 
 export interface GuiObservation {
@@ -197,4 +267,8 @@ export interface GuiBackend {
    * (`[중단]` / Esc×2 / physical mouse). Best effort — drivers without a guard omit it.
    */
   interruptStatus?(): Promise<GuiInterruptState>;
+  /** Optional local colour reflex scan (`find_color`): RGB cluster matches on the fresh frame. */
+  findColor?(request: GuiColorQuery): Promise<GuiColorResult>;
+  /** Optional local UIA reflex search (`uia_find`): visible controls by name / control type. */
+  uiaFind?(request: GuiUiaQuery): Promise<GuiUiaResult>;
 }

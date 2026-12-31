@@ -400,7 +400,7 @@ export async function handleGuiRun(raw: unknown): Promise<ToolResult> {
     run = await runGuiLoop({
       backend: ready.backend, planner, goal: args.goal, maxSteps: args.maxSteps, timeoutMs,
       observeMode: args.observeMode, repeatLimit: args.repeatLimit, allowSensitive: policy.allowSensitive,
-      streaming: policy.streaming,
+      streaming: policy.streaming, coordSpace: policy.coordSpace,
       signal: context?.signal, checkCancelled,
     });
   } finally {

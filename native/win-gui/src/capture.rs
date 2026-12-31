@@ -148,6 +148,12 @@ impl Capture {
         self.last.as_ref().map(|l| (l.frame_id.clone(), l.screen_hash.clone()))
     }
 
+    /// Pixels of the last captured frame (top-down BGRA) for local reflex scans (`find_color`).
+    /// Call `capture(..., include_image=false)` first to refresh the frame without encoding.
+    pub fn scan_pixels(&self) -> Option<(&[u8], u32, u32)> {
+        self.last.as_ref().map(|last| (last.pixels.as_slice(), last.width, last.height))
+    }
+
     /// Cheap desktop-change check for `probe` (no encoding). A frame consumed by the peek is kept
     /// for the next `capture()` so `probe` → `capture` never returns the stale cache.
     /// Returns None when no duplication is active (before the first capture).

@@ -4,7 +4,7 @@
 //!   request  `[u32 LE len][JSON]`
 //!   response `[u32 LE len][JSON header][u8 hasPayload][payload]`
 //! Commands: `status`, `probe`, `capture`, `action`, `release_all`, `options`,
-//! `interrupt_arm`, `interrupt_disarm`, `interrupt_status`.
+//! `interrupt_arm`, `interrupt_disarm`, `interrupt_status`, `find_color`, `uia_find`.
 //! `--version` prints the helper/protocol version; `--bench [n]` measures capture/encode/probe/input.
 mod capture;
 mod cursor_fx;
@@ -18,6 +18,7 @@ mod keys;
 mod overlay;
 mod protocol;
 mod rect;
+mod reflex;
 mod session;
 mod uia;
 
@@ -237,6 +238,8 @@ fn handle_request(request: &Value, state: &mut HelperState) -> (Value, Option<Ve
         "probe" => handle_probe(state, started),
         "capture" => handle_capture(request, state, started),
         "action" => handle_action(request, state),
+        "find_color" => handle_find_color(request, state, started),
+        "uia_find" => handle_uia_find(request, state, started),
         "release_all" => {
             // Releasing inputs ends a visual session; while paused the bar stays up for [재개]/[중단].
             if !interrupt::is_paused() {
@@ -315,6 +318,121 @@ fn handle_capture(request: &Value, state: &mut HelperState, started: Instant) ->
             header.insert("session".into(), info.to_json());
             header.insert("ms".into(), json!(ms(started)));
             (Value::Object(header), result.payload)
+        }
+        Err(err) => error_response(err, json!({ "session": info.to_json() })),
+    }
+}
+
+/// Local colour reflex: scan the freshest desktop frame (no JPEG encoding) for a target colour
+/// in Rust and return the matching cluster centroids. The agent's reflex loop calls this and
+/// clicks locally without a VLM round trip.
+fn handle_find_color(request: &Value, state: &mut HelperState, started: Instant) -> (Value, Option<Vec<u8>>) {
+    let info = match session_guard() {
+        Ok(info) => info,
+        Err(resp) => return resp,
+    };
+    let query = match reflex::ColorQuery::from_json(request) {
+        Ok(query) => query,
+        Err(err) => return error_response(err, json!({ "session": info.to_json() })),
+    };
+    // Reuse the capture path with includeImage=false: DXGI/GDI grab + frame hash/cache update,
+    // no WIC encoding. A probe-consumed frame is preserved and a cached frame reused when the
+    // desktop did not change, so repeated reflex scans pay only the pixel grab + scan.
+    let captured = match state.capture.capture("jpeg", 75, false) {
+        Ok(result) => result,
+        Err(err) => return error_response(err, json!({ "session": info.to_json() })),
+    };
+    let (scan, scan_ms) = {
+        let Some((pixels, width, height)) = state.capture.scan_pixels() else {
+            return error_response(
+                HelperError::new("GUI_CAPTURE_FAILED", "no frame is available for a colour scan"),
+                json!({ "session": info.to_json() }),
+            );
+        };
+        let scan_started = Instant::now();
+        match reflex::find_color_in_bgra(pixels, width, height, &query) {
+            Ok(scan) => (scan, ms(scan_started)),
+            Err(err) => return error_response(err, json!({ "session": info.to_json() })),
+        }
+    };
+    let fg = state.uia.probe();
+    let matches: Vec<Value> = scan
+        .matches
+        .iter()
+        .map(|m| {
+            json!({
+                "x": m.x,
+                "y": m.y,
+                "pixels": m.pixels,
+                "bbox": { "x": m.bbox.x, "y": m.bbox.y, "width": m.bbox.width, "height": m.bbox.height },
+            })
+        })
+        .collect();
+    let mut obj = Map::new();
+    obj.insert("ok".into(), Value::Bool(true));
+    obj.insert("found".into(), Value::Bool(!scan.matches.is_empty()));
+    obj.insert("matches".into(), Value::Array(matches));
+    obj.insert("frameId".into(), Value::String(captured.frame_id));
+    obj.insert("screenHash".into(), Value::String(captured.screen_hash));
+    obj.insert("changed".into(), Value::Bool(captured.changed));
+    obj.insert("source".into(), Value::String(captured.source.to_string()));
+    obj.insert("width".into(), json!(captured.width));
+    obj.insert("height".into(), json!(captured.height));
+    obj.insert("scanMs".into(), json!(scan_ms));
+    obj.insert("sampledPixels".into(), json!(scan.sampled));
+    obj.insert("matchedPixels".into(), json!(scan.matched_pixels));
+    obj.insert("stride".into(), json!(query.stride));
+    obj.insert("clusterRadius".into(), json!(query.cluster_radius));
+    fg.write_into(&mut obj);
+    obj.insert("session".into(), info.to_json());
+    obj.insert("ms".into(), json!(ms(started)));
+    (Value::Object(obj), None)
+}
+
+/// Local UIA reflex: find visible, enabled controls in the foreground window by name and/or
+/// control type. Returns control centers/rects and an `isPassword` flag, never a control value.
+fn handle_uia_find(request: &Value, state: &mut HelperState, started: Instant) -> (Value, Option<Vec<u8>>) {
+    let info = match session_guard() {
+        Ok(info) => info,
+        Err(resp) => return resp,
+    };
+    let query = match reflex::UiaQuery::from_json(request) {
+        Ok(query) => query,
+        Err(err) => return error_response(err, json!({ "session": info.to_json() })),
+    };
+    let scan_started = Instant::now();
+    match state.uia.find(&query) {
+        Ok(found) => {
+            let scan_ms = ms(scan_started);
+            let matches: Vec<Value> = found
+                .matches
+                .iter()
+                .map(|m| {
+                    json!({
+                        "name": m.name,
+                        "controlType": m.control_type,
+                        "x": m.x,
+                        "y": m.y,
+                        "width": m.width,
+                        "height": m.height,
+                        "centerX": m.center_x,
+                        "centerY": m.center_y,
+                        "enabled": m.enabled,
+                        "isPassword": m.is_password,
+                    })
+                })
+                .collect();
+            let mut obj = Map::new();
+            obj.insert("ok".into(), Value::Bool(true));
+            obj.insert("windowId".into(), Value::String(found.window_id));
+            obj.insert("windowTitle".into(), Value::String(found.window_title));
+            obj.insert("windowMatched".into(), Value::Bool(found.window_matched));
+            obj.insert("matches".into(), Value::Array(matches));
+            obj.insert("visited".into(), json!(found.visited));
+            obj.insert("scanMs".into(), json!(scan_ms));
+            obj.insert("session".into(), info.to_json());
+            obj.insert("ms".into(), json!(ms(started)));
+            (Value::Object(obj), None)
         }
         Err(err) => error_response(err, json!({ "session": info.to_json() })),
     }

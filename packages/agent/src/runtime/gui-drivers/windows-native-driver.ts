@@ -20,8 +20,8 @@ import { AgentError } from '../errors.js';
 import type { GuiAction } from '../gui-actions.js';
 import { fitFrameToBudget, frameBudgetBytes, type FrameOutput } from './gui-image.js';
 import type {
-  GuiActionOutcome, GuiBackend, GuiCapabilities, GuiFrameImage, GuiInterruptState, GuiObservation, GuiObservationMode,
-  GuiObserveRequest, GuiOverlayState, GuiProbeResult, GuiRect,
+  GuiActionOutcome, GuiBackend, GuiCapabilities, GuiColorMatch, GuiColorQuery, GuiColorResult, GuiFrameImage, GuiInterruptState,
+  GuiObservation, GuiObservationMode, GuiObserveRequest, GuiOverlayState, GuiProbeResult, GuiRect, GuiUiaMatch, GuiUiaQuery, GuiUiaResult,
 } from './types.js';
 
 export const WINDOWS_NATIVE_DRIVER_ID = 'windows-native';
@@ -39,6 +39,8 @@ const DEFAULT_TIMEOUTS: Record<string, number> = {
   interrupt_arm: 5000,
   interrupt_disarm: 4000,
   interrupt_status: 3000,
+  find_color: 4000,
+  uia_find: 4000,
 };
 
 export interface HelperResponse {
@@ -528,6 +530,91 @@ export class WindowsNativeDriver implements GuiBackend {
     }
   }
 
+  /** Local colour reflex scan: `find_color` returns RGB cluster matches on the fresh desktop frame. */
+  async findColor(request: GuiColorQuery): Promise<GuiColorResult> {
+    const response = await this.request({
+      cmd: 'find_color',
+      rgb: request.rgb,
+      ...(request.tolerance !== undefined ? { tolerance: request.tolerance } : {}),
+      ...(request.roi ? { roi: request.roi } : {}),
+      ...(request.minPixels !== undefined ? { minPixels: request.minPixels } : {}),
+      ...(request.clusterRadius !== undefined ? { clusterRadius: request.clusterRadius } : {}),
+      ...(request.prefer ? { prefer: request.prefer } : {}),
+      ...(request.maxResults !== undefined ? { maxResults: request.maxResults } : {}),
+    });
+    const header = response.header;
+    if (header.ok !== true) throw errorFromHeader(header, 'GUI_FIND_COLOR_FAILED');
+    const rawMatches = Array.isArray(header.matches) ? header.matches as Array<Record<string, unknown>> : [];
+    const matches: GuiColorMatch[] = [];
+    for (const raw of rawMatches) {
+      const x = finiteNumber(raw?.x);
+      const y = finiteNumber(raw?.y);
+      const pixels = finiteNumber(raw?.pixels);
+      if (x === undefined || y === undefined || pixels === undefined) continue;
+      const box = raw.bbox && typeof raw.bbox === 'object' ? raw.bbox as Record<string, unknown> : {};
+      matches.push({
+        x, y, pixels,
+        bbox: {
+          x: finiteNumber(box.x) ?? x, y: finiteNumber(box.y) ?? y,
+          width: finiteNumber(box.width) ?? 0, height: finiteNumber(box.height) ?? 0,
+        },
+      });
+    }
+    const width = finiteNumber(header.width);
+    const height = finiteNumber(header.height);
+    return {
+      found: header.found === true && matches.length > 0,
+      matches,
+      ...(typeof header.frameId === 'string' && header.frameId ? { frameId: header.frameId } : {}),
+      ...(typeof header.screenHash === 'string' && header.screenHash ? { screenHash: header.screenHash } : {}),
+      ...(finiteNumber(header.scanMs) !== undefined ? { scanMs: Number(header.scanMs) } : {}),
+      ...(typeof header.source === 'string' ? { source: header.source } : {}),
+      ...(width !== undefined && height !== undefined ? { width, height } : {}),
+      ...(header.windowId !== undefined && header.windowId !== null ? { windowId: String(header.windowId) } : {}),
+      ...(typeof header.windowTitle === 'string' ? { windowTitle: header.windowTitle } : {}),
+      ...(typeof header.isPassword === 'boolean' ? { isPassword: header.isPassword } : {}),
+      ...(typeof header.isPasswordKnown === 'boolean' ? { isPasswordKnown: header.isPasswordKnown } : {}),
+    };
+  }
+
+  /** Local UIA reflex search: `uia_find` returns visible, enabled controls in the active window. */
+  async uiaFind(request: GuiUiaQuery): Promise<GuiUiaResult> {
+    const response = await this.request({
+      cmd: 'uia_find',
+      ...(request.name !== undefined ? { name: request.name } : {}),
+      ...(request.exact !== undefined ? { exact: request.exact } : {}),
+      ...(request.controlType !== undefined ? { controlType: request.controlType } : {}),
+      ...(request.windowId !== undefined ? { windowId: request.windowId } : {}),
+      ...(request.maxResults !== undefined ? { maxResults: request.maxResults } : {}),
+    });
+    const header = response.header;
+    if (header.ok !== true) throw errorFromHeader(header, 'GUI_UIA_FIND_FAILED');
+    const rawMatches = Array.isArray(header.matches) ? header.matches as Array<Record<string, unknown>> : [];
+    const matches: GuiUiaMatch[] = [];
+    for (const raw of rawMatches) {
+      const x = finiteNumber(raw?.x);
+      const y = finiteNumber(raw?.y);
+      const width = finiteNumber(raw?.width);
+      const height = finiteNumber(raw?.height);
+      if (x === undefined || y === undefined || width === undefined || height === undefined) continue;
+      const centerX = finiteNumber(raw.centerX) ?? x + width / 2;
+      const centerY = finiteNumber(raw.centerY) ?? y + height / 2;
+      matches.push({
+        name: typeof raw.name === 'string' ? raw.name : '',
+        controlType: typeof raw.controlType === 'string' ? raw.controlType : 'unknown',
+        x, y, width, height, centerX, centerY,
+        isPassword: raw.isPassword === true,
+        enabled: raw.enabled !== false,
+      });
+    }
+    return {
+      matches,
+      ...(header.windowId !== undefined && header.windowId !== null ? { windowId: String(header.windowId) } : {}),
+      ...(typeof header.windowTitle === 'string' ? { windowTitle: header.windowTitle } : {}),
+      ...(typeof header.windowMatched === 'boolean' ? { windowMatched: header.windowMatched } : {}),
+      ...(finiteNumber(header.scanMs) !== undefined ? { scanMs: Number(header.scanMs) } : {}),
+    };
+  }
   /**
    * Arm the helper's local emergency interrupt guard for a whole session: double Esc within 1s or
    * physical mouse movement past the deadzone aborts the next/current batch with

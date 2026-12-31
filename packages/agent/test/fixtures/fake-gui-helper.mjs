@@ -5,6 +5,8 @@
 //
 // Env switches:
 //   FAKE_GUI_HELPER_MODE   normal | session0 | password | crash-once | hang | big-frame | interrupt | paused | user_button
+//   FAKE_GUI_HELPER_FIND_MODE  normal | notfound | window-changed | password  (find_color)
+//   FAKE_GUI_HELPER_UIA_MODE   normal | notfound | window-changed | password  (uia_find)
 //   FAKE_GUI_HELPER_LOG    append every received request as one JSON line
 //   FAKE_GUI_HELPER_STATE  marker file for crash-once
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
@@ -165,6 +167,37 @@ async function handle(req) {
       return send(guardState());
     case 'release_all':
       return send({ ok: true, released: 259, ms: 0.6 });
+    case 'find_color': {
+      if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
+      const findMode = process.env.FAKE_GUI_HELPER_FIND_MODE ?? 'normal';
+      const matches = findMode === 'notfound'
+        ? []
+        : [{ x: 400, y: 300, pixels: 120, bbox: { x: 360, y: 260, width: 80, height: 80 } }];
+      return send({
+        ok: true, found: matches.length > 0, matches,
+        frameId: FRAME_ID, screenHash: SCREEN_HASH, changed: true, source: 'dxgi',
+        width: 1366, height: 768, scanMs: 1.1, sampledPixels: 1366 * 768, matchedPixels: matches.length ? 120 : 0,
+        stride: req.stride ?? 1, clusterRadius: req.clusterRadius ?? 8,
+        ...frameHeader(), windowId: findMode === 'window-changed' ? '999999' : '123456',
+        isPassword: findMode === 'password', session, ms: 4.2,
+      });
+    }
+    case 'uia_find': {
+      if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
+      const uiaMode = process.env.FAKE_GUI_HELPER_UIA_MODE ?? 'normal';
+      const windowChanged = uiaMode === 'window-changed';
+      const matches = (uiaMode === 'normal' || uiaMode === 'password')
+        ? [{
+          name: typeof req.name === 'string' && req.name ? req.name : 'Save', controlType: 'button',
+          x: 100, y: 200, width: 80, height: 30, centerX: 140, centerY: 215, enabled: true,
+          isPassword: uiaMode === 'password',
+        }]
+        : [];
+      return send({
+        ok: true, windowId: windowChanged ? '999999' : '123456', windowTitle: 'Notepad',
+        windowMatched: !windowChanged, matches, visited: 12, scanMs: 0.9, session, ms: 2.1,
+      });
+    }
     default:
       return send({ ok: false, error: { code: 'INVALID_REQUEST', message: `unknown command ${String(req.cmd)}` } });
   }

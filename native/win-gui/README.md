@@ -51,6 +51,8 @@ The response header carries `payloadBytes`; when `hasPayload` is 1 exactly that 
 | `interrupt_arm` | — | `armed`, `explicit`, `triggered`, `reason`, `paused`, `resumeSeq`, `available`, `escWindowMs`, `mouseDeadzonePx`, `note`, `overlay{cursorVisible, controlBarVisible, barState, excludeFromCapture}`. With `showCursor` on it also shows the persistent AI cursor and the control bar |
 | `interrupt_disarm` | — | same fields after unhooking (`triggered`/`reason` keep the last takeover until the next arm); hides the overlay |
 | `interrupt_status` | — | same fields without changing anything |
+| `find_color` | `rgb` `[r,g,b]` (0-255, required), optional `tolerance` (0-255, default 24, Euclidean RGB distance), `roi` (`{x,y,width,height}`, clipped to the frame), `minPixels` (default 4), `clusterRadius` (1-128, default 8), `prefer` (`largest` default / `nearest_center` / `first`), `maxResults` (1-32, default 5), `stride` (1-2, default 1) | `found`, `matches[{x,y,pixels,bbox}]` (cluster centroid = rounded pixel average), `frameId`, `screenHash`, `changed`, `source`, `width`, `height`, `scanMs`, `sampledPixels`, `matchedPixels`, plus the foreground window fields (`windowId`, `windowTitle`, `isPassword`, `isPasswordKnown`) |
+| `uia_find` | `name` (1-256 chars, case-insensitive substring; `exact: true` for whole-name equality), `controlType` (e.g. `Button`, `Edit`, or numeric UIA control type id), optional `windowId` (pinned foreground hwnd; a different foreground window returns `windowMatched: false` with no matches), `maxResults` (1-20, default 5); at least one of `name` / `controlType` is required | `windowId`, `windowTitle`, `windowMatched`, `matches[{name, controlType, x, y, width, height, centerX, centerY, enabled, isPassword}]`, `visited`, `scanMs`. Only visible, enabled controls with non-empty bounds are returned, ordered top-to-bottom then left-to-right. A control's Value is never read; password fields are only flagged `isPassword: true` |
 
 `action` types: `click` (x, y, button), `double_click`, `move`, `drag` (fromX/fromY/toX/toY),
 `scroll` (direction, amount, optional x/y), `type` (Unicode via `KEYEVENTF_UNICODE`), `key`
@@ -60,6 +62,19 @@ The response header carries `payloadBytes`; when `hasPayload` is 1 exactly that 
 status (including `paused` / `resumeSeq` / `overlay`) and `overlay`.
 
 ## Behaviour notes
+
+- **Local reflex primitives (Phase 4)**: `find_color` and `uia_find` back the agent's hybrid
+  reflex lines (`CLICK_COLOR` / `CLICK_UIA`) so repeated clicks on a same-coloured target or a
+  standard control happen entirely inside the helper without a VLM round trip.
+  - `find_color` refreshes the desktop frame through the same DXGI/GDI capture path with
+    `includeImage=false` (no WIC encoding; a probe-consumed frame is preserved and an unchanged
+    desktop reuses the cached frame), then scans the BGRA pixels in Rust: matching pixels
+    (Euclidean RGB distance ≤ `tolerance`) are bucketed into `clusterRadius` grid cells that are
+    8-connected-merged, so a blob spanning several cells is one cluster while separate blobs stay
+    separate; clusters below `minPixels` are dropped and the rest are ordered by `prefer`.
+  - `uia_find` walks visible, enabled UIA descendants of the foreground window (at most 2000
+    elements per call), filters by name / control type and returns control centers. The pure
+    matcher and the colour scan live in `src/reflex.rs` and are unit-tested on every OS.
 
 - **Session guard**: `status` reports `interactive` / `desktopAccessible`; every other command fails
   with `GUI_NEEDS_USER` when the helper runs in session 0, in a session whose WTS connect state is

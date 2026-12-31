@@ -1,0 +1,790 @@
+// Phase 4: hybrid reflex architecture (local find_color / uia_find fast paths + VLM planner).
+// Covers normalized 0-1000 coordinate conversion (Gemini), CLICK_COLOR / CLICK_UIA parsing,
+// local reflex execution inside gui_run with only one VLM call, hand-back to the VLM on
+// not_found / window_changed / max, sensitive-label and IsPassword guards, GUI_PAUSED and
+// GUI_USER_INTERRUPTED handling, telemetry and the WindowsNativeDriver helper plumbing.
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { after, test } from 'node:test';
+
+const home = mkdtempSync(path.join(os.tmpdir(), 'brc-gui-reflex-'));
+process.env.BRC_HOME = home;
+process.env.BRC_GUI_PAUSE_POLL_MS = '5';
+for (const key of ['BRC_GUI_ENABLED', 'BRC_GUI_RUN', 'BRC_GUI_ALLOW_SENSITIVE', 'BRC_GUI_STREAMING', 'BRC_GUI_PLANNER',
+  'BRC_GUI_VLM_BASE_URL', 'BRC_GUI_VLM_MODEL', 'BRC_GUI_VLM_API_KEY', 'BRC_GUI_VLM_COORD_SPACE', 'BRC_GUI_OBSERVE', 'BRC_GUI_ACT',
+  'FAKE_GUI_HELPER_MODE', 'FAKE_GUI_HELPER_FIND_MODE', 'FAKE_GUI_HELPER_UIA_MODE', 'FAKE_GUI_HELPER_LOG']) {
+  delete process.env[key];
+}
+
+const fixture = fileURLToPath(new URL('./fixtures/fake-gui-helper.mjs', import.meta.url));
+const { callTool } = await import('../dist/dispatcher.js');
+const { configManager } = await import('../dist/core/config-manager.js');
+const { setGuiBackend } = await import('../dist/runtime/gui-drivers/index.js');
+const { WindowsNativeDriver } = await import('../dist/runtime/gui-drivers/windows-native-driver.js');
+const { runGuiLoop, medianMs } = await import('../dist/runtime/gui-loop.js');
+const { resetGuiRunner } = await import('../dist/runtime/gui-runner.js');
+const { setGuiPlanner, OpenAiCompatibleGuiPlanner, createGuiPlannerFromEnv } = await import('../dist/runtime/gui-planner.js');
+const { GuiLineStreamParser, parseGuiLineProtocol, parseClickColorLine, parseClickUiaLine, GUI_REFLEX_LIMITS } = await import('../dist/runtime/gui-line-parser.js');
+const { resolveGuiCoordSpace, normalizeGuiCoordSpaceOption, convertGuiActionCoords, convertGuiRoiCoords, observationScreenSize } = await import('../dist/runtime/gui-coords.js');
+const { resolveGuiPolicy } = await import('../dist/runtime/gui-policy.js');
+const { scanGuiReflexLabel } = await import('brc-shared');
+const { AgentError } = await import('../dist/runtime/errors.js');
+
+const drivers = [];
+
+after(async () => {
+  for (const driver of drivers) { try { driver.dispose(); } catch { /* ignore */ } }
+  setGuiPlanner(null);
+  setGuiBackend(null);
+  resetGuiRunner();
+  await configManager.close().catch(() => {});
+  rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+});
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+/** Scripted streaming planner: each call yields the next script (array of line-protocol lines). */
+function scriptedPlanner(scripts, calls) {
+  return {
+    name: 'scripted-stream',
+    async plan() { throw new Error('buffered plan() must not be used in these tests'); },
+    async *planStream(input, options = {}) {
+      const index = calls.plannerCalls.length;
+      calls.plannerCalls.push({ at: Date.now(), step: input.step, coordSpace: options.coordSpace ?? null, systemPrompt: null });
+      const script = scripts[Math.min(index, scripts.length - 1)];
+      const lines = typeof script === 'function' ? script(input, options) : script;
+      for (const line of lines) {
+        if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted.', 'AbortError');
+        if (line && typeof line === 'object') { yield line; continue; }
+        for (const event of parseGuiLineProtocol(String(line) + '\n', { maxActions: 50 })) yield event;
+      }
+    },
+  };
+}
+
+function makeBackend(spec = {}) {
+  const calls = { observe: [], execute: [], executeAt: [], release: 0, findColor: [], uiaFind: [], interrupt: [] };
+  let obsCount = 0;
+  let findIndex = 0;
+  let clickCount = 0;
+  let interruptPoll = 0;
+  const state = { paused: false, triggered: false, resumeSeq: 0, reason: undefined, windowId: spec.windowId ?? 'win-1' };
+  const backend = {
+    id: 'fake-reflex',
+    async capabilities() {
+      return { driver: 'fake-reflex', platform: 'linux', status: 'ready', display: true, tree: false, image: true, input: true, permissions: 'granted' };
+    },
+    async observe(req = {}) {
+      calls.observe.push(req);
+      const idx = obsCount++;
+      return {
+        frameId: `f_${String(idx + 1).padStart(4, '0')}_frame`, screenHash: 'a'.repeat(63) + String(idx % 10),
+        mode: 'image', requestedMode: req.mode ?? 'hybrid', driver: 'fake-reflex', platform: 'linux', windowId: state.windowId,
+        screen: spec.screen ?? { width: 1366, height: 768 }, capturedAt: Date.now(),
+      };
+    },
+    async execute(actions) {
+      calls.executeAt.push({ at: Date.now(), actions });
+      calls.execute.push(...actions);
+      clickCount += actions.length;
+      if (spec.onExecute) {
+        const result = await spec.onExecute(actions, { calls, state, clickCount });
+        if (result) return result;
+      }
+      return actions.map((action, i) => ({ index: i, action, ok: true, ms: 0.6 }));
+    },
+    async releaseAllInputs() { calls.release += 1; },
+    async interruptStatus() {
+      calls.interrupt.push(Date.now());
+      interruptPoll += 1;
+      if (spec.onInterrupt) {
+        const override = spec.onInterrupt({ calls, state, poll: interruptPoll });
+        if (override) return override;
+      }
+      return {
+        armed: true, explicit: true, triggered: state.triggered, paused: state.paused, resumeSeq: state.resumeSeq,
+        ...(state.reason ? { reason: state.reason } : {}), available: true,
+      };
+    },
+  };
+  if (spec.findColor !== null) {
+    backend.findColor = async (request) => {
+      calls.findColor.push(request);
+      const index = findIndex++;
+      if (spec.findColor) return spec.findColor(request, { calls, state, index });
+      return { found: false, matches: [] };
+    };
+  }
+  if (spec.uiaFind !== null) {
+    backend.uiaFind = async (request) => {
+      calls.uiaFind.push(request);
+      if (spec.uiaFind) return spec.uiaFind(request, { calls, state });
+      return { matches: [] };
+    };
+  }
+  return { backend, calls, state };
+}
+
+const colorMatch = (x, y, extra = {}) => ({
+  found: true,
+  matches: [{ x, y, pixels: 60, bbox: { x: x - 10, y: y - 10, width: 20, height: 20 } }],
+  frameId: 'scan_frame', screenHash: 'h', source: 'dxgi', width: 1366, height: 768,
+  windowId: 'win-1', isPassword: false, isPasswordKnown: true,
+  ...extra,
+});
+
+const uiaMatch = (name = 'Save', extra = {}) => ({
+  name, controlType: 'button', x: 100, y: 200, width: 80, height: 30, centerX: 140, centerY: 215, isPassword: false, enabled: true,
+  ...extra,
+});
+
+// ---------------------------------------------------------------------------
+// 1) coordSpace resolution + conversion
+// ---------------------------------------------------------------------------
+
+test('coordSpace auto detects Gemini endpoints and converts 0-1000 to screen pixels', () => {
+  assert.equal(resolveGuiCoordSpace('auto', 'https://generativelanguage.googleapis.com/v1beta/openai'), 'normalized1000');
+  assert.equal(resolveGuiCoordSpace(undefined, 'https://generativelanguage.googleapis.com/v1beta'), 'normalized1000');
+  assert.equal(resolveGuiCoordSpace('auto', 'https://api.openai.com/v1'), 'pixel');
+  assert.equal(resolveGuiCoordSpace('auto', 'http://127.0.0.1:11434/v1'), 'pixel');
+  assert.equal(resolveGuiCoordSpace('pixel', 'https://generativelanguage.googleapis.com/v1beta'), 'pixel');
+  assert.equal(resolveGuiCoordSpace('normalized1000', 'https://api.openai.com/v1'), 'normalized1000');
+  assert.equal(normalizeGuiCoordSpaceOption('normalized1000'), 'normalized1000');
+  assert.equal(normalizeGuiCoordSpaceOption('  PIXEL '), 'pixel');
+  assert.equal(normalizeGuiCoordSpaceOption('bogus'), 'auto');
+  assert.equal(normalizeGuiCoordSpaceOption(undefined), 'auto');
+
+  const screen = { width: 1366, height: 768 };
+  assert.deepEqual(convertGuiActionCoords({ type: 'click', x: 311, y: 419, button: 'left' }, 'normalized1000', screen),
+    { type: 'click', x: 425, y: 322, button: 'left' });
+  // pixel space and missing screen leave actions untouched
+  assert.deepEqual(convertGuiActionCoords({ type: 'click', x: 311, y: 419, button: 'left' }, 'pixel', screen),
+    { type: 'click', x: 311, y: 419, button: 'left' });
+  assert.deepEqual(convertGuiActionCoords({ type: 'click', x: 311, y: 419, button: 'left' }, 'normalized1000', undefined),
+    { type: 'click', x: 311, y: 419, button: 'left' });
+  // 1000 clamps to the last pixel
+  assert.deepEqual(convertGuiActionCoords({ type: 'move', x: 1000, y: 1000 }, 'normalized1000', screen), { type: 'move', x: 1365, y: 767 });
+  // drag, scroll, double click
+  assert.deepEqual(convertGuiActionCoords({ type: 'drag', fromX: 0, fromY: 0, toX: 500, toY: 500 }, 'normalized1000', screen),
+    { type: 'drag', fromX: 0, fromY: 0, toX: 683, toY: 384 });
+  assert.deepEqual(convertGuiActionCoords({ type: 'scroll', direction: 'down', amount: 500, x: 500, y: 500 }, 'normalized1000', screen),
+    { type: 'scroll', direction: 'down', amount: 384, x: 683, y: 384 });
+  assert.deepEqual(convertGuiActionCoords({ type: 'scroll', direction: 'right', amount: 500 }, 'normalized1000', screen),
+    { type: 'scroll', direction: 'right', amount: 683 });
+  assert.deepEqual(convertGuiActionCoords({ type: 'type', text: 'hi' }, 'normalized1000', screen), { type: 'type', text: 'hi' });
+  assert.deepEqual(convertGuiActionCoords({ type: 'key', keys: 'enter' }, 'normalized1000', screen), { type: 'key', keys: 'enter' });
+  // ROI conversion
+  assert.deepEqual(convertGuiRoiCoords({ x: 100, y: 200, width: 300, height: 400 }, 'normalized1000', screen),
+    { x: 137, y: 154, width: 410, height: 307 });
+  assert.deepEqual(observationScreenSize({ screen: { width: 1366, height: 768 } }), { width: 1366, height: 768 });
+  assert.deepEqual(observationScreenSize({ image: { width: 800, height: 600 } }), { width: 800, height: 600 });
+});
+
+test('policy and planner env expose BRC_GUI_VLM_COORD_SPACE', () => {
+  assert.equal(resolveGuiPolicy({ guiEnabled: true }, { BRC_GUI_VLM_COORD_SPACE: 'pixel' }).coordSpace, 'pixel');
+  const gemini = createGuiPlannerFromEnv({
+    BRC_GUI_PLANNER: 'openai-compatible', BRC_GUI_VLM_BASE_URL: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    BRC_GUI_VLM_MODEL: 'gemini-2.5-flash', BRC_GUI_VLM_API_KEY: 'k',
+  });
+  assert.equal(gemini.coordSpace, 'normalized1000');
+  const other = createGuiPlannerFromEnv({
+    BRC_GUI_PLANNER: 'openai-compatible', BRC_GUI_VLM_BASE_URL: 'https://api.openai.com/v1',
+    BRC_GUI_VLM_MODEL: 'gpt', BRC_GUI_VLM_API_KEY: 'k',
+  });
+  assert.equal(other.coordSpace, 'pixel');
+  const forced = createGuiPlannerFromEnv({
+    BRC_GUI_PLANNER: 'openai-compatible', BRC_GUI_VLM_BASE_URL: 'https://api.openai.com/v1',
+    BRC_GUI_VLM_MODEL: 'gpt', BRC_GUI_VLM_API_KEY: 'k', BRC_GUI_VLM_COORD_SPACE: 'normalized1000',
+  });
+  assert.equal(forced.coordSpace, 'normalized1000');
+});
+
+async function startSseServer(linesByCall) {
+  const state = { requests: [], call: 0 };
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      let body = null;
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* ignore */ }
+      state.requests.push({ body });
+      const lines = linesByCall(state.call++);
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      for (const line of lines) {
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: line + '\n' } }] })}\n\n`);
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  return { url: `http://127.0.0.1:${port}/chat/completions`, state, close: () => new Promise((resolve) => server.close(resolve)) };
+}
+
+test('Gemini SSE planner converts 0-1000 coordinates before the runner (311,419 -> 425,322)', async () => {
+  const server = await startSseServer(() => ['C 311 419', 'DONE clicked']);
+  try {
+    const calls = { plannerCalls: [] };
+    const planner = new OpenAiCompatibleGuiPlanner({
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      model: 'gemini-2.5-flash', apiKey: 'test-key',
+      fetchImpl: (url, init) => fetch(server.url, init),
+    });
+    assert.equal(planner.coordSpace, 'normalized1000');
+    const { backend, calls: backendCalls } = makeBackend({ screen: { width: 1366, height: 768 } });
+    const result = await runGuiLoop({ goal: 'click', maxSteps: 2, timeoutMs: 10_000, planner, backend });
+    assert.equal(result.status, 'done');
+    assert.deepEqual(backendCalls.execute, [{ type: 'click', x: 425, y: 322, button: 'left' }]);
+    // The system prompt in normalized mode tells the model about 0-1000 coordinates.
+    const systemMessage = server.state.requests[0].body.messages.find((m) => m.role === 'system');
+    assert.match(systemMessage.content, /0 to 1000/);
+    assert.match(systemMessage.content, /CLICK_COLOR/);
+    assert.equal(calls.plannerCalls.length, 0);
+  } finally {
+    await server.close();
+  }
+});
+
+test('non-Gemini SSE planner keeps pixel coordinates and sends the pixel prompt', async () => {
+  const server = await startSseServer(() => ['C 311 419', 'DONE clicked']);
+  try {
+    const planner = new OpenAiCompatibleGuiPlanner({
+      baseUrl: server.url.replace(/\/chat\/completions$/, ''),
+      model: 'local-vlm', apiKey: 'test-key',
+    });
+    assert.equal(planner.coordSpace, 'pixel');
+    const { backend, calls: backendCalls } = makeBackend({ screen: { width: 1366, height: 768 } });
+    const result = await runGuiLoop({ goal: 'click', maxSteps: 2, timeoutMs: 10_000, planner, backend });
+    assert.equal(result.status, 'done');
+    assert.deepEqual(backendCalls.execute, [{ type: 'click', x: 311, y: 419, button: 'left' }]);
+    const systemMessage = server.state.requests[0].body.messages.find((m) => m.role === 'system');
+    assert.match(systemMessage.content, /Coordinates are pixels/);
+  } finally {
+    await server.close();
+  }
+});
+
+test('normalized CLICK_COLOR ROI is converted to screen pixels on Gemini', async () => {
+  const server = await startSseServer((call) => (call === 0 ? ['CLICK_COLOR 255,0,0 tol=20 roi=100,200,300,400 max=3'] : ['DONE']));
+  try {
+    const planner = new OpenAiCompatibleGuiPlanner({
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      model: 'gemini-2.5-flash', apiKey: 'test-key',
+      fetchImpl: (url, init) => fetch(server.url, init),
+    });
+    let n = 0;
+    const { backend, calls: backendCalls } = makeBackend({
+      screen: { width: 1366, height: 768 },
+      findColor: () => (n++ < 1 ? colorMatch(500, 400) : { found: false, matches: [], windowId: 'win-1' }),
+    });
+    const result = await runGuiLoop({ goal: 'aim', maxSteps: 3, timeoutMs: 10_000, planner, backend });
+    assert.equal(result.status, 'done');
+    assert.deepEqual(backendCalls.findColor[0].roi, { x: 137, y: 154, width: 410, height: 307 });
+    assert.deepEqual(backendCalls.findColor[0].rgb, [255, 0, 0]);
+    assert.equal(backendCalls.findColor[0].tolerance, 20);
+  } finally {
+    await server.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2) CLICK_COLOR / CLICK_UIA parser (strict, fail-closed)
+// ---------------------------------------------------------------------------
+
+test('CLICK_COLOR parser accepts defaults and full options', () => {
+  assert.deepEqual(parseClickColorLine('CLICK_COLOR 255,0,0'), {
+    rgb: [255, 0, 0], tolerance: 24, minPixels: 4, maxClicks: 10, clusterRadius: 8, prefer: 'largest',
+  });
+  assert.deepEqual(parseClickColorLine('CLICK_COLOR 12,34,56 tol=10 roi=1,2,300,400 min=9 max=50 radius=4 prefer=nearest_center'), {
+    rgb: [12, 34, 56], tolerance: 10, minPixels: 9, maxClicks: 50, clusterRadius: 4, prefer: 'nearest_center',
+    roi: { x: 1, y: 2, width: 300, height: 400 },
+  });
+  assert.equal(GUI_REFLEX_LIMITS.maxClicksCap, 50);
+  const events = parseGuiLineProtocol('CLICK_COLOR 1,2,3 tol=5\nDONE ok');
+  assert.equal(events.length, 2);
+  assert.equal(events[0].type, 'reflex_color');
+  assert.equal(events[1].type, 'done');
+  assert.deepEqual(events[0].target.rgb, [1, 2, 3]);
+});
+
+test('CLICK_COLOR rejects malformed arguments fail-closed', () => {
+  const invalidLines = [
+    'CLICK_COLOR',
+    'CLICK_COLOR 255,0',
+    'CLICK_COLOR 300,0,0',
+    'CLICK_COLOR 1,2,3,4',
+    'CLICK_COLOR 1,2,3 tol=999',
+    'CLICK_COLOR 1,2,3 tol=-1',
+    'CLICK_COLOR 1,2,3 max=51',
+    'CLICK_COLOR 1,2,3 max=0',
+    'CLICK_COLOR 1,2,3 min=0',
+    'CLICK_COLOR 1,2,3 radius=999',
+    'CLICK_COLOR 1,2,3 bogus=1',
+    'CLICK_COLOR 1,2,3 roi=1,2,3',
+    'CLICK_COLOR 1,2,3 roi=1,2,0,4',
+    'CLICK_COLOR 1,2,3 tol=1 tol=2',
+    'CLICK_COLOR 1,2,3 prefer=closest',
+    'CLICK_COLOR 1,2,3 tol',
+    'CLICK_COLOR 1,2,3 =5',
+  ];
+  for (const line of invalidLines) {
+    const events = parseGuiLineProtocol(`${line}\nC 1 1`);
+    assert.equal(events.length, 1, line);
+    assert.equal(events[0].type, 'invalid', line);
+    assert.equal(events[0].code, 'INVALID_GUI_ACTION', line);
+  }
+  // A reflex line counts toward the per-step action cap.
+  const parser = new GuiLineStreamParser({ maxActions: 1 });
+  const events = [...parser.push('CLICK_COLOR 1,2,3\nCLICK_COLOR 4,5,6\n'), ...parser.end()];
+  assert.equal(events[0].type, 'reflex_color');
+  assert.equal(events[1].type, 'invalid');
+  assert.equal(events[1].code, 'TOO_MANY_ACTIONS');
+});
+
+test('CLICK_UIA parser accepts quoted names and strict options', () => {
+  assert.deepEqual(parseClickUiaLine('CLICK_UIA "Save"'), { name: 'Save', exact: false });
+  assert.deepEqual(parseClickUiaLine('CLICK_UIA "Save As" type=Button exact=1'), { name: 'Save As', exact: true, controlType: 'Button' });
+  assert.deepEqual(parseClickUiaLine("CLICK_UIA '파일 저장' type=Edit"), { name: '파일 저장', exact: false, controlType: 'Edit' });
+  assert.deepEqual(parseClickUiaLine('CLICK_UIA "Say \\"hi\\""'), { name: 'Say "hi"', exact: false });
+  assert.deepEqual(parseClickUiaLine('CLICK_UIA "OK" type=50000 exact=0'), { name: 'OK', exact: false, controlType: '50000' });
+  const events = parseGuiLineProtocol('CLICK_UIA "Save" type=Button\nDONE saved');
+  assert.equal(events[0].type, 'reflex_uia');
+  assert.equal(events[0].target.name, 'Save');
+  assert.equal(events[0].target.controlType, 'Button');
+  assert.equal(events[1].type, 'done');
+});
+
+test('CLICK_UIA rejects malformed arguments fail-closed', () => {
+  const invalidLines = [
+    'CLICK_UIA',
+    'CLICK_UIA Save',
+    'CLICK_UIA "Save',
+    'CLICK_UIA ""',
+    'CLICK_UIA "   "',
+    `CLICK_UIA "${'x'.repeat(300)}"`,
+    'CLICK_UIA "Save" type=',
+    'CLICK_UIA "Save" type=Bu tton',
+    'CLICK_UIA "Save" exact=maybe',
+    'CLICK_UIA "Save" bogus=1',
+    'CLICK_UIA "Save" exact=1 exact=0',
+  ];
+  for (const line of invalidLines) {
+    const events = parseGuiLineProtocol(`${line}\nC 1 1`);
+    assert.equal(events.length, 1, line);
+    assert.equal(events[0].type, 'invalid', line);
+    assert.equal(events[0].code, 'INVALID_GUI_ACTION', line);
+  }
+});
+
+test('scanGuiReflexLabel classifies Korean/English payment and destructive labels', () => {
+  for (const label of ['결제하기', '삭제', '계좌이체', 'Delete file', 'Purchase now', 'Reset settings']) {
+    const finding = scanGuiReflexLabel(label);
+    assert.equal(finding.sensitive, true, label);
+    assert.ok(finding.reasons.includes('gui_destructive_label'), label);
+  }
+  for (const label of ['Save', 'Cancel', '확인', '저장', 'Next >']) {
+    assert.equal(scanGuiReflexLabel(label).sensitive, false, label);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3) hybrid loop: local reflex clicks, hand-back to VLM, guards, telemetry
+// ---------------------------------------------------------------------------
+
+test('CLICK_COLOR performs 12 local clicks inside ONE VLM call, then hands back to the VLM on not_found', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 255,0,0 tol=20 min=4 max=25'],
+    ['DONE target cleared'],
+  ], calls);
+  const clock = { t: 1_000_000 };
+  const now = () => clock.t;
+  const { backend, calls: backendCalls } = makeBackend({
+    screen: { width: 1366, height: 768 },
+    findColor: (_request, { index }) => {
+      clock.t += 7;
+      return index < 12 ? colorMatch(100 + index * 10, 200) : { found: false, matches: [], windowId: 'win-1' };
+    },
+    onExecute: () => { clock.t += 2; return undefined; },
+  });
+  const result = await runGuiLoop({ goal: 'hit targets', maxSteps: 4, timeoutMs: 15_000, planner, backend, now });
+  assert.equal(result.status, 'done');
+  assert.equal(calls.plannerCalls.length, 2, 'only 2 VLM calls: one plan + one after the reflex handed back');
+  assert.equal(backendCalls.findColor.length, 13);
+  assert.equal(backendCalls.execute.length, 12);
+  assert.deepEqual(backendCalls.execute.map((a) => [a.x, a.y]), Array.from({ length: 12 }, (_, i) => [100 + i * 10, 200]));
+  assert.equal(backendCalls.findColor[0].rgb[0], 255);
+  assert.equal(backendCalls.findColor[0].tolerance, 20);
+  assert.equal(backendCalls.findColor[0].minPixels, 4);
+  assert.equal(backendCalls.findColor[0].maxResults, 1);
+  // all 12 clicks happened before the second VLM call
+  const lastClickAt = backendCalls.executeAt[backendCalls.executeAt.length - 1].at;
+  assert.ok(lastClickAt <= calls.plannerCalls[1].at);
+  // telemetry
+  const timing = result.timing;
+  assert.equal(timing.vlmCalls, 2);
+  assert.equal(timing.reflexActions, 1);
+  assert.equal(timing.reflexHits, 12);
+  assert.equal(timing.reflexMisses, 1);
+  assert.equal(timing.reflexTotalMs, 12 * 9, 'each reflex round trip measured 7ms find + 2ms click');
+  assert.equal(timing.reflexMedianMs, 9);
+  assert.equal(timing.actionsExecuted, 12);
+  assert.equal(result.executedActions, 12);
+  assert.equal(result.history.length, 2);
+  assert.equal(result.history[0].ok, true);
+  assert.match(result.history[0].actions[0], /^click_color\(255,0,0/);
+  assert.match(result.history[0].actions[0], /12 click\(s\).*\[not_found\]/);
+  assert.equal(result.history[0].timing.reflexHits, 12);
+  assert.equal(result.history[0].timing.reflexMisses, 1);
+  assert.equal(result.history[0].timing.vlmCalls, 1);
+  assert.ok(result.history[0].timing.reflexMedianMs >= 0);
+});
+
+test('CLICK_UIA resolves a control and clicks it locally with 0 extra VLM calls', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([['CLICK_UIA "Save" type=Button', 'DONE saved']], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    uiaFind: () => ({ matches: [uiaMatch('Save')], windowId: 'win-1', windowMatched: true }),
+  });
+  const result = await runGuiLoop({ goal: 'save', maxSteps: 3, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(calls.plannerCalls.length, 1, 'no extra VLM call for the UIA click');
+  assert.equal(backendCalls.uiaFind.length, 1);
+  assert.deepEqual(backendCalls.uiaFind[0], { name: 'Save', exact: false, controlType: 'Button', windowId: 'win-1', maxResults: 1 });
+  assert.deepEqual(backendCalls.execute, [{ type: 'click', x: 140, y: 215, button: 'left' }]);
+  assert.equal(result.timing.vlmCalls, 1);
+  assert.equal(result.timing.reflexActions, 1);
+  assert.equal(result.timing.reflexHits, 1);
+  assert.equal(result.timing.reflexMisses, 0);
+  assert.equal(result.history[0].timing.reflexHits, 1);
+});
+
+test('CLICK_UIA hands control back to the VLM when no control matches', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_UIA "Missing"', 'DONE must not be read after a miss'],
+    ['DONE replanned'],
+  ], calls);
+  const { backend, calls: backendCalls } = makeBackend({ uiaFind: () => ({ matches: [], windowId: 'win-1', windowMatched: true }) });
+  const result = await runGuiLoop({ goal: 'click missing', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(calls.plannerCalls.length, 2);
+  assert.equal(backendCalls.execute.length, 0);
+  assert.equal(result.timing.reflexMisses, 1);
+  assert.equal(result.timing.reflexHits, 0);
+  assert.match(result.history[0].actions[0], /click_uia\("Missing"\) \[not_found\]/);
+  assert.match(result.history[0].note, /No visible enabled control/);
+  assert.equal(result.reason, 'replanned');
+});
+
+test('CLICK_UIA blocks sensitive labels, sensitive matched controls and password fields', async () => {
+  // 1) The requested label itself is sensitive: uiaFind is never called.
+  {
+    const calls = { plannerCalls: [] };
+    const planner = scriptedPlanner([['CLICK_UIA "결제하기"', 'DONE']], calls);
+    const { backend, calls: backendCalls } = makeBackend({ uiaFind: () => ({ matches: [uiaMatch('결제하기')], windowId: 'win-1' }) });
+    const result = await runGuiLoop({ goal: 'pay', maxSteps: 2, timeoutMs: 10_000, planner, backend });
+    assert.equal(result.status, 'escalated');
+    assert.equal(result.escalationCode, 'GUI_CONFIRMATION_REQUIRED');
+    assert.equal(backendCalls.uiaFind.length, 0);
+    assert.equal(backendCalls.execute.length, 0);
+  }
+  // 2) The matched control's real name is sensitive even though the request label was generic.
+  {
+    const calls = { plannerCalls: [] };
+    const planner = scriptedPlanner([['CLICK_UIA "Continue"']], calls);
+    const { backend, calls: backendCalls } = makeBackend({ uiaFind: () => ({ matches: [uiaMatch('삭제하기')], windowId: 'win-1' }) });
+    const result = await runGuiLoop({ goal: 'continue', maxSteps: 2, timeoutMs: 10_000, planner, backend });
+    assert.equal(result.status, 'escalated');
+    assert.equal(result.escalationCode, 'GUI_CONFIRMATION_REQUIRED');
+    assert.equal(backendCalls.execute.length, 0);
+    assert.match(result.reason, /gui_destructive_label/);
+  }
+  // 3) UIA IsPassword flag on the control blocks the click.
+  {
+    const calls = { plannerCalls: [] };
+    const planner = scriptedPlanner([['CLICK_UIA "Code"']], calls);
+    const { backend, calls: backendCalls } = makeBackend({ uiaFind: () => ({ matches: [uiaMatch('Code', { isPassword: true })], windowId: 'win-1' }) });
+    const result = await runGuiLoop({ goal: 'x', maxSteps: 2, timeoutMs: 10_000, planner, backend });
+    assert.equal(result.status, 'escalated');
+    assert.equal(result.escalationCode, 'GUI_CONFIRMATION_REQUIRED');
+    assert.equal(backendCalls.execute.length, 0);
+    assert.equal(backendCalls.uiaFind.length, 1);
+    assert.match(result.reason, /password field/);
+  }
+  // 4) With allowSensitive=true the owner approved the click.
+  {
+    const calls = { plannerCalls: [] };
+    const planner = scriptedPlanner([['CLICK_UIA "결제하기"', 'DONE paid']], calls);
+    const { backend, calls: backendCalls } = makeBackend({ uiaFind: () => ({ matches: [uiaMatch('결제하기')], windowId: 'win-1' }) });
+    const result = await runGuiLoop({ goal: 'pay', maxSteps: 2, timeoutMs: 10_000, planner, backend, allowSensitive: true });
+    assert.equal(result.status, 'done');
+    assert.equal(backendCalls.execute.length, 1);
+  }
+});
+
+test('CLICK_COLOR stops when a password field is focused without allowSensitive', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 255,0,0 max=10'],
+    ['DONE replanned'],
+  ], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    findColor: () => colorMatch(400, 300, { isPassword: true }),
+  });
+  const result = await runGuiLoop({ goal: 'aim', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(backendCalls.execute.length, 0);
+  assert.equal(result.timing.reflexMisses, 1);
+  assert.match(result.history[0].actions[0], /\[sensitive\]/);
+  assert.equal(calls.plannerCalls.length, 2);
+});
+
+test('colour reflex stops at the max safety cap and returns control to the VLM', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 0,255,0 max=3'],
+    ['DONE capped'],
+  ], calls);
+  let n = 0;
+  const { backend, calls: backendCalls } = makeBackend({
+    findColor: () => colorMatch(200 + (n++) * 5, 150),
+  });
+  const result = await runGuiLoop({ goal: 'aim', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(backendCalls.execute.length, 3);
+  assert.equal(backendCalls.findColor.length, 3);
+  assert.equal(result.timing.reflexHits, 3);
+  assert.equal(result.timing.reflexMisses, 0);
+  assert.match(result.history[0].actions[0], /3 click\(s\).*\[max\]/);
+  assert.equal(calls.plannerCalls.length, 2);
+});
+
+test('reflex halts immediately on GUI_PAUSED and resumes with a fresh VLM plan', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 255,0,0 max=10'],
+    ['DONE resumed'],
+  ], calls);
+  /** @type {{ paused: boolean; resumeSeq: number }} */
+  const pauseState = { paused: false, resumeSeq: 0 };
+  let pollsAfterPause = 0;
+  const { backend, calls: backendCalls } = makeBackend({
+    findColor: () => colorMatch(300, 300),
+    onExecute: (_actions, { clickCount }) => {
+      if (clickCount >= 2) pauseState.paused = true; // [일시정지] pressed right after the 2nd click
+      return undefined;
+    },
+    onInterrupt: () => {
+      if (!pauseState.paused) return undefined;
+      pollsAfterPause += 1;
+      if (pollsAfterPause >= 2) {
+        // [재개] resumes control: pending reflex rule is dropped, the loop re-observes.
+        pauseState.paused = false;
+        pauseState.resumeSeq += 1;
+      }
+      return { armed: true, explicit: true, triggered: false, paused: pauseState.paused, resumeSeq: pauseState.resumeSeq, available: true };
+    },
+  });
+  const result = await runGuiLoop({ goal: 'aim', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(backendCalls.execute.length, 2, 'the pending reflex rule must be dropped on pause (no click during pause)');
+  assert.equal(result.timing.pauses, 1);
+  assert.equal(calls.plannerCalls.length, 2, 'resume re-observes and re-plans');
+  assert.equal(backendCalls.observe.length, 2);
+  assert.equal(result.timing.reflexHits, 2);
+  assert.equal(result.history[0].timing.vlmCalls, 1, 'the resumed step re-planned with one fresh VLM call');
+  assert.equal(result.reason, 'resumed');
+});
+
+test('reflex halts on GUI_USER_INTERRUPTED, releases inputs and never retries', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([['CLICK_COLOR 255,0,0 max=10'], ['DONE must not be called']], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    findColor: () => colorMatch(300, 300),
+    onExecute: (_actions, { clickCount }) => {
+      if (clickCount >= 2) throw new AgentError('GUI_USER_INTERRUPTED', 'The local user interrupted GUI control (esc_double); the batch was aborted and held inputs were released.');
+      return undefined;
+    },
+  });
+  const result = await runGuiLoop({ goal: 'aim', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'interrupted');
+  assert.equal(result.escalationCode, 'GUI_USER_INTERRUPTED');
+  assert.equal(calls.plannerCalls.length, 1, 'no retry after a local takeover');
+  assert.equal(backendCalls.findColor.length, 2);
+  assert.ok(backendCalls.execute.length === 2);
+  assert.ok(backendCalls.release >= 1);
+});
+
+test('reflex halts when the foreground window changes mid-reflex and hands back to the VLM', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 255,0,0 max=10'],
+    ['DONE replanned after window change'],
+  ], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    findColor: (_request, { index }) => colorMatch(300 + index * 10, 300, { windowId: index === 0 ? 'win-1' : 'win-2' }),
+  });
+  const result = await runGuiLoop({ goal: 'aim', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(backendCalls.execute.length, 1, 'the reflex must stop as soon as the active window changes');
+  assert.equal(backendCalls.findColor.length, 2);
+  assert.equal(result.timing.reflexHits, 1);
+  assert.equal(result.timing.reflexMisses, 1);
+  assert.match(result.history[0].actions[0], /\[window_changed\]/);
+  assert.match(result.history[0].note, /active window changed/);
+  assert.equal(calls.plannerCalls.length, 2);
+});
+
+test('reflex directives fall back to the VLM when the driver has no local reflex', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 255,0,0 max=5', 'CLICK_UIA "Save"'],
+    ['DONE replanned'],
+  ], calls);
+  const { backend, state } = makeBackend({ findColor: null, uiaFind: null });
+  assert.equal(typeof backend.findColor, 'undefined');
+  const result = await runGuiLoop({ goal: 'x', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(calls.plannerCalls.length, 2);
+  assert.equal(result.timing.reflexMisses, 1);
+  assert.equal(result.timing.reflexHits, 0);
+  assert.match(result.history[0].actions[0], /click_color/);
+  assert.equal(state.paused, false);
+});
+
+test('runGuiLoop passes the policy coordSpace through to planStream', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([['DONE ok']], calls);
+  const { backend } = makeBackend({});
+  const result = await runGuiLoop({ goal: 'x', maxSteps: 2, timeoutMs: 10_000, planner, backend, coordSpace: 'normalized1000' });
+  assert.equal(result.status, 'done');
+  assert.equal(calls.plannerCalls[0].coordSpace, 'normalized1000');
+});
+
+test('medianMs computes the median for odd and even samples', () => {
+  assert.equal(medianMs([5]), 5);
+  assert.equal(medianMs([3, 1, 2]), 2);
+  assert.equal(medianMs([4, 1, 3, 2]), 2.5);
+  assert.equal(medianMs([]), undefined);
+  assert.equal(medianMs([10, 2, 8]), 8);
+});
+
+// ---------------------------------------------------------------------------
+// 4) gui_run via dispatcher: telemetry in _meta.guiTiming + policy coordSpace
+// ---------------------------------------------------------------------------
+
+test('gui_run exposes reflex telemetry in timing and _meta.guiTiming', async () => {
+  process.env.BRC_GUI_ENABLED = '1';
+  process.env.BRC_GUI_RUN = '1';
+  process.env.BRC_GUI_VLM_COORD_SPACE = 'normalized1000';
+  try {
+    const calls = { plannerCalls: [] };
+    const planner = scriptedPlanner([
+      ['CLICK_UIA "Save" type=Button', 'DONE saved'],
+    ], calls);
+    setGuiPlanner(planner);
+    const { backend } = makeBackend({ uiaFind: () => ({ matches: [uiaMatch('Save')], windowId: 'win-1', windowMatched: true }) });
+    setGuiBackend(backend);
+    resetGuiRunner();
+    const out = await callTool('gui_run', { goal: 'save the note', maxSteps: 3, timeoutMs: 10_000 });
+    assert.ok(!out.isError, JSON.stringify(out.content));
+    const data = out.structuredContent;
+    assert.equal(data.status, 'done');
+    assert.equal(data.timing.vlmCalls, 1);
+    assert.equal(data.timing.reflexActions, 1);
+    assert.equal(data.timing.reflexHits, 1);
+    assert.equal(data.timing.reflexMisses, 0);
+    assert.equal(typeof data.timing.reflexMedianMs, 'number');
+    assert.equal(out._meta.guiTiming.vlmCalls, 1);
+    assert.equal(out._meta.guiTiming.reflexHits, 1);
+    assert.equal(out._meta.guiTiming.reflexActions, 1);
+    assert.equal(out._meta.guiTiming.reflexMisses, 0);
+    assert.equal(calls.plannerCalls[0].coordSpace, 'normalized1000');
+  } finally {
+    delete process.env.BRC_GUI_ENABLED;
+    delete process.env.BRC_GUI_RUN;
+    delete process.env.BRC_GUI_VLM_COORD_SPACE;
+    setGuiPlanner(null);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5) WindowsNativeDriver plumbing (fake helper)
+// ---------------------------------------------------------------------------
+
+function makeDriver(envExtra = {}) {
+  const logPath = path.join(home, `helper-${Math.random().toString(16).slice(2)}.jsonl`);
+  const env = { ...process.env, FAKE_GUI_HELPER_LOG: logPath, ...envExtra };
+  const driver = new WindowsNativeDriver({ platform: 'win32', env, helperPath: fixture });
+  drivers.push(driver);
+  return { driver, logPath };
+}
+
+function readLog(logPath) {
+  if (!existsSync(logPath)) return [];
+  return readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+}
+
+test('WindowsNativeDriver.findColor maps the find_color request and response', async () => {
+  const { driver, logPath } = makeDriver();
+  const result = await driver.findColor({
+    rgb: [255, 0, 0], tolerance: 20, roi: { x: 1, y: 2, width: 300, height: 400 }, minPixels: 4, clusterRadius: 6,
+    prefer: 'nearest_center', maxResults: 1,
+  });
+  assert.equal(result.found, true);
+  assert.deepEqual(result.matches, [{ x: 400, y: 300, pixels: 120, bbox: { x: 360, y: 260, width: 80, height: 80 } }]);
+  assert.equal(result.windowId, '123456');
+  assert.equal(result.isPassword, false);
+  assert.equal(result.source, 'dxgi');
+  assert.equal(result.frameId, 'f_' + 'b'.repeat(16));
+  assert.equal(typeof result.scanMs, 'number');
+  const request = readLog(logPath).find((entry) => entry.cmd === 'find_color');
+  assert.deepEqual(request.rgb, [255, 0, 0]);
+  assert.deepEqual(request.roi, { x: 1, y: 2, width: 300, height: 400 });
+  assert.equal(request.tolerance, 20);
+  assert.equal(request.minPixels, 4);
+  assert.equal(request.clusterRadius, 6);
+  assert.equal(request.prefer, 'nearest_center');
+  assert.equal(request.maxResults, 1);
+});
+
+test('WindowsNativeDriver.findColor reports no match, window change and password focus', async () => {
+  const none = await makeDriver({ FAKE_GUI_HELPER_FIND_MODE: 'notfound' }).driver.findColor({ rgb: [255, 0, 0] });
+  assert.equal(none.found, false);
+  assert.deepEqual(none.matches, []);
+  const moved = await makeDriver({ FAKE_GUI_HELPER_FIND_MODE: 'window-changed' }).driver.findColor({ rgb: [255, 0, 0] });
+  assert.equal(moved.windowId, '999999');
+  const secret = await makeDriver({ FAKE_GUI_HELPER_FIND_MODE: 'password' }).driver.findColor({ rgb: [255, 0, 0] });
+  assert.equal(secret.isPassword, true);
+});
+
+test('WindowsNativeDriver.uiaFind maps the uia_find request and response', async () => {
+  const { driver, logPath } = makeDriver();
+  const result = await driver.uiaFind({ name: 'Save', exact: true, controlType: 'Button', windowId: '123456', maxResults: 1 });
+  assert.equal(result.windowId, '123456');
+  assert.equal(result.windowMatched, true);
+  assert.deepEqual(result.matches, [{
+    name: 'Save', controlType: 'button', x: 100, y: 200, width: 80, height: 30,
+    centerX: 140, centerY: 215, isPassword: false, enabled: true,
+  }]);
+  const request = readLog(logPath).find((entry) => entry.cmd === 'uia_find');
+  assert.deepEqual(request, { cmd: 'uia_find', name: 'Save', exact: true, controlType: 'Button', windowId: '123456', maxResults: 1 });
+
+  const missing = await makeDriver({ FAKE_GUI_HELPER_UIA_MODE: 'notfound' }).driver.uiaFind({ name: 'Gone' });
+  assert.deepEqual(missing.matches, []);
+  const changed = await makeDriver({ FAKE_GUI_HELPER_UIA_MODE: 'window-changed' }).driver.uiaFind({ name: 'Save' });
+  assert.equal(changed.windowMatched, false);
+  assert.equal(changed.windowId, '999999');
+  const secret = await makeDriver({ FAKE_GUI_HELPER_UIA_MODE: 'password' }).driver.uiaFind({ name: 'Save' });
+  assert.equal(secret.matches[0].isPassword, true);
+});

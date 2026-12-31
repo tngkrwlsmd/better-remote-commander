@@ -180,3 +180,27 @@ export function scanGuiSensitivity(input: unknown): GuiFinding {
   visit(input, 0);
   return { sensitive: reasons.size > 0, reasons: [...reasons].sort() };
 }
+
+// ---------------------------------------------------------------------------
+// Local reflex label classifier (CLICK_UIA control names)
+// ---------------------------------------------------------------------------
+
+/** Extra label rules for UIA controls a local reflex is about to click (payment / destructive). */
+const REFLEX_LABEL_RULES: Array<[RegExp, string]> = [
+  [/\b(?:delete|remove|erase|destroy|format|uninstall|reset|wipe|purchase|buy|pay|checkout|transfer|send\s+money)\b/i, 'gui_destructive_label'],
+  [/삭제|제거|초기화|포맷|탈퇴|해지|결제|구매|주문|송금|이체|출금|환불|입금|계좌이체/, 'gui_destructive_label'],
+];
+
+/**
+ * Classify a control label (UIA name / button text) that a local reflex would click.
+ * Combines the existing text rules of `scanGuiSensitivity` with reflex-only destructive/payment
+ * label rules. Reasons contain categories only, never the scanned label.
+ */
+export function scanGuiReflexLabel(label: string): GuiFinding {
+  const reasons = new Set<string>();
+  if (typeof label === 'string' && label.trim()) {
+    classifyText(label.slice(0, 512), reasons);
+    for (const [pattern, reason] of REFLEX_LABEL_RULES) if (pattern.test(label.slice(0, 512))) reasons.add(reason);
+  }
+  return { sensitive: reasons.size > 0, reasons: [...reasons].sort() };
+}

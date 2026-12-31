@@ -1,5 +1,22 @@
-//! Lightweight foreground window + UIA focused-element probe (`IsPassword` only; no tree walk).
+//! Lightweight foreground window + UIA focused-element probe (`IsPassword` only; no tree walk)
+//! and the `uia_find` local reflex search (visible, enabled controls by name / control type;
+//! never reads or returns a control value, password fields are only flagged).
+use crate::protocol::HelperError;
 use crate::rect::Rect;
+use crate::reflex::{UiaMatch, UiaQuery};
+#[cfg(windows)]
+use crate::reflex::{self, UiaNode};
+
+/// Result of a `uia_find` search inside the active (foreground) window.
+pub struct UiaFindResult {
+    pub window_id: String,
+    pub window_title: String,
+    /// False when the request pinned `windowId` but the foreground window is a different one.
+    pub window_matched: bool,
+    pub matches: Vec<UiaMatch>,
+    /// Number of UIA elements examined before filtering.
+    pub visited: usize,
+}
 
 /// Probe result for the foreground window and focused element.
 #[derive(Debug, Clone, Default)]
@@ -76,21 +93,15 @@ impl UiaProbe {
     pub fn probe(&mut self) -> ForegroundProbe {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::UI::Accessibility::UIA_IsPasswordPropertyId;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId};
 
         let mut out = ForegroundProbe { window_id: "0".into(), rect: Rect { x: 0, y: 0, width: 0, height: 0 }, ..Default::default() };
         unsafe {
             let hwnd = GetForegroundWindow();
             if !hwnd.is_invalid() {
-                out.window_id = format!("{}", hwnd.0 as isize as usize);
-                let len = GetWindowTextLengthW(hwnd).max(0) as usize;
-                if len > 0 {
-                    let mut buf = vec![0u16; len + 1];
-                    let copied = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
-                    out.title = String::from_utf16_lossy(&buf[..copied]);
-                }
+                let (window_id, title) = foreground_window_text(hwnd);
+                out.window_id = window_id;
+                out.title = title;
                 let mut rc = RECT::default();
                 if GetWindowRect(hwnd, &mut rc).is_ok() {
                     out.rect = Rect {
@@ -123,6 +134,111 @@ impl UiaProbe {
 #[cfg(windows)]
 fn variant_bool(value: &windows::core::VARIANT) -> Option<bool> {
     bool::try_from(value).ok()
+}
+
+#[cfg(windows)]
+fn foreground_window_text(hwnd: windows::Win32::Foundation::HWND) -> (String, String) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    let window_id = format!("{}", hwnd.0 as isize as usize);
+    let mut title = String::new();
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd).max(0) as usize;
+        if len > 0 {
+            let mut buf = vec![0u16; len + 1];
+            let copied = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
+            title = String::from_utf16_lossy(&buf[..copied]);
+        }
+    }
+    (window_id, title)
+}
+
+/// How many UIA descendants one `uia_find` search examines before filtering (bounds latency on
+/// very large windows).
+#[cfg(windows)]
+const UIA_FIND_MAX_ELEMENTS: usize = 2000;
+
+#[cfg(windows)]
+impl UiaProbe {
+    /// Search visible, enabled UIA controls in the foreground window (never reads values).
+    pub fn find(&mut self, query: &UiaQuery) -> Result<UiaFindResult, HelperError> {
+        use windows::core::VARIANT;
+        use windows::Win32::UI::Accessibility::{TreeScope_Descendants, UIA_ControlTypePropertyId};
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_invalid() {
+            return Err(HelperError::new("GUI_CAPTURE_FAILED", "no foreground window is available for a UIA search"));
+        }
+        let (window_id, window_title) = foreground_window_text(hwnd);
+        if let Some(expected) = query.window_id.as_deref() {
+            if expected != window_id {
+                return Ok(UiaFindResult {
+                    window_id,
+                    window_title,
+                    window_matched: false,
+                    matches: Vec::new(),
+                    visited: 0,
+                });
+            }
+        }
+        let automation = self.automation().ok_or_else(|| {
+            HelperError::new("GUI_UNSUPPORTED", "Windows UI Automation is not available in this session")
+        })?;
+        unsafe {
+            let root = automation
+                .ElementFromHandle(hwnd)
+                .map_err(|e| HelperError::new("GUI_CAPTURE_FAILED", format!("UIA ElementFromHandle failed: {}", e)))?;
+            let condition = match query.control_type {
+                Some(id) => automation
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id))
+                    .map_err(|e| HelperError::new("GUI_CAPTURE_FAILED", format!("UIA CreatePropertyCondition failed: {}", e)))?,
+                None => automation
+                    .CreateTrueCondition()
+                    .map_err(|e| HelperError::new("GUI_CAPTURE_FAILED", format!("UIA CreateTrueCondition failed: {}", e)))?,
+            };
+            let found = root
+                .FindAll(TreeScope_Descendants, &condition)
+                .map_err(|e| HelperError::new("GUI_CAPTURE_FAILED", format!("UIA FindAll failed: {}", e)))?;
+            let count = found.Length().unwrap_or(0).max(0) as usize;
+            let limit = count.min(UIA_FIND_MAX_ELEMENTS);
+            let mut nodes: Vec<UiaNode> = Vec::with_capacity(limit.min(64));
+            let mut visited = 0usize;
+            for i in 0..limit {
+                let Ok(element) = found.GetElement(i as i32) else { continue };
+                visited += 1;
+                let name = element.CurrentName().map(|text| text.to_string()).unwrap_or_default();
+                let control_type = element
+                    .CurrentControlType()
+                    .map(|id| reflex::control_type_name(id.0).to_string())
+                    .unwrap_or_else(|_| "unknown".to_string());
+                let rect = element.CurrentBoundingRectangle().unwrap_or_default();
+                let enabled = element.CurrentIsEnabled().map(|flag| flag.as_bool()).unwrap_or(false);
+                let offscreen = element.CurrentIsOffscreen().map(|flag| flag.as_bool()).unwrap_or(true);
+                // Only the IsPassword flag is read; a control's Value is never requested.
+                let is_password = element.CurrentIsPassword().map(|flag| flag.as_bool()).unwrap_or(false);
+                nodes.push(UiaNode {
+                    name,
+                    control_type,
+                    x: rect.left,
+                    y: rect.top,
+                    width: (rect.right - rect.left).max(0),
+                    height: (rect.bottom - rect.top).max(0),
+                    enabled,
+                    offscreen,
+                    is_password,
+                });
+            }
+            let matches = reflex::match_uia_nodes(&nodes, query);
+            Ok(UiaFindResult { window_id, window_title, window_matched: true, matches, visited })
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl UiaProbe {
+    pub fn find(&mut self, _query: &UiaQuery) -> Result<UiaFindResult, HelperError> {
+        Err(HelperError::new("GUI_UNSUPPORTED", "UIA control search requires the Windows helper"))
+    }
 }
 
 #[cfg(windows)]

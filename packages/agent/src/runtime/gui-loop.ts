@@ -27,13 +27,32 @@
  *     with GUI_STALE_STATE. `gui_act` keeps `stalePolicy: 'exact'` as its default.
  *   - Real timing is recorded per step and per run: ttftMs, streamTotalMs, firstActionMs,
  *     actionsExecuted (plus httpMs, tokenChunks, fallbackNonStreaming when available).
+ *
+ * Phase 4 — hybrid reflex architecture (cheap local reflexes, VLM only when needed):
+ *   - `CLICK_COLOR` runs a bounded local loop (backend.findColor + click) inside the active
+ *     window and `CLICK_UIA` resolves one control (backend.uiaFind + click) — no VLM round trip.
+ *   - The same guard order applies to reflex lines (stale probe before the first input,
+ *     sensitivity scan for CLICK_UIA labels, UIA IsPassword flags).
+ *   - Every reflex iteration re-checks interruptStatus (`GUI_PAUSED` waits for [재개],
+ *     `GUI_USER_INTERRUPTED` releases inputs and stops without retry) and pins the observed
+ *     foreground window: if the active window changes mid-reflex the reflex stops at once and
+ *     control returns to the VLM to re-plan.
+ *   - A colour reflex is capped by `max` (hard cap 50) and also hands control back to the VLM on
+ *     not_found / max / sensitive (password field focused) — the stream is closed and the next
+ *     step re-observes and asks the VLM with the fresh screen.
+ *   - Telemetry: vlmCalls, reflexActions, reflexHits, reflexMisses, reflexMedianMs,
+ *     reflexTotalMs in `timing` / `_meta.guiTiming` and step history.
  */
-import { GUI_LIMITS, scanGuiSensitivity } from 'brc-shared';
+import { GUI_LIMITS, scanGuiReflexLabel, scanGuiSensitivity } from 'brc-shared';
 import { AgentError } from './errors.js';
 import { parseGuiActions } from './gui-action-parser.js';
 import type { GuiAction } from './gui-actions.js';
-import type { GuiBackend, GuiInterruptState, GuiObservation, GuiObservationMode, GuiProbeResult } from './gui-drivers/types.js';
+import type { GuiCoordSpaceOption } from './gui-coords.js';
+import type {
+  GuiBackend, GuiColorResult, GuiInterruptState, GuiObservation, GuiObservationMode, GuiProbeResult, GuiUiaResult,
+} from './gui-drivers/types.js';
 import { checkPasswordFieldTyping } from './gui-drivers/password-guard.js';
+import { GUI_REFLEX_LIMITS, type GuiReflexColorTarget, type GuiReflexUiaTarget } from './gui-line-parser.js';
 import { isStreamingGuiPlanner, type GuiPlanHistoryEntry, type GuiPlanTiming, type GuiPlanner, type GuiPlannerInput, type GuiPlannerStreamEvent } from './gui-planner.js';
 import { GuiRunner } from './gui-runner.js';
 
@@ -48,6 +67,8 @@ export interface GuiRunOptions {
   allowSensitive?: boolean;
   /** Stream line-protocol planner events and execute immediately (default true when supported). */
   streaming?: boolean;
+  /** Planner coordinate space from policy ('auto' uses the planner's endpoint resolution). */
+  coordSpace?: GuiCoordSpaceOption;
   /** Cap on actions accepted from one planning step (default GUI_LIMITS.maxActionsPerCall). */
   maxActionsPerStep?: number;
   now?: () => number;
@@ -64,6 +85,18 @@ export interface GuiRunTiming extends GuiPlanTiming {
   streaming: boolean;
   /** Times the local user paused the run from the floating bar and resumed it ([재개]). */
   pauses?: number;
+  /** Planner (VLM) calls made in this run. */
+  vlmCalls?: number;
+  /** Local reflex directives processed (CLICK_COLOR / CLICK_UIA). */
+  reflexActions?: number;
+  /** Local reflex clicks that happened (no VLM round trip). */
+  reflexHits?: number;
+  /** Reflex directives that ended without a target (not_found / window_changed / sensitive / unsupported). */
+  reflexMisses?: number;
+  /** Median latency of one local reflex round trip (find + click), ms. */
+  reflexMedianMs?: number;
+  /** Total time spent in local reflex round trips, ms. */
+  reflexTotalMs?: number;
 }
 
 export interface GuiRunResult {
@@ -95,6 +128,27 @@ function isAbortLike(error: unknown): boolean {
   return e?.name === 'AbortError' || e?.name === 'TimeoutError' || e?.code === 'ABORT_ERR' || e?.code === 'CANCELLED' || e?.code === 'GUI_EMERGENCY_STOP';
 }
 
+/** Median of a list of millisecond measurements (linear midpoint for even counts). */
+export function medianMs(values: number[]): number | undefined {
+  if (!values.length) return undefined;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/** Outcome of one local reflex directive (CLICK_COLOR loop or CLICK_UIA single click). */
+interface ReflexOutcome {
+  status: 'done' | 'blocked' | 'paused' | 'interrupted' | 'failed' | 'unsupported';
+  hits: number;
+  misses: number;
+  latencies: number[];
+  stop?: 'max' | 'not_found' | 'window_changed' | 'sensitive' | 'clicked';
+  detail?: string;
+  code?: string;
+  reason?: string;
+  error?: string;
+}
+
 /**
  * Bound one planner call by the remaining gui_run time and the cancellation signal.
  * The planner receives an AbortSignal; even a planner that ignores it cannot stall the loop.
@@ -104,6 +158,7 @@ async function planWithLimits(
   input: GuiPlannerInput,
   remainingMs: number,
   outerSignal?: AbortSignal,
+  coordSpace?: GuiCoordSpaceOption,
 ): Promise<Awaited<ReturnType<GuiPlanner['plan']>>> {
   const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
@@ -126,7 +181,7 @@ async function planWithLimits(
         else outerSignal.addEventListener('abort', onAbort, { once: true });
       }
     });
-    return await Promise.race([planner.plan(input, { signal: controller.signal }), timeout, aborted]);
+    return await Promise.race([planner.plan(input, { signal: controller.signal, ...(coordSpace ? { coordSpace } : {}) }), timeout, aborted]);
   } finally {
     if (timer) clearTimeout(timer);
     if (outerSignal && onAbort) outerSignal.removeEventListener('abort', onAbort);
@@ -277,7 +332,11 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
   let lastObservation: GuiObservation | undefined;
   let lastFrameId: string | undefined;
   let executedActions = 0;
-  const runTiming: GuiRunTiming = { actionsExecuted: 0, staleRetries: 0, streaming: streamingEnabled };
+  const runTiming: GuiRunTiming = {
+    actionsExecuted: 0, staleRetries: 0, streaming: streamingEnabled,
+    vlmCalls: 0, reflexActions: 0, reflexHits: 0, reflexMisses: 0, reflexTotalMs: 0,
+  };
+  const reflexLatencies: number[] = [];
 
   const finish = (result: Omit<GuiRunResult, 'history' | 'observation' | 'executedActions' | 'timing'>): GuiRunResult => ({
     ...result, history, observation: lastObservation, executedActions, timing: runTiming,
@@ -316,6 +375,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
         let staleAgain = false;
         let pausedDuringStep = false;
         let pausedResumed = false;
+        const stepReflex = { vlmCalls: 0, actions: 0, hits: 0, misses: 0, totalMs: 0, latencies: [] as number[] };
 
         const staleDecision = (st: StaleProbeResult): 'retry' | 'escalate' | 'proceed' => {
           if (!st.stale) return 'proceed';
@@ -347,6 +407,162 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
               ]);
             } catch { /* iterator already finished */ }
           };
+
+          // --- Local reflex helpers (Phase 4): every click re-checks the local guard and window ---
+          const reflexGuard = async (): Promise<{ interrupted?: string; paused?: boolean }> => {
+            check();
+            if (now() > deadline) throw new AgentError('GUI_TIMEOUT', `gui_run timed out after ${timeoutMs} ms inside a local reflex; held inputs were released.`);
+            const status = await readGuiInterrupt(backend);
+            if (status?.triggered) return { interrupted: status.reason ?? 'user_button' };
+            if (status?.paused) return { paused: true };
+            return {};
+          };
+          const reflexClick = async (x: number, y: number): Promise<{ ok: true } | { ok: false; paused?: boolean; interrupted?: string; error?: string }> => {
+            try {
+              const outcomes = await backend.execute([{ type: 'click', x, y, button: 'left' }]);
+              const outcome = outcomes[0];
+              if (!outcome || !outcome.ok) return { ok: false, error: (outcome?.error ?? 'The reflex click failed.').slice(0, 300) };
+              return { ok: true };
+            } catch (error) {
+              const code = (error as { code?: string } | null)?.code;
+              const message = error instanceof Error ? error.message : String(error);
+              if (code === 'GUI_PAUSED') return { ok: false, paused: true };
+              if (code === 'GUI_USER_INTERRUPTED') return { ok: false, interrupted: message };
+              throw error;
+            }
+          };
+          const runColorReflex = async (target: GuiReflexColorTarget, current: GuiObservation): Promise<ReflexOutcome> => {
+            const latencies: number[] = [];
+            let hits = 0;
+            const result = (patch: Omit<ReflexOutcome, 'hits' | 'latencies'>): ReflexOutcome => ({ ...patch, hits, latencies });
+            if (typeof backend.findColor !== 'function') {
+              return result({ status: 'unsupported', misses: 1, detail: 'The active GUI driver does not provide a local find_color reflex.' });
+            }
+            const expectedWindow = current.windowId;
+            const maxClicks = Math.max(1, Math.min(GUI_REFLEX_LIMITS.maxClicksCap, target.maxClicks ?? GUI_REFLEX_LIMITS.defaultMaxClicks));
+            for (let i = 0; i < maxClicks; i++) {
+              const guard = await reflexGuard();
+              if (guard.interrupted) return result({ status: 'interrupted', misses: 0, reason: guard.interrupted });
+              if (guard.paused) return result({ status: 'paused', misses: 0 });
+              const startedAt = now();
+              const found: GuiColorResult = await backend.findColor({
+                rgb: target.rgb,
+                tolerance: target.tolerance,
+                minPixels: target.minPixels,
+                clusterRadius: target.clusterRadius,
+                prefer: target.prefer,
+                maxResults: 1,
+                ...(target.roi ? { roi: target.roi } : {}),
+              });
+              if (expectedWindow && found.windowId && found.windowId !== expectedWindow) {
+                return result({
+                  status: 'done', stop: 'window_changed', misses: 1,
+                  detail: `The active window changed during the colour reflex (expected ${expectedWindow}, current ${found.windowId}); control returns to the planner.`,
+                });
+              }
+              const match = found.found ? found.matches?.[0] : undefined;
+              if (!match) return result({ status: 'done', stop: 'not_found', misses: 1, detail: 'The colour reflex found no matching target and returned control to the planner.' });
+              if (found.isPassword && !options.allowSensitive) {
+                return result({ status: 'done', stop: 'sensitive', misses: 1, detail: 'A password field is focused; the colour reflex stopped and returned control to the planner.' });
+              }
+              const x = Math.round(match.x);
+              const y = Math.round(match.y);
+              const width = current.screen?.width ?? found.width;
+              const height = current.screen?.height ?? found.height;
+              if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || (width !== undefined && x >= width) || (height !== undefined && y >= height)) {
+                return result({ status: 'done', stop: 'not_found', misses: 1, detail: 'The colour match is outside the screen bounds; control returns to the planner.' });
+              }
+              const clicked = await reflexClick(x, y);
+              latencies.push(Math.max(0, now() - startedAt));
+              if (!clicked.ok) {
+                if (clicked.paused) return result({ status: 'paused', misses: 0 });
+                if (clicked.interrupted) return result({ status: 'interrupted', misses: 0, reason: clicked.interrupted });
+                return result({ status: 'failed', misses: 0, error: clicked.error });
+              }
+              hits += 1;
+            }
+            return result({ status: 'done', stop: 'max', misses: 0, detail: `The colour reflex reached its click cap (${maxClicks}); control returns to the planner.` });
+          };
+          const runUiaReflex = async (target: GuiReflexUiaTarget, current: GuiObservation): Promise<ReflexOutcome> => {
+            const latencies: number[] = [];
+            if (typeof backend.uiaFind !== 'function') {
+              return { status: 'unsupported', hits: 0, misses: 1, latencies, detail: 'The active GUI driver does not provide a local uia_find reflex.' };
+            }
+            const guard = await reflexGuard();
+            if (guard.interrupted) return { status: 'interrupted', hits: 0, misses: 0, latencies, reason: guard.interrupted };
+            if (guard.paused) return { status: 'paused', hits: 0, misses: 0, latencies };
+            const startedAt = now();
+            const found: GuiUiaResult = await backend.uiaFind({
+              name: target.name,
+              exact: target.exact,
+              ...(target.controlType ? { controlType: target.controlType } : {}),
+              ...(current.windowId ? { windowId: current.windowId } : {}),
+              maxResults: 1,
+            });
+            if (found.windowMatched === false || (current.windowId && found.windowId && found.windowId !== current.windowId)) {
+              return {
+                status: 'done', stop: 'window_changed', hits: 0, misses: 1, latencies,
+                detail: `The active window changed before the UIA reflex (expected ${current.windowId ?? '?'}, current ${found.windowId ?? '?'}); control returns to the planner.`,
+              };
+            }
+            const match = found.matches?.[0];
+            if (!match) {
+              return { status: 'done', stop: 'not_found', hits: 0, misses: 1, latencies, detail: `No visible enabled control matches "${target.name.slice(0, 80)}"; control returns to the planner.` };
+            }
+            if (!options.allowSensitive) {
+              if (match.isPassword) {
+                return {
+                  status: 'blocked', hits: 0, misses: 0, latencies, code: 'GUI_CONFIRMATION_REQUIRED',
+                  reason: 'The UIA reflex target is a password field (UIA IsPassword); owner confirmation is required (guiControl.allowSensitive).',
+                };
+              }
+              const label = scanGuiReflexLabel(match.name || target.name);
+              if (label.sensitive) {
+                return {
+                  status: 'blocked', hits: 0, misses: 0, latencies, code: 'GUI_CONFIRMATION_REQUIRED',
+                  reason: `The UIA reflex target "${(match.name || target.name).slice(0, 60)}" is a sensitive control (${label.reasons.join(', ')}); owner confirmation is required (guiControl.allowSensitive).`,
+                };
+              }
+            }
+            const x = Math.round(Number.isFinite(match.centerX) ? match.centerX : match.x + match.width / 2);
+            const y = Math.round(Number.isFinite(match.centerY) ? match.centerY : match.y + match.height / 2);
+            const width = current.screen?.width;
+            const height = current.screen?.height;
+            if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || (width !== undefined && x >= width) || (height !== undefined && y >= height)) {
+              return { status: 'done', stop: 'not_found', hits: 0, misses: 1, latencies, detail: 'The UIA control center is outside the screen bounds; control returns to the planner.' };
+            }
+            const clicked = await reflexClick(x, y);
+            latencies.push(Math.max(0, now() - startedAt));
+            if (!clicked.ok) {
+              if (clicked.paused) return { status: 'paused', hits: 0, misses: 0, latencies };
+              if (clicked.interrupted) return { status: 'interrupted', hits: 0, misses: 0, latencies, reason: clicked.interrupted };
+              return { status: 'failed', hits: 0, misses: 0, latencies, error: clicked.error };
+            }
+            return { status: 'done', stop: 'clicked', hits: 1, misses: 0, latencies, detail: `clicked UIA control "${(match.name || target.name).slice(0, 60)}" at (${x}, ${y})` };
+          };
+          const applyReflexOutcome = (outcome: ReflexOutcome): void => {
+            runTiming.reflexActions = (runTiming.reflexActions ?? 0) + 1;
+            stepReflex.actions += 1;
+            if (outcome.hits > 0) {
+              runTiming.reflexHits = (runTiming.reflexHits ?? 0) + outcome.hits;
+              stepReflex.hits += outcome.hits;
+              stepExecuted += outcome.hits;
+              executedActions += outcome.hits;
+              runTiming.actionsExecuted = executedActions;
+              stepTiming.actionsExecuted = stepExecuted;
+            }
+            if (outcome.misses > 0) {
+              runTiming.reflexMisses = (runTiming.reflexMisses ?? 0) + outcome.misses;
+              stepReflex.misses += outcome.misses;
+            }
+            for (const ms of outcome.latencies) {
+              stepReflex.latencies.push(ms);
+              stepReflex.totalMs += ms;
+              reflexLatencies.push(ms);
+              runTiming.reflexTotalMs = (runTiming.reflexTotalMs ?? 0) + ms;
+              runTiming.reflexMedianMs = medianMs(reflexLatencies);
+            }
+          };
           try {
             const remaining = Math.max(1, deadline - now());
             deadlineTimer = setTimeout(() => {
@@ -359,7 +575,9 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
               else outer.addEventListener('abort', onOuterAbort, { once: true });
               outerCleanup = () => outer.removeEventListener('abort', onOuterAbort);
             }
-            const stream = planner.planStream!(planInput, { signal: controller.signal, onTiming });
+            runTiming.vlmCalls = (runTiming.vlmCalls ?? 0) + 1;
+            stepReflex.vlmCalls += 1;
+            const stream = planner.planStream!(planInput, { signal: controller.signal, onTiming, ...(options.coordSpace ? { coordSpace: options.coordSpace } : {}) });
             iterator = stream[Symbol.asyncIterator]();
             let staleCheckPending = true; // before the first action dispatch of this attempt
 
@@ -401,8 +619,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
                 };
                 break;
               }
-              if (event.type !== 'action') continue;
-              const action = event.action;
+              if (event.type !== 'action' && event.type !== 'reflex_color' && event.type !== 'reflex_uia') continue;
               if (stepActions.length >= maxActionsPerStep) {
                 stepEscalated = {
                   code: 'GUI_PLANNER_FAILED',
@@ -412,7 +629,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
                 break;
               }
 
-              // Stale-state probe before the first dispatch of the step.
+              // Stale-state probe before the first input of the step (actions and reflex lines).
               if (staleCheckPending) {
                 staleCheckPending = false;
                 let stale: StaleProbeResult = { stale: false, window: false };
@@ -428,6 +645,61 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
                 }
                 stepTiming.firstActionMs = now() - planStarted;
               }
+
+              // Local reflex lines (CLICK_COLOR / CLICK_UIA): executed without a VLM round trip.
+              if (event.type === 'reflex_color') {
+                const target = event.target;
+                const summary = `click_color(${target.rgb.join(',')},tol=${target.tolerance},min=${target.minPixels},max=${target.maxClicks})`;
+                const outcome = await runColorReflex(target, observation);
+                applyReflexOutcome(outcome);
+                stepActions.push(`${summary}${outcome.hits ? ` -> ${outcome.hits} click(s)` : ''}${outcome.stop ? ` [${outcome.stop}]` : ''}`);
+                if (outcome.detail) stepNote = outcome.detail.slice(0, 500);
+                if (outcome.status === 'paused') { pausedDuringStep = true; break; }
+                if (outcome.status === 'interrupted') {
+                  throw new AgentError('GUI_USER_INTERRUPTED', outcome.reason ?? 'The local user interrupted GUI control; held inputs were released.');
+                }
+                if (outcome.status === 'failed') { stepFailed = true; stepFailureError = (outcome.error ?? 'GUI_ACTION_FAILED').slice(0, 200); break; }
+                // done (not_found / window_changed / sensitive / max) or unsupported: the colour reflex
+                // hands control back to the VLM — close this stream, the next step re-observes and re-plans.
+                break;
+              }
+              if (event.type === 'reflex_uia') {
+                const target = event.target;
+                const summary = `click_uia("${target.name.slice(0, 60)}"${target.controlType ? `,type=${target.controlType}` : ''})`;
+                if (!options.allowSensitive) {
+                  const labelFinding = scanGuiReflexLabel(target.name);
+                  if (labelFinding.sensitive) {
+                    stepActions.push(summary);
+                    stepEscalated = {
+                      code: 'GUI_CONFIRMATION_REQUIRED',
+                      reason: `The planner proposed a sensitive UIA control (${labelFinding.reasons.join(', ')}) which the agent rejected; owner confirmation is required (guiControl.allowSensitive).`,
+                      executedBeforeRejection: stepExecuted,
+                    };
+                    break;
+                  }
+                }
+                const outcome = await runUiaReflex(target, observation);
+                applyReflexOutcome(outcome);
+                stepActions.push(`${summary}${outcome.hits ? ` -> ${outcome.hits} click(s)` : ''}${outcome.stop ? ` [${outcome.stop}]` : ''}`);
+                if (outcome.status === 'blocked') {
+                  stepEscalated = {
+                    code: outcome.code ?? 'GUI_CONFIRMATION_REQUIRED',
+                    reason: outcome.reason ?? 'The UIA reflex target needs owner confirmation.',
+                    executedBeforeRejection: stepExecuted,
+                  };
+                  break;
+                }
+                if (outcome.status === 'paused') { pausedDuringStep = true; break; }
+                if (outcome.status === 'interrupted') {
+                  throw new AgentError('GUI_USER_INTERRUPTED', outcome.reason ?? 'The local user interrupted GUI control; held inputs were released.');
+                }
+                if (outcome.status === 'failed') { stepFailed = true; stepFailureError = (outcome.error ?? 'GUI_ACTION_FAILED').slice(0, 200); break; }
+                if (outcome.status === 'done' && outcome.stop === 'clicked') continue; // keep reading this plan (DONE may follow)
+                if (outcome.detail) stepNote = outcome.detail.slice(0, 500);
+                // not_found / window_changed / unsupported: hand control back to the VLM.
+                break;
+              }
+              const action = event.action;
 
               // Guards run on EVERY line BEFORE dispatch.
               if (!options.allowSensitive) {
@@ -493,7 +765,9 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
           }
         } else {
           // Buffered (non-streaming) planner: whole-batch guards keep the atomic semantics.
-          const plan = await planWithLimits(planner, planInput, Math.max(1, deadline - now()), options.signal);
+          runTiming.vlmCalls = (runTiming.vlmCalls ?? 0) + 1;
+          stepReflex.vlmCalls += 1;
+          const plan = await planWithLimits(planner, planInput, Math.max(1, deadline - now()), options.signal, options.coordSpace);
           stepTiming.ttftMs = now() - planStarted;
           stepTiming.streamTotalMs = now() - planStarted;
           stepNote = plan.note;
@@ -611,7 +885,18 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
           changed: observation.changed,
           ...(stepNote ? { note: stepNote.slice(0, 500) } : {}),
           ...(staleRetryUsed ? { staleRetry: true } : {}),
-          timing: { ...stepTiming, actionsExecuted: stepExecuted },
+          timing: {
+            ...stepTiming,
+            actionsExecuted: stepExecuted,
+            ...(stepReflex.vlmCalls ? { vlmCalls: stepReflex.vlmCalls } : {}),
+            ...(stepReflex.actions ? {
+              reflexActions: stepReflex.actions,
+              reflexHits: stepReflex.hits,
+              reflexMisses: stepReflex.misses,
+              reflexTotalMs: stepReflex.totalMs,
+              ...(stepReflex.latencies.length ? { reflexMedianMs: medianMs(stepReflex.latencies) } : {}),
+            } : {}),
+          },
         };
         if (stepEscalated) {
           stepEntry.error = stepEscalated.code;
