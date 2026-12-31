@@ -103,6 +103,14 @@ export interface GuiTiming {
   observeMs?: number;
   preCheckMs?: number;
   executeMs?: number;
+  /** Streaming planner timing surfaced by gui_run (see GuiRunTiming). */
+  httpMs?: number;
+  ttftMs?: number;
+  streamTotalMs?: number;
+  firstActionMs?: number;
+  actionsExecuted?: number;
+  tokenChunks?: number;
+  staleRetries?: number;
 }
 
 export interface GuiObservation {

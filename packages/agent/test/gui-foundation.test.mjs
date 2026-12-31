@@ -70,12 +70,14 @@ function fakeBackend(overrides = {}) {
 }
 
 test('GUI permissions are off by default and each switch is separate', () => {
-  assert.deepEqual(resolveGuiPolicy({}, {}), { enabled: false, observe: false, act: false, run: false, allowSensitive: false });
-  assert.deepEqual(resolveGuiPolicy({ guiEnabled: true }, {}), { enabled: true, observe: true, act: true, run: false, allowSensitive: false });
+  assert.deepEqual(resolveGuiPolicy({}, {}), { enabled: false, observe: false, act: false, run: false, allowSensitive: false, streaming: false });
+  assert.deepEqual(resolveGuiPolicy({ guiEnabled: true }, {}), { enabled: true, observe: true, act: true, run: false, allowSensitive: false, streaming: true });
   assert.deepEqual(resolveGuiPolicy({ guiEnabled: true, guiControl: { observe: false, act: false, run: true, allowSensitive: true } }, {}),
-    { enabled: true, observe: false, act: false, run: true, allowSensitive: true });
-  assert.deepEqual(resolveGuiPolicy({}, { BRC_GUI_ENABLED: '1', BRC_GUI_RUN: '1' }), { enabled: true, observe: true, act: true, run: true, allowSensitive: false });
+    { enabled: true, observe: false, act: false, run: true, allowSensitive: true, streaming: true });
+  assert.deepEqual(resolveGuiPolicy({}, { BRC_GUI_ENABLED: '1', BRC_GUI_RUN: '1' }), { enabled: true, observe: true, act: true, run: true, allowSensitive: false, streaming: true });
   assert.equal(resolveGuiPolicy({ guiEnabled: true }, { BRC_GUI_ACT: '0' }).act, false);
+  assert.equal(resolveGuiPolicy({ guiEnabled: true }, { BRC_GUI_STREAMING: '0' }).streaming, false);
+  assert.equal(resolveGuiPolicy({ guiEnabled: true, guiControl: { streaming: false } }, {}).streaming, false);
 });
 
 test('GUI tools are registered on the agent', () => {

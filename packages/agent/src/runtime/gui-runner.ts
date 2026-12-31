@@ -49,6 +49,7 @@ export interface GuiExecuteReport {
 interface FrameRecord {
   frameId: string;
   screenHash: string;
+  windowId?: string;
   tree?: GuiTreeNode[];
   image?: GuiFrameImage;
 }
@@ -189,6 +190,8 @@ export class GuiRunner {
   get repeatState(): { key?: string; count: number } { return { key: this.repeatKey, count: this.repeatCount }; }
   get cachedFrameCount(): number { return this.frames.size; }
   get cachedImageCount(): number { return [...this.frames.values()].filter((frame) => frame.image).length; }
+  /** Active window id recorded for a cached frame (for the window-only stale policy). */
+  frameWindowId(frameId: string): string | undefined { return this.frames.get(frameId)?.windowId; }
 
   private checkAbort(): void {
     this.cancelCheck();
@@ -302,7 +305,7 @@ export class GuiRunner {
 
     if (diff) observation.diff = diff;
     if (notes.length) observation.notes = notes;
-    this.recordFrame({ frameId: observation.frameId, screenHash: observation.screenHash, tree: observation.tree, image: currentImage });
+    this.recordFrame({ frameId: observation.frameId, screenHash: observation.screenHash, windowId: observation.windowId, tree: observation.tree, image: currentImage });
     this.lastFrameId = observation.frameId;
     this.lastScreenHash = observation.screenHash;
     return observation;

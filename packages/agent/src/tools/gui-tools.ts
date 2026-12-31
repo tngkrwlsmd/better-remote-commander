@@ -61,6 +61,7 @@ export const GuiActArgsSchema = z.object({
   observe: z.boolean().default(true).describe('Capture the final screen state after the batch.'),
   expectedFrameId: z.string().min(1).max(120).optional().describe('Stale-state guard: reject the batch if the current frameId differs (from gui_observe).'),
   expectedWindowId: z.string().min(1).max(200).optional().describe('Stale-state guard: reject the batch if the active window differs (needs a driver that reports windowId).'),
+  stalePolicy: z.enum(['exact', 'window']).default('exact').describe('How the stale-state guard compares the screen: exact (default) requires the frameId to match exactly; window ignores frameId changes and only verifies the active window (expectedWindowId, or the window recorded for expectedFrameId by gui_observe).'),
 }).strict();
 
 export function guiError(code: string, message: string, extra: Record<string, unknown> = {}): ToolResult {
@@ -280,10 +281,12 @@ export async function handleGuiAct(raw: unknown): Promise<ToolResult> {
   let preCheckMs: number | undefined;
   if (args.expectedFrameId || args.expectedWindowId) {
     const preCheckStarted = Date.now();
+    const windowOnly = args.stalePolicy === 'window';
     let current: Pick<GuiObservation, 'frameId' | 'windowId' | 'screenHash'>;
-    if (!args.expectedFrameId && args.expectedWindowId && typeof ready.backend.probe === 'function') {
+    const preferProbe = typeof ready.backend.probe === 'function' && (windowOnly || (!args.expectedFrameId && args.expectedWindowId));
+    if (preferProbe) {
       try {
-        const probe = await ready.backend.probe();
+        const probe = await ready.backend.probe!();
         current = { frameId: probe.frameId ?? '', windowId: probe.windowId, screenHash: probe.screenHash ?? '' };
       } catch (error) {
         if (error instanceof AgentError) throw error;
@@ -298,8 +301,31 @@ export async function handleGuiAct(raw: unknown): Promise<ToolResult> {
       current = baseline;
     }
     preCheckMs = Date.now() - preCheckStarted;
-    const stale = staleStateError(current, args);
-    if (stale) return stale;
+    if (windowOnly) {
+      // window policy: frameId changes (clock, cursor, spinner) are ignored; only the active window matters.
+      const expectedWindow = args.expectedWindowId
+        ?? (args.expectedFrameId ? runner.frameWindowId(args.expectedFrameId) : undefined)
+        ?? (baseline ? current.windowId : undefined);
+      if (expectedWindow) {
+        if (!current.windowId) {
+          return guiError('GUI_STALE_STATE', 'The active window cannot be verified: this driver does not report the active window. Call gui_observe and retry, or use stalePolicy exact.', {
+            expected: { windowId: expectedWindow }, current: { frameId: current.frameId, windowId: null },
+          });
+        }
+        if (current.windowId !== expectedWindow) {
+          return guiError('GUI_STALE_STATE', `The active window changed before the action: expected ${expectedWindow}, current ${current.windowId}. Call gui_observe again and re-plan.`, {
+            expected: { windowId: expectedWindow }, current: { frameId: current.frameId, windowId: current.windowId, screenHash: current.screenHash },
+          });
+        }
+      } else if (args.expectedFrameId && current.frameId !== args.expectedFrameId) {
+        // No window information is available at all: fall back to the exact frameId guard.
+        const stale = staleStateError(current, args);
+        if (stale) return stale;
+      }
+    } else {
+      const stale = staleStateError(current, args);
+      if (stale) return stale;
+    }
   }
 
   const executeStarted = Date.now();
@@ -367,6 +393,7 @@ export async function handleGuiRun(raw: unknown): Promise<ToolResult> {
     run = await runGuiLoop({
       backend: ready.backend, planner, goal: args.goal, maxSteps: args.maxSteps, timeoutMs,
       observeMode: args.observeMode, repeatLimit: args.repeatLimit, allowSensitive: policy.allowSensitive,
+      streaming: policy.streaming,
       signal: context?.signal, checkCancelled,
     });
   } finally {
@@ -377,6 +404,7 @@ export async function handleGuiRun(raw: unknown): Promise<ToolResult> {
   const summary: Record<string, unknown> = {
     status: run.status, steps: run.steps, maxSteps: args.maxSteps, timeoutMs, planner: planner.name,
     driver: ready.capabilities.driver, executedActions: run.executedActions, history: run.history,
+    ...(run.timing ? { timing: run.timing } : {}),
     ...(run.reason ? { reason: run.reason } : {}),
     ...(run.escalationCode ? { escalationCode: run.escalationCode } : {}),
     ...(run.observation ? { observation: publicObservation(run.observation) } : {}),
@@ -387,7 +415,7 @@ export async function handleGuiRun(raw: unknown): Promise<ToolResult> {
     return guiError('GUI_USER_INTERRUPTED', run.reason ?? 'The local user interrupted gui_run; held inputs were released and the run was stopped.', { ...summary, status: 'interrupted', interrupted: true });
   }
   if (run.status === 'error') return guiError('GUI_RUN_FAILED', run.reason ?? 'gui_run failed.', summary);
-  return finalizeGuiResult(summary, run.observation?.image, false);
+  return run.timing ? withGuiTiming(finalizeGuiResult(summary, run.observation?.image, false), run.timing) : finalizeGuiResult(summary, run.observation?.image, false);
 }
 
 export type { GuiActionOutcome };

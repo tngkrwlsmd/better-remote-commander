@@ -3,10 +3,12 @@
  *
  * Default is SAFE/DISABLED: nothing works until the owner enables GUI control on this device:
  *   agent config (config.json):  "guiEnabled": true
- *   optional: "guiControl": { "observe": true, "act": true, "run": false, "allowSensitive": false }
+ *   optional: "guiControl": { "observe": true, "act": true, "run": false, "allowSensitive": false, "streaming": true }
  *   environment overrides: BRC_GUI_ENABLED=1, BRC_GUI_OBSERVE=0|1, BRC_GUI_ACT=0|1,
- *                          BRC_GUI_RUN=1, BRC_GUI_ALLOW_SENSITIVE=1
- * Observe (read-only), input control, autonomous run and sensitive actions are separate switches.
+ *                          BRC_GUI_RUN=1, BRC_GUI_ALLOW_SENSITIVE=1, BRC_GUI_STREAMING=0|1
+ * Observe (read-only), input control, autonomous run, sensitive actions and streaming
+ * line-protocol execution are separate switches. Streaming is on by default: each line is guarded
+ * before dispatch and executed immediately; streaming=false buffers the whole plan atomically.
  */
 import type { ServerConfig } from '../core/config-manager.js';
 import { configManager } from '../core/config-manager.js';
@@ -17,6 +19,7 @@ export interface GuiPolicy {
   act: boolean;
   run: boolean;
   allowSensitive: boolean;
+  streaming: boolean;
 }
 
 function flag(value: unknown, envValue: string | undefined, fallback: boolean): boolean {
@@ -36,6 +39,7 @@ export function resolveGuiPolicy(config: ServerConfig = {}, env: NodeJS.ProcessE
     act: enabled && flag(control.act, env.BRC_GUI_ACT, true),
     run: enabled && flag(control.run, env.BRC_GUI_RUN, false),
     allowSensitive: enabled && flag(control.allowSensitive, env.BRC_GUI_ALLOW_SENSITIVE, false),
+    streaming: enabled && flag(control.streaming, env.BRC_GUI_STREAMING, true),
   };
 }
 
