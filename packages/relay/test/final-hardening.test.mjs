@@ -49,7 +49,7 @@ test('private patched agent download requires administrator session and returns 
   assert.equal((await fetch(base+route,{redirect:'manual'})).status,302);
   const login=await fetch(base+'/auth/login',{method:'POST',redirect:'manual',body:new URLSearchParams({username:'fixture',password:pw,returnTo:'/device/verify'})});
   assert.equal(login.status,302);const cookie=login.headers.get('set-cookie').split(';')[0];
-  const page=await fetch(base+'/device/verify',{headers:{cookie}});assert.equal(page.status,200);const verifyHtml=await page.text();assert.match(verifyHtml,/install\.ps1/);assert.match(verifyHtml,/install\.sh/);assert.doesNotMatch(verifyHtml,/20261211\.2|Node\.js 22\.13|보안 에이전트 다운로드/);
+  const page=await fetch(base+'/device/verify',{headers:{cookie}});assert.equal(page.status,200);const verifyHtml=await page.text();assert.match(verifyHtml,/install\.ps1/);assert.match(verifyHtml,/install\.sh/);assert.doesNotMatch(verifyHtml,/20261211|Node\.js|\bnpm\b|mai-rdc|duckdns|보안 에이전트 다운로드/i);
   const r=await fetch(base+route,{headers:{cookie}});assert.equal(r.status,200);assert.match(r.headers.get('content-disposition'),/brc-agent-2\.0\.18-security\.20261211\.2\.tgz/);assert.equal(r.headers.get('cache-control'),'no-store');
   assert.equal(createHash('sha256').update(Buffer.from(await r.arrayBuffer())).digest('hex'),createHash('sha256').update(artifact).digest('hex'));
  }finally{relay.http.closeAllConnections();await relay.close();}

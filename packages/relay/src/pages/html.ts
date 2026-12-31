@@ -92,15 +92,14 @@ export function deviceVerifyPage(prefill: string, error?: string, relayUrl = '')
     + (relay ? ' -Relay &quot;' + esc(relay) + '&quot;' : '') + ' -Name &quot;Windows-PC&quot;';
   const linuxInstall = 'curl -fsSL https://raw.githubusercontent.com/tngkrwlsmd/better-remote-commander/main/install.sh | bash -s --'
     + (relay ? ' --relay ' + esc(relay) : '') + ' --name &quot;Linux-PC&quot;';
-  return layout('Pair device', `<h1>컴퓨터 등록</h1><p>연결할 컴퓨터에서 에이전트를 설치하고 표시된 등록 코드를 승인하세요. 등록 코드는 15분 동안 유효합니다.</p>
-<div class="panel"><h2>새 기기 연결</h2><p>Node.js를 따로 설치하지 않아도 됩니다. 연결할 컴퓨터에서 아래 명령을 실행하면 최신 BRC 에이전트를 내려받아 설치하고 브라우저로 기기 승인 페이지를 엽니다. 승인을 마치면 로그인 시 자동 시작까지 설정됩니다.</p>
-<details><summary>Windows (PowerShell)</summary><p>PowerShell을 열고 다음 명령을 한 줄로 실행하세요.</p><pre id="win-install">${winInstall}</pre><button class="secondary" type="button" data-copy="win-install">설치 명령 복사</button></details>
-<details><summary>Linux (터미널)</summary><p>터미널을 열고 다음 명령을 실행하세요.</p><pre id="linux-install">${linuxInstall}</pre><button class="secondary" type="button" data-copy="linux-install">설치 명령 복사</button></details>
-<p>브라우저 승인 페이지가 열리지 않거나 승인을 나중에 하려면, 에이전트가 터미널에 표시한 등록 코드를 아래에 입력하세요.</p></div>
+  return layout('Pair device', `<h1>기기 등록</h1>
+<div class="panel"><h2>Windows (PowerShell)</h2><pre id="win-install">${winInstall}</pre><button class="secondary" type="button" data-copy="win-install">복사</button>
+<h2>Linux / WSL</h2><pre id="linux-install">${linuxInstall}</pre><button class="secondary" type="button" data-copy="linux-install">복사</button></div>
 ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
 <form method="post" action="/device/verify"><label for="pair-code">등록 코드</label>
 <input id="pair-code" class="code" name="user_code" value="${esc(prefill)}" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" required autofocus>
-<div class="row"><button class="primary" type="submit">계속</button><a class="btn secondary" href="/brc">관리 화면으로</a></div></form>`, 'auth');
+<p>등록 코드는 15분 동안 유효합니다.</p>
+<div class="row"><button class="primary" type="submit">확인</button></div></form>`, 'auth');
 }
 
 export interface DeviceApproveTarget { deviceId?: string; state?: 'new' | 'replace' | 'foreign'; existingName?: string | null }
