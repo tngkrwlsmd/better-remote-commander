@@ -20,8 +20,8 @@ import { AgentError } from '../errors.js';
 import type { GuiAction } from '../gui-actions.js';
 import { fitFrameToBudget, frameBudgetBytes, type FrameOutput } from './gui-image.js';
 import type {
-  GuiActionOutcome, GuiBackend, GuiCapabilities, GuiFrameImage, GuiObservation, GuiObservationMode, GuiObserveRequest,
-  GuiProbeResult, GuiRect,
+  GuiActionOutcome, GuiBackend, GuiCapabilities, GuiFrameImage, GuiInterruptState, GuiObservation, GuiObservationMode,
+  GuiObserveRequest, GuiOverlayState, GuiProbeResult, GuiRect,
 } from './types.js';
 
 export const WINDOWS_NATIVE_DRIVER_ID = 'windows-native';
@@ -58,8 +58,10 @@ export interface WindowsNativeDriverOptions {
   /** Per-command request timeouts in ms (tests shorten these). */
   timeouts?: Partial<Record<string, number>>;
   /**
-   * Optional visible cursor glide + click ripple while acting (`showCursor` request option).
-   * Defaults to the agent env flag BRC_GUI_SHOW_CURSOR (off = instant pointer jumps, max speed).
+   * Persistent AI cursor + floating control bar + cursor glide while acting (`showCursor` request
+   * option). Defaults to ON so anyone watching the screen always sees the AI cursor and the
+   * `[일시정지] [중단]` bar; `BRC_GUI_SHOW_CURSOR=0` (or `showCursor: false`) turns every visual
+   * overlay and glide off for benchmark mode (instant pointer jumps, max speed, zero overlay work).
    */
   showCursor?: boolean;
   /** Cursor glide duration in ms when showCursor is on (default 150, clamped 0-1000). */
@@ -135,7 +137,9 @@ export class WindowsNativeDriver implements GuiBackend {
     this.now = options.now ?? Date.now;
     this.fitFrame = options.fitFrame;
     this.onRestart = options.onRestart;
-    const envShowCursor = /^(?:1|true|on|yes)$/i.test((this.env.BRC_GUI_SHOW_CURSOR ?? '').trim());
+    // Visible AI cursor + control bar are the default; only an explicit 0/false/off/no disables them.
+    const rawShowCursor = (this.env.BRC_GUI_SHOW_CURSOR ?? '').trim();
+    const envShowCursor = rawShowCursor === '' ? true : /^(?:1|true|on|yes)$/i.test(rawShowCursor);
     this.showCursor = options.showCursor ?? envShowCursor;
     const rawGlide = options.glideMs ?? Number.parseInt(this.env.BRC_GUI_CURSOR_GLIDE_MS ?? '', 10);
     this.glideMs = Number.isFinite(rawGlide) && rawGlide >= 0 ? Math.min(1000, Math.round(rawGlide)) : undefined;
@@ -495,8 +499,8 @@ export class WindowsNativeDriver implements GuiBackend {
       }
       const header = response.header;
       if (header.ok !== true) {
-        // GUI_USER_INTERRUPTED lands here too: release held inputs once and stop without replaying the
-        // batch — the local user took over, so retrying would fight them.
+        // GUI_USER_INTERRUPTED / GUI_PAUSED land here too: release held inputs once and stop
+        // without replaying the batch — the local user took over (or paused) from the bar.
         await this.releaseAllInputs().catch(() => undefined);
         throw errorFromHeader(header, 'GUI_ACTION_FAILED');
       }
@@ -546,12 +550,31 @@ export class WindowsNativeDriver implements GuiBackend {
     try { await this.request({ cmd: 'interrupt_disarm' }); } catch { /* best effort */ }
   }
 
-  /** Current interrupt guard state reported by the helper. */
-  async interruptStatus(): Promise<Record<string, unknown>> {
+  /** Current interrupt guard + pause/resume + overlay state reported by the helper. */
+  async interruptStatus(): Promise<GuiInterruptState> {
     const response = await this.request({ cmd: 'interrupt_status' });
     const header = response.header;
     if (header.ok !== true) throw errorFromHeader(header, 'GUI_HELPER_FAILED');
-    return header;
+    const rawSeq = Number(header.resumeSeq);
+    const overlay = header.overlay && typeof header.overlay === 'object' ? header.overlay as Record<string, unknown> : undefined;
+    const parsedOverlay: GuiOverlayState | undefined = overlay
+      ? {
+        cursorVisible: overlay.cursorVisible === true,
+        controlBarVisible: overlay.controlBarVisible === true,
+        barState: typeof overlay.barState === 'string' ? overlay.barState : (overlay.controlBarVisible === true ? 'active' : 'hidden'),
+        excludeFromCapture: overlay.excludeFromCapture === true,
+      }
+      : undefined;
+    return {
+      armed: header.armed === true,
+      explicit: header.explicit === true,
+      triggered: header.triggered === true,
+      paused: header.paused === true,
+      resumeSeq: Number.isFinite(rawSeq) ? rawSeq : 0,
+      ...(typeof header.reason === 'string' ? { reason: header.reason } : {}),
+      available: header.available === true,
+      ...(parsedOverlay ? { overlay: parsedOverlay } : {}),
+    };
   }
 
   /** Stop the helper process (tests and shutdown). The next call respawns it lazily. */

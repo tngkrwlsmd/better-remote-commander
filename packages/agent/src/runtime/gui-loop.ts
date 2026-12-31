@@ -16,6 +16,11 @@
  *     that line is executed and `executedBeforeRejection` records earlier normal actions.
  *   - GUI_USER_INTERRUPTED from the driver aborts the stream, releases inputs and stops at once
  *     without retrying.
+ *   - Floating control bar pause/resume: `[일시정지]` (helper `GUI_PAUSED` or `paused: true` in the
+ *     guard status) aborts the active SSE stream immediately, drops every queued/unexecuted
+ *     action, and waits without counting a failure, step or retry; `[재개]` (`resumed`, `resumeSeq`
+ *     bumped) wakes the loop to re-observe the FRESH screen and re-plan from current state.
+ *     `[중단]` / Esc×2 / physical mouse from either state is a hard stop (GUI_USER_INTERRUPTED).
  *   - Stale-state policy: before the first action of a step a cheap `probe()` checks the active
  *     window and whether the desktop changed since the observation frame ("targets" policy inside
  *     gui_run). A stale result allows ONE re-observe + re-plan; a second window mismatch escalates
@@ -27,7 +32,7 @@ import { GUI_LIMITS, scanGuiSensitivity } from 'brc-shared';
 import { AgentError } from './errors.js';
 import { parseGuiActions } from './gui-action-parser.js';
 import type { GuiAction } from './gui-actions.js';
-import type { GuiBackend, GuiObservation, GuiObservationMode, GuiProbeResult } from './gui-drivers/types.js';
+import type { GuiBackend, GuiInterruptState, GuiObservation, GuiObservationMode, GuiProbeResult } from './gui-drivers/types.js';
 import { checkPasswordFieldTyping } from './gui-drivers/password-guard.js';
 import { isStreamingGuiPlanner, type GuiPlanHistoryEntry, type GuiPlanTiming, type GuiPlanner, type GuiPlannerInput, type GuiPlannerStreamEvent } from './gui-planner.js';
 import { GuiRunner } from './gui-runner.js';
@@ -57,6 +62,8 @@ export interface GuiRunTiming extends GuiPlanTiming {
   actionsExecuted: number;
   staleRetries: number;
   streaming: boolean;
+  /** Times the local user paused the run from the floating bar and resumed it ([재개]). */
+  pauses?: number;
 }
 
 export interface GuiRunResult {
@@ -126,17 +133,103 @@ async function planWithLimits(
   }
 }
 
-/** Race an async-iterator step against an AbortSignal so a non-cooperative stream cannot stall the loop. */
-function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted.', 'AbortError'));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => { reject(signal.reason ?? new DOMException('Aborted.', 'AbortError')); };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
-      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
-    );
+/** Poll interval (ms) for the floating-bar pause/resume state while paused or streaming. */
+function guiPausePollMs(): number {
+  const raw = Number.parseInt(process.env.BRC_GUI_PAUSE_POLL_MS ?? '', 10);
+  return Number.isFinite(raw) && raw >= 5 ? Math.min(1000, raw) : 120;
+}
+
+/**
+ * Read the helper's local guard status (paused / resumeSeq / triggered). Undefined when the
+ * backend has no guard (drivers without interruptStatus keep their old behavior).
+ */
+export async function readGuiInterrupt(backend: GuiBackend): Promise<GuiInterruptState | undefined> {
+  if (typeof backend.interruptStatus !== 'function') return undefined;
+  try {
+    const status = await backend.interruptStatus();
+    if (!status || typeof status !== 'object') return undefined;
+    const rawSeq = Number(status.resumeSeq);
+    return {
+      ...status,
+      paused: status.paused === true,
+      triggered: status.triggered === true,
+      resumeSeq: Number.isFinite(rawSeq) ? rawSeq : 0,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Outcome of waiting while the local user paused GUI control from the floating bar. */
+export type GuiPauseWait =
+  | { kind: 'resumed'; resumeSeq: number }
+  | { kind: 'interrupted'; reason?: string }
+  | { kind: 'timeout' };
+
+/**
+ * Wait while paused ([일시정지]): polls the helper's guard status. Resolves on resume ([재개]),
+ * hard stop ([중단] / Esc×2 / mouse → interrupted), or the run deadline (timeout); cancellation
+ * (abort / CANCELLED) throws from `check()`. Pausing never counts as a failure or retry.
+ */
+async function waitWhilePaused(
+  backend: GuiBackend,
+  now: () => number,
+  deadline: number,
+  check: () => void,
+  pollMs: number,
+): Promise<GuiPauseWait> {
+  for (;;) {
+    check();
+    if (now() > deadline) return { kind: 'timeout' };
+    const status = await readGuiInterrupt(backend);
+    if (status?.triggered) return { kind: 'interrupted', ...(status.reason ? { reason: status.reason } : {}) };
+    if (status && !status.paused) return { kind: 'resumed', resumeSeq: status.resumeSeq };
+    const remaining = Math.max(0, deadline - now());
+    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(pollMs, Math.max(1, remaining))));
+  }
+}
+
+type StreamNextOutcome =
+  | { kind: 'event'; result: IteratorResult<GuiPlannerStreamEvent> }
+  | { kind: 'paused' }
+  | { kind: 'stopped'; reason?: string };
+
+/**
+ * Await the next streamed planner event while also noticing a floating-bar pause / hard stop
+ * during an idle wait (the SSE stream may be silent while the model thinks).
+ */
+async function nextWithPauseCheck(
+  iterator: AsyncIterator<GuiPlannerStreamEvent>,
+  signal: AbortSignal,
+  backend: GuiBackend,
+  pollMs: number,
+): Promise<StreamNextOutcome> {
+  const next = iterator.next();
+  let settled = false;
+  next.then(() => { settled = true; }, () => { settled = true; });
+  const aborted = new Promise<never>((_, reject) => {
+    if (signal.aborted) { reject(signal.reason ?? new DOMException('Aborted.', 'AbortError')); return; }
+    signal.addEventListener('abort', () => reject(signal.reason ?? new DOMException('Aborted.', 'AbortError')), { once: true });
   });
+  // Keep the rejection observed even when the event wins the race (no unhandled rejection).
+  aborted.catch(() => undefined);
+  for (;;) {
+    const outcome = await Promise.race([
+      next.then((result) => ({ kind: 'event' as const, result })),
+      aborted,
+      new Promise<{ kind: 'tick' }>((resolve) => setTimeout(() => resolve({ kind: 'tick' }), pollMs)),
+    ]);
+    if (outcome.kind === 'event') return outcome;
+    if (signal.aborted) throw signal.reason ?? new DOMException('Aborted.', 'AbortError');
+    if (settled) {
+      // The event resolved while the timer ticked; chain to it instead of polling again.
+      const result = await next;
+      return { kind: 'event', result };
+    }
+    const status = await readGuiInterrupt(backend);
+    if (status?.triggered) return { kind: 'stopped', ...(status.reason ? { reason: status.reason } : {}) };
+    if (status?.paused) return { kind: 'paused' };
+  }
 }
 
 export interface StaleProbeResult {
@@ -180,6 +273,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
   const runner = new GuiRunner(backend, { repeatLimit: options.repeatLimit, checkCancelled: check, now, deadline });
   const history: GuiPlanHistoryEntry[] = [];
   const mode: GuiObservationMode = options.observeMode ?? 'hybrid';
+  const pausePollMs = guiPausePollMs();
   let lastObservation: GuiObservation | undefined;
   let lastFrameId: string | undefined;
   let executedActions = 0;
@@ -189,9 +283,10 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
     ...result, history, observation: lastObservation, executedActions, timing: runTiming,
   });
 
-  const observeStep = async (step: number, when: string): Promise<GuiObservation | GuiRunResult> => {
+  const observeStep = async (step: number, when: string, fresh = false): Promise<GuiObservation | GuiRunResult> => {
     check();
-    const observation = await runner.observe({ mode, includeImage: true, ...(lastFrameId ? { sinceFrameId: lastFrameId } : {}) });
+    // `fresh` drops sinceFrameId: after a pause/resume the screen is re-observed from scratch.
+    const observation = await runner.observe({ mode, includeImage: true, ...(!fresh && lastFrameId ? { sinceFrameId: lastFrameId } : {}) });
     lastObservation = observation;
     lastFrameId = observation.frameId;
     if (now() > deadline) return finish({ status: 'timeout', steps: step, reason: `gui_run timed out after ${timeoutMs} ms while ${when} ${step}.` });
@@ -219,6 +314,8 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
         let stepDone = false;
         let stepEscalated: { code: string; reason: string; executedBeforeRejection?: number } | undefined;
         let staleAgain = false;
+        let pausedDuringStep = false;
+        let pausedResumed = false;
 
         const staleDecision = (st: StaleProbeResult): 'retry' | 'escalate' | 'proceed' => {
           if (!st.stale) return 'proceed';
@@ -269,9 +366,20 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
             streamLoop: for (;;) {
               check();
               if (now() > deadline) throw new AgentError('GUI_TIMEOUT', `gui_run timed out after ${timeoutMs} ms while streaming step ${step}.`);
+              // Floating bar [일시정지] / [중단] between streamed lines without waiting for a tick.
+              const guardNow = await readGuiInterrupt(backend);
+              if (guardNow?.triggered) {
+                throw new AgentError('GUI_USER_INTERRUPTED', `The local user stopped GUI control (${guardNow.reason ?? 'user_button'}); held inputs were released and the run was stopped.`);
+              }
+              if (guardNow?.paused) { pausedDuringStep = true; break; }
               let next: IteratorResult<GuiPlannerStreamEvent>;
               try {
-                next = await raceAbort(iterator.next(), controller.signal);
+                const outcome = await nextWithPauseCheck(iterator, controller.signal, backend, pausePollMs);
+                if (outcome.kind === 'paused') { pausedDuringStep = true; break; }
+                if (outcome.kind === 'stopped') {
+                  throw new AgentError('GUI_USER_INTERRUPTED', `The local user stopped GUI control (${outcome.reason ?? 'user_button'}); held inputs were released and the run was stopped.`);
+                }
+                next = outcome.result;
               } catch (error) {
                 if (controller.signal.aborted) throw controller.signal.reason ?? error;
                 throw error;
@@ -349,6 +457,11 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
               try {
                 report = await runner.execute([action], { stopOnError: true });
               } catch (error) {
+                if ((error as { code?: string } | null)?.code === 'GUI_PAUSED') {
+                  // Paused from the floating bar: drop the rest of this stream (never replay it).
+                  pausedDuringStep = true;
+                  break;
+                }
                 if ((error as { code?: string } | null)?.code === 'GUI_STALE_STATE') {
                   const decision = staleDecision({ stale: true, window: false, reason: error instanceof Error ? error.message : undefined });
                   if (decision === 'retry') { staleAgain = true; break; }
@@ -422,7 +535,10 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
                 try {
                   report = await runner.execute(actions, { stopOnError: true });
                 } catch (error) {
-                  if ((error as { code?: string } | null)?.code === 'GUI_STALE_STATE') {
+                  if ((error as { code?: string } | null)?.code === 'GUI_PAUSED') {
+                    // Paused from the floating bar: the remaining batch is dropped, never replayed.
+                    pausedDuringStep = true;
+                  } else if ((error as { code?: string } | null)?.code === 'GUI_STALE_STATE') {
                     const again = staleDecision({ stale: true, window: false, reason: error instanceof Error ? error.message : undefined });
                     if (again === 'retry') staleAgain = true;
                     else stepEscalated = { code: 'GUI_STALE_STATE', reason: error instanceof Error ? error.message : 'The screen changed before acting.' };
@@ -449,6 +565,21 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
           }
         }
 
+        if (pausedDuringStep) {
+          // [일시정지]: the stream was aborted and its queued actions dropped. Wait for [재개]
+          // (resume) without counting a failure, step or retry; [중단] while paused is a hard stop.
+          runTiming.pauses = (runTiming.pauses ?? 0) + 1;
+          const waited = await waitWhilePaused(backend, now, deadline, check, pausePollMs);
+          if (waited.kind === 'interrupted') {
+            throw new AgentError('GUI_USER_INTERRUPTED', `The local user stopped GUI control (${waited.reason ?? 'user_button'}); held inputs were released and the run was stopped.`);
+          }
+          if (waited.kind === 'timeout') {
+            return finish({ status: 'timeout', steps: step, reason: `gui_run timed out after ${timeoutMs} ms while paused by the local user.` });
+          }
+          // Resumed: hand control back to the AI with a FRESH observation and a fresh plan.
+          pausedResumed = true;
+        }
+
         // Merge this attempt's timing into the run-level breakdown.
         if (stepTiming.httpMs !== undefined && runTiming.httpMs === undefined) runTiming.httpMs = stepTiming.httpMs;
         if (stepTiming.ttftMs !== undefined && runTiming.ttftMs === undefined) runTiming.ttftMs = stepTiming.ttftMs;
@@ -456,6 +587,14 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
         if (stepTiming.streamTotalMs !== undefined) runTiming.streamTotalMs = (runTiming.streamTotalMs ?? 0) + stepTiming.streamTotalMs;
         if (stepTiming.tokenChunks !== undefined) runTiming.tokenChunks = (runTiming.tokenChunks ?? 0) + stepTiming.tokenChunks;
         if (stepTiming.fallbackNonStreaming) runTiming.fallbackNonStreaming = true;
+
+        if (pausedResumed) {
+          // Re-observe the fresh screen and re-plan from current state in the same step.
+          const refreshed = await observeStep(step, 're-observing after resume in step', true);
+          if ('status' in refreshed) return refreshed;
+          observation = refreshed;
+          continue;
+        }
 
         if (staleAgain) {
           const refreshed = await observeStep(step, 're-observing step');

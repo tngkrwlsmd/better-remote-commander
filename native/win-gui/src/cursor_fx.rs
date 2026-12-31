@@ -1,13 +1,15 @@
-//! Optional visible cursor move + click indicator overlay (off by default, `BRC_GUI_SHOW_CURSOR=1`
-//! or the `showCursor` action option enables it).
+//! Visible cursor movement + click indicator helpers.
 //!
-//! When enabled, cursor movement glides along an eased path (~150 ms default) and clicks flash a
-//! tiny click-through, topmost, non-activating translucent ring at the click coordinates for about
-//! 260 ms. When disabled, input injection stays a single instant `SendInput` jump with zero extra
-//! work, so benchmarks keep their maximum speed. The overlay is a separate layered window
-//! (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) on
-//! its own short-lived thread: it never takes focus, never blocks input, never touches DXGI capture
-//! and is destroyed when the ring finishes.
+//! When `showCursor` is on (the default; `BRC_GUI_SHOW_CURSOR=0` or `showCursor:false` turns it off
+//! for benchmark mode) cursor movement glides along an eased path (~150 ms default) and the
+//! persistent AI cursor overlay (`crate::overlay`) follows every injected coordinate with a click
+//! pulse ring. When the overlay is not active (for example a single pulse without an active
+//! session) `show_click_ripple` falls back to a short-lived click-through, topmost, non-activating
+//! translucent ring window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
+//! WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) on its own thread for about 260 ms.
+//!
+//! When the cursor is disabled, input injection stays a single instant `SendInput` jump with zero
+//! extra work and no overlay window or thread is ever created, so benchmarks keep their speed.
 
 /// Default cursor glide duration in milliseconds when the visible cursor is enabled.
 pub const DEFAULT_GLIDE_MS: u32 = 150;
@@ -52,9 +54,15 @@ pub fn glide_step_count(duration_ms: u32) -> u32 {
     planned.clamp(2, 64)
 }
 
-/// Show a short-lived click ripple ring at screen coordinates (physical pixels). Never blocks.
+/// Flash a click ring at screen coordinates (physical pixels). Never blocks.
+///
+/// While the persistent AI cursor overlay is shown this drives its pulse ring; otherwise it falls
+/// back to a short-lived ripple window on its own thread.
 #[cfg(windows)]
 pub fn show_click_ripple(x: i32, y: i32) {
+    if crate::overlay::pulse(x, y) {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("brc-cursor-ripple".into())
         .spawn(move || unsafe {
@@ -65,7 +73,9 @@ pub fn show_click_ripple(x: i32, y: i32) {
 }
 
 #[cfg(not(windows))]
-pub fn show_click_ripple(_x: i32, _y: i32) {}
+pub fn show_click_ripple(x: i32, y: i32) {
+    let _ = crate::overlay::pulse(x, y);
+}
 
 #[cfg(windows)]
 mod overlay {

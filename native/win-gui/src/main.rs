@@ -13,6 +13,7 @@ mod hash;
 mod input;
 mod interrupt;
 mod keys;
+mod overlay;
 mod protocol;
 mod rect;
 mod session;
@@ -27,7 +28,9 @@ use std::time::Instant;
 struct HelperState {
     capture: capture::Capture,
     uia: uia::UiaProbe,
-    /// Visible cursor glide + click ripple for human-watched operation (off by default).
+    /// Visible persistent AI cursor + floating control bar + glide (on by default so a human
+    /// watching the screen always sees what the AI is doing; `BRC_GUI_SHOW_CURSOR=0` or
+    /// `showCursor:false` turns everything visual off for benchmark mode).
     show_cursor: bool,
     glide_ms: u32,
     click_ripple: bool,
@@ -35,7 +38,7 @@ struct HelperState {
 
 impl Default for HelperState {
     fn default() -> Self {
-        let show_cursor = env_flag("BRC_GUI_SHOW_CURSOR");
+        let show_cursor = env_flag_default_on("BRC_GUI_SHOW_CURSOR");
         let glide_ms = std::env::var("BRC_GUI_CURSOR_GLIDE_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -51,13 +54,11 @@ impl Default for HelperState {
     }
 }
 
-fn env_flag(name: &str) -> bool {
+/// Boolean env switch that defaults to ON unless the variable is explicitly 0/false/off/no.
+fn env_flag_default_on(name: &str) -> bool {
     match std::env::var(name) {
-        Ok(value) => {
-            let value = value.trim().to_ascii_lowercase();
-            matches!(value.as_str(), "1" | "true" | "on" | "yes")
-        }
-        Err(_) => false,
+        Ok(value) => !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => true,
     }
 }
 
@@ -67,6 +68,35 @@ fn options_json(state: &HelperState) -> Value {
         "glideMs": state.glide_ms,
         "clickRipple": state.click_ripple,
     })
+}
+
+/// Guard status plus the overlay state (same shape for every interrupt_* response).
+fn guard_value(status: interrupt::GuardStatus) -> Value {
+    let mut value = status.to_json();
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("overlay".into(), overlay::status_json());
+    }
+    value
+}
+
+fn overlay_show_at_cursor() {
+    let (_, _, _, cursor) = uia::screen_info();
+    overlay::show(cursor.0, cursor.1);
+}
+
+fn paused_response(session: &session::SessionInfo) -> (Value, Option<Vec<u8>>) {
+    let extra = json!({
+        "paused": true,
+        "resumeSeq": interrupt::resume_seq(),
+        "interrupted": false,
+        "outcomes": [],
+        "overlay": overlay::status_json(),
+        "session": session.to_json(),
+    });
+    error_response(
+        HelperError::new("GUI_PAUSED", "The local user paused GUI control from the floating bar; wait for [재개] (resume) and re-observe the screen."),
+        extra,
+    )
 }
 
 fn with_ok(mut value: Value, started: Instant) -> Value {
@@ -126,6 +156,8 @@ fn serve() {
             break;
         }
     }
+    // Helper exit: never leave the AI cursor or control bar on the desktop.
+    overlay::shutdown();
 }
 
 fn error_response(err: HelperError, extra: Value) -> (Value, Option<Vec<u8>>) {
@@ -156,7 +188,8 @@ fn handle_request(request: &Value, state: &mut HelperState) -> (Value, Option<Ve
                     "screen": { "width": w, "height": h, "scale": scale },
                     "cursor": { "x": cursor.0, "y": cursor.1 },
                     "options": options_json(state),
-                    "interrupt": interrupt::status().to_json(),
+                    "interrupt": guard_value(interrupt::status()),
+                    "overlay": overlay::status_json(),
                     "ms": ms(started),
                 }),
                 None,
@@ -166,6 +199,14 @@ fn handle_request(request: &Value, state: &mut HelperState) -> (Value, Option<Ve
             if let Some(flag) = request.get("showCursor").and_then(|v| v.as_bool()) {
                 state.show_cursor = flag;
                 state.click_ripple = flag;
+                if !flag {
+                    overlay::hide();
+                } else if interrupt::is_armed() && !overlay::is_active() {
+                    overlay_show_at_cursor();
+                    if interrupt::is_paused() {
+                        overlay::set_paused(true);
+                    }
+                }
             }
             if let Some(flag) = request.get("clickRipple").and_then(|v| v.as_bool()) {
                 state.click_ripple = flag;
@@ -174,20 +215,36 @@ fn handle_request(request: &Value, state: &mut HelperState) -> (Value, Option<Ve
                 state.glide_ms = glide.min(cursor_fx::MAX_GLIDE_MS as u64) as u32;
             }
             (
-                with_ok(json!({ "options": options_json(state), "interrupt": interrupt::status().to_json() }), started),
+                with_ok(json!({ "options": options_json(state), "interrupt": guard_value(interrupt::status()) }), started),
                 None,
             )
         }
-        "interrupt_arm" => (with_ok(interrupt::arm_explicit().to_json(), started), None),
-        "interrupt_disarm" => (with_ok(interrupt::disarm().to_json(), started), None),
-        "interrupt_status" => (with_ok(interrupt::status().to_json(), started), None),
+        "interrupt_arm" => {
+            let status = interrupt::arm_explicit();
+            if state.show_cursor && status.armed {
+                overlay_show_at_cursor();
+            }
+            (with_ok(guard_value(status), started), None)
+        }
+        "interrupt_disarm" => {
+            let status = interrupt::disarm();
+            overlay::hide();
+            (with_ok(guard_value(status), started), None)
+        }
+        "interrupt_status" => (with_ok(guard_value(interrupt::status()), started), None),
         "probe" => handle_probe(state, started),
         "capture" => handle_capture(request, state, started),
         "action" => handle_action(request, state),
-        "release_all" => match input::release_all() {
-            Ok(released) => (json!({ "ok": true, "released": released, "ms": ms(started) }), None),
-            Err(err) => error_response(err, json!({})),
-        },
+        "release_all" => {
+            // Releasing inputs ends a visual session; while paused the bar stays up for [재개]/[중단].
+            if !interrupt::is_paused() {
+                overlay::hide();
+            }
+            match input::release_all() {
+                Ok(released) => (json!({ "ok": true, "released": released, "ms": ms(started) }), None),
+                Err(err) => error_response(err, json!({})),
+            }
+        }
         "" => error_response(HelperError::new("INVALID_REQUEST", "missing 'cmd'"), json!({})),
         other => error_response(
             HelperError::new("INVALID_REQUEST", format!("unknown command '{}'", other.chars().take(32).collect::<String>())),
@@ -284,17 +341,29 @@ fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec
     let click_ripple = request.get("clickRipple").and_then(|v| v.as_bool()).unwrap_or(state.click_ripple);
     let options = input::ExecuteOptions { show_cursor, glide_ms, click_ripple };
 
+    // Paused from the floating bar: do not touch the desktop until the local user presses [재개].
+    if interrupt::is_paused() {
+        return paused_response(&info);
+    }
+
     // Local user emergency interrupt (Esc x2 within 1s / physical mouse move): the hooks are armed
     // just for this batch unless a session-wide guard is already held (gui_run).
     let already_armed = interrupt::is_armed();
     if !already_armed {
         interrupt::arm_auto();
     }
+    if show_cursor && !overlay::is_active() {
+        overlay_show_at_cursor();
+    }
     let outcomes = input::execute_actions_with(&actions, (w, h), &options);
     let triggered = interrupt::is_triggered();
     let reason = interrupt::reason();
-    if !already_armed {
+    let paused = interrupt::is_paused();
+    // A one-shot (auto-armed) batch that ended normally or was interrupted cleans up; a paused
+    // one-shot batch keeps its paused bar until [재개] / [중단].
+    if !already_armed && !(paused && !triggered) {
         interrupt::disarm();
+        overlay::hide();
     }
     let json_outcomes: Vec<Value> = outcomes
         .iter()
@@ -310,8 +379,10 @@ fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec
         })
         .collect();
     if triggered {
-        // The local user took over: release everything held and stop the batch without retrying.
+        // The local user took over: release everything held, hide the overlay and stop the batch
+        // without retrying.
         let _ = input::release_all();
+        overlay::hide();
         let message = format!(
             "The local user interrupted GUI control ({}); the batch was aborted and held inputs were released.",
             reason
@@ -323,6 +394,29 @@ fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec
                 "reason": reason,
                 "outcomes": json_outcomes,
                 "totalMs": ms(started),
+                "overlay": overlay::status_json(),
+                "session": info.to_json(),
+            }),
+        );
+    }
+    if paused {
+        // Soft pause: a session-wide guard (gui_run) keeps the paused bar for [재개] / [중단];
+        // an auto-armed one-shot batch cleans itself up.
+        if !already_armed {
+            interrupt::disarm();
+            overlay::hide();
+        }
+        let message = "The local user paused GUI control from the floating bar; wait for [재개] (resume) and re-observe the screen.".to_string();
+        return error_response(
+            HelperError::new("GUI_PAUSED", message),
+            json!({
+                "paused": true,
+                "resumeSeq": interrupt::resume_seq(),
+                "interrupted": false,
+                "reason": "pause_button",
+                "outcomes": json_outcomes,
+                "totalMs": ms(started),
+                "overlay": overlay::status_json(),
                 "session": info.to_json(),
             }),
         );
@@ -333,6 +427,7 @@ fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec
             "outcomes": json_outcomes,
             "interrupted": false,
             "totalMs": ms(started),
+            "overlay": overlay::status_json(),
             "session": info.to_json(),
         }),
         None,

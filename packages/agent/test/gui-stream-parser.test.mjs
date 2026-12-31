@@ -798,3 +798,174 @@ test('gui_act stalePolicy stays exact by default and window mode ignores frameId
     setGuiBackend(null);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Floating control bar: [일시정지] → [재개] pause/resume and pause → [중단] hard stop
+// ---------------------------------------------------------------------------
+
+test('floating bar [일시정지] mid-stream aborts the SSE stream, drops queued actions, waits, and [재개] resumes with a fresh observation and replan', async () => {
+  process.env.BRC_GUI_PAUSE_POLL_MS = '20';
+  const guard = { paused: false, triggered: false, resumeSeq: 0, reason: 'none' };
+  const server = await startChatServer(async (req, res, body, entry, index) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.socket?.setNoDelay?.(true);
+    if (index === 0) {
+      // Attempt 1: first action executes, the next streamed line is queued while the user
+      // pauses — it must be dropped (never executed, never replayed).
+      res.write(sseChunk('C 10 20\n'));
+      await sleep(15);
+      res.write(sseChunk('C 99 99\n'));
+      await waitFor(() => entry.closed, 3000, 'stream abort after [일시정지]');
+    } else {
+      // After [재개]: plan from the fresh screen.
+      res.write(sseChunk('C 30 40\n'));
+      await sleep(10);
+      res.write(sseChunk('DONE resumed and finished\n'));
+      res.end();
+    }
+  });
+  const calls = { observe: [], execute: [], succeeded: [], release: 0, armed: 0, disarmed: 0 };
+  let obsCount = 0;
+  const backend = {
+    id: 'fake-pause-stream',
+    async capabilities() {
+      return { driver: 'fake-pause-stream', platform: 'win32', status: 'ready', display: true, tree: false, image: true, input: true, permissions: 'granted' };
+    },
+    async observe(req = {}) {
+      calls.observe.push(req);
+      obsCount++;
+      return {
+        frameId: `f_pause_${obsCount}`, screenHash: String(obsCount).repeat(64).slice(0, 64), mode: 'image', requestedMode: req.mode ?? 'hybrid',
+        driver: 'fake-pause-stream', platform: 'win32', windowId: 'win-7', screen: { width: 1000, height: 800 }, capturedAt: Date.now(),
+      };
+    },
+    async execute(actions) {
+      calls.execute.push(actions.map((a) => `${a.type} ${a.x ?? ''} ${a.y ?? ''}`.trim()));
+      const action = actions[0];
+      if (action && action.type === 'click' && action.x === 99) {
+        // The floating bar [일시정지]: the helper paused and answered GUI_PAUSED for this action.
+        guard.paused = true;
+        setTimeout(() => { guard.paused = false; guard.resumeSeq += 1; }, 150); // [재개] after 150 ms
+        throw new AgentError('GUI_PAUSED', 'The local user paused GUI control from the floating bar; wait for [재개] (resume) and re-observe the screen.');
+      }
+      calls.succeeded.push(...actions.map((a) => `${a.type} ${a.x} ${a.y}`));
+      return actions.map((item, i) => ({ index: i, action: item, ok: true, ms: 1 }));
+    },
+    async releaseAllInputs() { calls.release++; },
+    async armInterrupt() { calls.armed++; },
+    async disarmInterrupt() { calls.disarmed++; },
+    async interruptStatus() {
+      return { armed: true, explicit: true, triggered: guard.triggered, paused: guard.paused, resumeSeq: guard.resumeSeq, reason: guard.reason, available: true };
+    },
+  };
+  const planner = new OpenAiCompatibleGuiPlanner({ baseUrl: server.url, model: 'm', apiKey: 'k', timeoutMs: 5000 });
+  process.env.BRC_GUI_ENABLED = '1';
+  process.env.BRC_GUI_RUN = '1';
+  setGuiBackend(backend);
+  resetGuiRunner();
+  setGuiPlanner(planner);
+  try {
+    const started = Date.now();
+    const out = await callTool('gui_run', { goal: 'do the task', maxSteps: 2, timeoutMs: 5000 });
+    assert.ok(!out.isError, JSON.stringify(out.content).slice(0, 800));
+    assert.equal(out.structuredContent.status, 'done');
+    assert.equal(out.structuredContent.steps, 1, 'the pause did not consume a step or retry');
+    assert.equal(out.structuredContent.history.length, 1);
+    assert.equal(out.structuredContent.history[0].ok, true);
+    assert.equal(out.structuredContent.timing.pauses, 1);
+    // Queued action C 99 99 was never executed: only the pre-pause action and the post-resume plan ran.
+    assert.deepEqual(calls.succeeded, ['click 10 20', 'click 30 40']);
+    assert.deepEqual(calls.execute, [['click 10 20'], ['click 99 99'], ['click 30 40']]);
+    // The paused SSE stream was aborted (server saw the close) and a second plan was requested.
+    await waitFor(() => server.requests.length === 2, 1000, 'second plan request after [재개]');
+    assert.equal(server.requests.length, 2, 'the stream was aborted and replanned once after resume');
+    await waitFor(() => server.requests[0].closed, 1000, 'first stream closed');
+    // Resume re-observed the FRESH screen (no sinceFrameId diff) and replanned in the same step.
+    assert.equal(calls.observe.length, 2);
+    assert.equal('sinceFrameId' in calls.observe[0], false);
+    assert.equal('sinceFrameId' in calls.observe[1], false, 'resume observation is fresh, not a diff');
+    assert.equal(calls.armed, 1);
+    assert.equal(calls.disarmed, 1);
+    assert.ok(Date.now() - started < 4000);
+  } finally {
+    delete process.env.BRC_GUI_PAUSE_POLL_MS;
+    setGuiPlanner(null);
+    setGuiBackend(null);
+    delete process.env.BRC_GUI_RUN;
+    delete process.env.BRC_GUI_ENABLED;
+    await server.close();
+  }
+});
+
+test('floating bar pause then [중단] hard stop returns GUI_USER_INTERRUPTED without replanning or replaying actions', async () => {
+  process.env.BRC_GUI_PAUSE_POLL_MS = '20';
+  const guard = { paused: false, triggered: false, resumeSeq: 0, reason: 'none' };
+  const server = await startChatServer(async (req, res, body, entry) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.socket?.setNoDelay?.(true);
+    res.write(sseChunk('C 10 20\n'));
+    await sleep(15);
+    res.write(sseChunk('C 99 99\n'));
+    await waitFor(() => entry.closed, 3000, 'stream abort after [중단]');
+  });
+  const calls = { execute: [], succeeded: [], release: 0, armed: 0, disarmed: 0 };
+  const backend = {
+    id: 'fake-pause-stop',
+    async capabilities() {
+      return { driver: 'fake-pause-stop', platform: 'win32', status: 'ready', display: true, tree: false, image: true, input: true, permissions: 'granted' };
+    },
+    async observe() {
+      return {
+        frameId: 'f_stop_1', screenHash: 'a'.repeat(64), mode: 'image', requestedMode: 'hybrid',
+        driver: 'fake-pause-stop', platform: 'win32', windowId: 'win-7', screen: { width: 1000, height: 800 }, capturedAt: Date.now(),
+      };
+    },
+    async execute(actions) {
+      calls.execute.push(...actions);
+      const action = actions[0];
+      if (action && action.type === 'click' && action.x === 99) {
+        // [일시정지] paused the helper, then the local user pressed [중단] while paused.
+        guard.paused = true;
+        setTimeout(() => { guard.triggered = true; guard.reason = 'user_button'; }, 120);
+        throw new AgentError('GUI_PAUSED', 'The local user paused GUI control from the floating bar; wait for [재개] (resume) and re-observe the screen.');
+      }
+      calls.succeeded.push(`${action.type} ${action.x} ${action.y}`);
+      return actions.map((item, i) => ({ index: i, action: item, ok: true, ms: 1 }));
+    },
+    async releaseAllInputs() { calls.release++; },
+    async armInterrupt() { calls.armed++; },
+    async disarmInterrupt() { calls.disarmed++; },
+    async interruptStatus() {
+      // Hard stop wins over the paused state, exactly like the helper.
+      return { armed: true, explicit: true, triggered: guard.triggered, paused: guard.paused, resumeSeq: guard.resumeSeq, reason: guard.reason, available: true };
+    },
+  };
+  const planner = new OpenAiCompatibleGuiPlanner({ baseUrl: server.url, model: 'm', apiKey: 'k', timeoutMs: 5000 });
+  process.env.BRC_GUI_ENABLED = '1';
+  process.env.BRC_GUI_RUN = '1';
+  setGuiBackend(backend);
+  resetGuiRunner();
+  setGuiPlanner(planner);
+  try {
+    const out = await callTool('gui_run', { goal: 'do the task', maxSteps: 3, timeoutMs: 5000 });
+    assert.equal(out.isError, true);
+    assert.equal(out.structuredContent.error.code, 'GUI_USER_INTERRUPTED');
+    assert.equal(out.structuredContent.status, 'interrupted');
+    assert.equal(out.structuredContent.interrupted, true);
+    assert.equal(out.structuredContent.escalationCode, 'GUI_USER_INTERRUPTED');
+    assert.equal(out.structuredContent.history.at(-1).error, 'GUI_USER_INTERRUPTED');
+    assert.deepEqual(calls.succeeded, ['click 10 20'], 'the queued action was never replayed after the hard stop');
+    assert.equal(server.requests.length, 1, 'no replan happened after [중단] while paused');
+    assert.ok(calls.release >= 1, 'held inputs were released');
+    assert.equal(calls.armed, 1);
+    assert.equal(calls.disarmed, 1, 'disarm hides the bar and cursor after the run');
+    await waitFor(() => server.requests[0].closed, 1000, 'first stream closed');
+  } finally {
+    delete process.env.BRC_GUI_PAUSE_POLL_MS;
+    setGuiPlanner(null);
+    setGuiBackend(null);
+    delete process.env.BRC_GUI_RUN;
+    delete process.env.BRC_GUI_ENABLED;
+    await server.close();
+  }
+});

@@ -43,21 +43,21 @@ The response header carries `payloadBytes`; when `hasPayload` is 1 exactly that 
 | `cmd` | Request fields | Response |
 | --- | --- | --- |
 | `status` | — | `version`, `protocol`, `session{sessionId,activeConsoleSessionId,interactive,desktopAccessible,reason}`, `screen{width,height,scale}`, `cursor` |
-| `probe` | — | `windowId` (foreground hwnd), `windowTitle`, `windowRect`, `pid`, `screen`, `cursor`, `isPassword` (UIA `UIA_IsPasswordPropertyId` on the focused element), `isPasswordKnown`, `changed` (DXGI dirty metadata since last capture, nullable), `frameId`/`screenHash` of the last captured frame, `session`, `ms` |
+| `probe` | — | `windowId` (foreground hwnd), `windowTitle`, `windowRect`, `pid`, `screen`, `cursor`, `isPassword` (UIA `UIA_IsPasswordPropertyId` on the focused element), `isPasswordKnown`, `changed` (a pending DXGI frame was consumed; it is kept for the next `capture()`, nullable), `frameId`/`screenHash` of the last captured frame, `session`, `ms` |
 | `capture` | `format` (`jpeg` default, `png`), `quality` (1-100, default 75), `includeImage` (default true) | `width`, `height`, `mimeType`, `encodedBytes`, `screenHash`, `frameId` (`f_<sha256[..16]>` of the cursor-free desktop pixels), `changed`, `dirtyRects`, `source` (`dxgi` or `gdi`), `cached`, `captureMs`, `encodeMs`, `totalMs`, window/session fields + JPEG/PNG payload |
-| `action` | `actions` (1-64 structured actions from `GuiActionSchema`), optional `showCursor` (bool), `glideMs` (0-1000), `clickRipple` (bool) | `outcomes[{index, ok, ms, error?}]`, `interrupted`, `totalMs`; on local takeover `ok:false` with `error.code = GUI_USER_INTERRUPTED`, `interrupted:true`, `reason` (`esc_double` / `mouse_move`) and the partial `outcomes` |
-| `release_all` | — | `released` (number of key/mouse-up events sent) |
-| `options` | optional `showCursor`, `clickRipple`, `glideMs` | current `options{showCursor, clickRipple, glideMs}` and the interrupt guard status |
-| `interrupt_arm` | — | `armed`, `explicit`, `triggered`, `reason`, `available`, `escWindowMs`, `mouseDeadzonePx`, `note` |
-| `interrupt_disarm` | — | same fields after unhooking (`triggered`/`reason` keep the last takeover until the next arm) |
+| `action` | `actions` (1-64 structured actions from `GuiActionSchema`), optional `showCursor` (bool), `glideMs` (0-1000), `clickRipple` (bool) | `outcomes[{index, ok, ms, error?}]`, `interrupted`, `totalMs`, `overlay`; on local takeover `ok:false` with `error.code = GUI_USER_INTERRUPTED`, `interrupted:true`, `reason` (`esc_double` / `mouse_move` / `user_button`) and the partial `outcomes`; on `[일시정지]` `ok:false` with `error.code = GUI_PAUSED`, `paused:true`, `resumeSeq` and the partial `outcomes` |
+| `release_all` | — | `released` (number of key/mouse-up events sent); hides the overlay unless paused (the paused bar stays up for `[재개]` / `[중단]`) |
+| `options` | optional `showCursor`, `clickRipple`, `glideMs` | current `options{showCursor, clickRipple, glideMs}`, the interrupt guard status and `overlay` |
+| `interrupt_arm` | — | `armed`, `explicit`, `triggered`, `reason`, `paused`, `resumeSeq`, `available`, `escWindowMs`, `mouseDeadzonePx`, `note`, `overlay{cursorVisible, controlBarVisible, barState, excludeFromCapture}`. With `showCursor` on it also shows the persistent AI cursor and the control bar |
+| `interrupt_disarm` | — | same fields after unhooking (`triggered`/`reason` keep the last takeover until the next arm); hides the overlay |
 | `interrupt_status` | — | same fields without changing anything |
 
 `action` types: `click` (x, y, button), `double_click`, `move`, `drag` (fromX/fromY/toX/toY),
 `scroll` (direction, amount, optional x/y), `type` (Unicode via `KEYEVENTF_UNICODE`), `key`
 (`ctrl+c`, `enter`, `alt+f4`, ... scan-code keys via `SendInput`), `wait` (ms).
 
-`status` additionally reports `options{showCursor, glideMs, clickRipple}` and the `interrupt` guard
-status.
+`status` additionally reports `options{showCursor, glideMs, clickRipple}`, the `interrupt` guard
+status (including `paused` / `resumeSeq` / `overlay`) and `overlay`.
 
 ## Behaviour notes
 
@@ -69,23 +69,54 @@ status.
 - **Capture**: DXGI Desktop Duplication (`AcquireNextFrame(0)`), hashed over cursor-free BGRA
   pixels; when DXGI is unavailable/fails it falls back to GDI `BitBlt`, and an unchanged frame
   returns the cached encoding. WIC writes the JPEG/PNG from a BGR24 conversion of the frame.
+  **Probe frame preservation**: `probe` peeks with `AcquireNextFrame(0)`; the frame it consumes
+  is copied into a pending slot (`ConsumedFrames`) that the next `capture` takes first, so
+  `probe() → changed:true` followed by `capture()` always returns the new frame instead of the
+  stale pre-change cache.
   **First-frame black guard**: right after `DuplicateOutput` Windows 11 can return an all-zero
   first frame; the helper detects it (`is_black_frame`), discards it and waits up to 120 ms once for
   a real frame. If none arrives (static desktop) or it is still black, that capture uses GDI
   `BitBlt` while the duplicator stays alive so the next desktop change resumes DXGI capture.
-- **Visible cursor (opt-in)**: off by default for maximum speed (instant `SendInput` jumps).
-  `BRC_GUI_SHOW_CURSOR=1` (or `showCursor: true` on an `action` request / `options` command) turns
-  on an eased cursor glide (~150 ms, `glideMs` / `BRC_GUI_CURSOR_GLIDE_MS`, 0 = instant) and a
-  tiny click-through, topmost, non-activating translucent ring at click coordinates
-  (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, shown
-  ~260 ms on its own short-lived thread). It never steals focus, never blocks input and is not
-  created at all when disabled, so DXGI capture and benchmarks are untouched.
+- **Persistent AI cursor + floating control bar (on by default)**: `showCursor` defaults to ON so
+  anyone watching the screen always sees the AI. While a session is armed (`interrupt_arm`, held by
+  `gui_run`) or an action batch runs with `showCursor`, one overlay thread (`brc-overlay`) shows two
+  layered windows:
+  - the **AI cursor** — a teal (`#1c8a82`) arrow with a hollow halo ring that follows every
+    injected `move` / `click` / `drag` / `scroll` coordinate (glide steps included), stays visible
+    between actions and flashes a ~260 ms expanding click ring. `WS_EX_LAYERED |
+    WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`: click-through, never
+    activates, never takes focus;
+  - the **control bar** anchored top-center of the primary monitor (scaled by DPI), non-activating
+    (`WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`), clickable only on its
+    two buttons (`WM_NCHITTEST` → `HTTRANSPARENT` everywhere else, `WM_MOUSEACTIVATE` →
+    `MA_NOACTIVATE`):
+    - active: `AI 제어 중 · Esc×2  [일시정지] [중단]`
+    - paused: `일시정지됨  [재개] [중단]`
+  Both call `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (best effort, Windows 10 2004+; the
+  error is ignored on older builds) so the helper's own DXGI/GDI screenshots never contain the AI
+  cursor or the bar while a human watching the monitor/RDP session sees both.
+  `BRC_GUI_SHOW_CURSOR=0` or `showCursor:false` turns the overlay, glide (default ~150 ms, `glideMs`
+  / `BRC_GUI_CURSOR_GLIDE_MS`, 0 = instant) and click ring completely off for benchmark mode
+  (instant `SendInput` jumps, no overlay thread or window created).
+  Injected input never presses bar buttons: every injected mouse event carries
+  `dwExtraInfo = INJECTED_EXTRA_INFO` and the bar ignores clicks while a `SendInput` is in flight.
+- **Floating bar pause / resume / hard stop**: `[일시정지]` puts the helper into a soft `paused`
+  state (separate from the hard stop `triggered`), calls `release_all` immediately, hides the AI
+  cursor and leaves the bar in `일시정지됨 [재개] [중단]`; running/next actions answer `GUI_PAUSED`.
+  `[재개]` clears `paused`, increments `resumeSeq`, re-seeds the physical mouse origin (so pointer
+  movement while paused never counts as a takeover), re-shows the AI cursor and restores the active
+  bar. `[중단]` is the same hard stop as `Esc`×2 (`reason: "user_button"`) from either state:
+  releases inputs and hides both windows.
 - **Local emergency interrupt / takeover**: while an action batch or an explicitly armed session
   (`interrupt_arm`, held by `gui_run`) is active, a watcher thread installs `WH_KEYBOARD_LL` and
   `WH_MOUSE_LL` and unhooks them right after. Physical **`Esc` pressed twice within 1 second**
   (held-key auto-repeat ignored) or **physical mouse movement beyond a 12 px deadzone** from the
   armed cursor position aborts the current action/batch, releases all held inputs
-  (`release_all`) and answers `GUI_USER_INTERRUPTED` (`reason`: `esc_double` / `mouse_move`).
+  (`release_all`), hides the overlay and answers `GUI_USER_INTERRUPTED` (`reason`: `esc_double` /
+  `mouse_move` / `user_button`). While the floating bar is visible a physical mouse move past the
+  deadzone defers the takeover for a short grace window (refreshed while moving, capped at 2 s) and
+  is cancelled once the pointer reaches the bar or a bar button is clicked, so the user can reach
+  `[일시정지]` / `[중단]` with the mouse; while paused, physical mouse movement never triggers.
   Injected input from the helper itself (`LLKHF_INJECTED` / `LLMHF_INJECTED`) is ignored, so the
   agent never interrupts itself.
 - **Input**: `SendInput` with scan codes (`KEYEVENTF_SCANCODE`) and Unicode typing; `release_all`

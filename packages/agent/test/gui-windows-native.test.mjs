@@ -376,29 +376,38 @@ test('oversized helper frames are shrunk to the frame budget and _meta.guiTiming
   setBackend(null);
 });
 
-test('showCursor option (and env flag) is passed to action requests and interrupt arm/disarm reach the helper', async () => {
+test('visible AI cursor + control bar are ON by default (showCursor:false or BRC_GUI_SHOW_CURSOR=0 opts out) and interrupt arm/status/disarm reach the helper', async () => {
+  // Default: execute asks the helper for the persistent AI cursor + control bar + glide.
+  const byDefault = makeDriver('normal');
+  await byDefault.driver.execute([{ type: 'move', x: 5, y: 6 }]);
+  const defaultAction = readLog(byDefault.logPath).find((req) => req.cmd === 'action');
+  assert.equal(defaultAction.showCursor, true);
+  assert.equal('glideMs' in defaultAction, false);
+
+  // Explicit benchmark opt-out (showCursor:false → zero overlay/glide overhead).
+  const off = makeDriver('normal', { options: { showCursor: false } });
+  await off.driver.execute([{ type: 'move', x: 5, y: 6 }]);
+  const offAction = readLog(off.logPath).find((req) => req.cmd === 'action');
+  assert.equal(offAction.showCursor, false);
+
+  // Custom glide duration is forwarded together with showCursor.
   const on = makeDriver('normal', { options: { showCursor: true, glideMs: 120 } });
   await on.driver.execute([{ type: 'click', x: 10, y: 20 }]);
   const onAction = readLog(on.logPath).find((req) => req.cmd === 'action');
   assert.equal(onAction.showCursor, true);
   assert.equal(onAction.glideMs, 120);
 
-  const off = makeDriver('normal');
-  await off.driver.execute([{ type: 'move', x: 5, y: 6 }]);
-  const offAction = readLog(off.logPath).find((req) => req.cmd === 'action');
-  assert.equal(offAction.showCursor, false);
-  assert.equal('glideMs' in offAction, false);
-
+  // Env opt-out disables the overlay; env glide duration still applies.
   const envLog = tempLog('log-showcursor-env.jsonl');
   const envDriver = new WindowsNativeDriver({
     platform: 'win32',
-    env: { ...process.env, FAKE_GUI_HELPER_LOG: envLog, BRC_GUI_SHOW_CURSOR: '1', BRC_GUI_CURSOR_GLIDE_MS: '90' },
+    env: { ...process.env, FAKE_GUI_HELPER_LOG: envLog, BRC_GUI_SHOW_CURSOR: '0', BRC_GUI_CURSOR_GLIDE_MS: '90' },
     helperPath: fixture,
   });
   driversToDispose.push(envDriver);
   await envDriver.execute([{ type: 'click', x: 1, y: 2 }]);
   const envAction = readLog(envLog).find((req) => req.cmd === 'action');
-  assert.equal(envAction.showCursor, true);
+  assert.equal(envAction.showCursor, false);
   assert.equal(envAction.glideMs, 90);
 
   const armed = await on.driver.armInterrupt();
@@ -406,6 +415,10 @@ test('showCursor option (and env flag) is passed to action requests and interrup
   const status = await on.driver.interruptStatus();
   assert.equal(status.armed, true);
   assert.equal(status.available, true);
+  assert.equal(status.paused, false);
+  assert.equal(status.triggered, false);
+  assert.equal(typeof status.resumeSeq, 'number');
+  assert.deepEqual(status.overlay, { cursorVisible: true, controlBarVisible: true, barState: 'active', excludeFromCapture: true });
   await on.driver.disarmInterrupt();
   const commands = readLog(on.logPath).map((req) => req.cmd);
   assert.ok(commands.includes('interrupt_arm'));
@@ -413,7 +426,49 @@ test('showCursor option (and env flag) is passed to action requests and interrup
   assert.ok(commands.includes('interrupt_disarm'));
   on.driver.dispose();
   off.driver.dispose();
+  byDefault.driver.dispose();
   envDriver.dispose();
+});
+
+test('floating bar pause ([일시정지] → 일시정지됨) and [중단] user_button surface through the driver', async () => {
+  process.env.BRC_GUI_ENABLED = '1';
+  // Paused: interruptStatus reports paused + resumeSeq + the paused bar (cursor hidden), and an
+  // action answers GUI_PAUSED without being replayed.
+  const paused = makeDriver('paused');
+  const pausedStatus = await paused.driver.interruptStatus();
+  assert.equal(pausedStatus.paused, true);
+  assert.equal(pausedStatus.triggered, false);
+  assert.equal(pausedStatus.resumeSeq, 0);
+  assert.deepEqual(pausedStatus.overlay, { cursorVisible: false, controlBarVisible: true, barState: 'paused', excludeFromCapture: true });
+  await assert.rejects(
+    () => paused.driver.execute([{ type: 'click', x: 5, y: 5 }]),
+    (error) => error.code === 'GUI_PAUSED' && /paused/.test(error.message),
+  );
+  const pausedLog = readLog(paused.logPath);
+  assert.equal(pausedLog.filter((req) => req.cmd === 'action').length, 1, 'the paused action was not retried');
+  assert.ok(pausedLog.some((req) => req.cmd === 'release_all'), 'held inputs were released on pause');
+  setBackend(paused.driver);
+  resetRunner();
+  const act = await callTool('gui_act', { actions: [{ type: 'click', x: 10, y: 10 }], observe: false });
+  assert.equal(act.isError, true);
+  assert.equal(act.structuredContent.error.code, 'GUI_PAUSED');
+  assert.equal(act.structuredContent.status, 'paused');
+  assert.equal(act.structuredContent.paused, true);
+  paused.driver.dispose();
+
+  // Hard stop ([중단] button): reason user_button, GUI_USER_INTERRUPTED, cursor and bar hidden.
+  const stopped = makeDriver('user_button');
+  const stopStatus = await stopped.driver.interruptStatus();
+  assert.equal(stopStatus.triggered, true);
+  assert.equal(stopStatus.reason, 'user_button');
+  assert.deepEqual(stopStatus.overlay, { cursorVisible: false, controlBarVisible: false, barState: 'hidden', excludeFromCapture: false });
+  await assert.rejects(
+    () => stopped.driver.execute([{ type: 'click', x: 5, y: 5 }]),
+    (error) => error.code === 'GUI_USER_INTERRUPTED' && /user_button/.test(error.message),
+  );
+  stopped.driver.dispose();
+  setBackend(null);
+  delete process.env.BRC_GUI_ENABLED;
 });
 
 test('GUI_USER_INTERRUPTED stops the batch without retry, releases inputs and surfaces in gui_act and gui_run', async () => {

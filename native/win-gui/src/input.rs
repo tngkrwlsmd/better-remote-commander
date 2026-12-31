@@ -2,8 +2,36 @@
 use crate::cursor_fx;
 use crate::interrupt;
 use crate::keys::parse_combo;
+use crate::overlay;
 use crate::protocol::HelperError;
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// `dwExtraInfo` stamped on every injected mouse event. The floating control bar ignores clicks
+/// that carry this marker (and clicks arriving while `is_injecting()` is true), so the agent's
+/// own `SendInput` can never press `[일시정지]` / `[재개]` / `[중단]`.
+pub const INJECTED_EXTRA_INFO: usize = 0x4252_4301;
+static INJECT_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// True while a `SendInput` call from this helper is in flight.
+pub fn is_injecting() -> bool {
+    INJECT_DEPTH.load(Ordering::SeqCst) > 0
+}
+
+struct InjectGuard;
+
+impl InjectGuard {
+    fn enter() -> Self {
+        INJECT_DEPTH.fetch_add(1, Ordering::SeqCst);
+        InjectGuard
+    }
+}
+
+impl Drop for InjectGuard {
+    fn drop(&mut self) {
+        INJECT_DEPTH.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Optional cursor visibility/glide settings for one action request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +54,15 @@ fn interrupted_message() -> String {
     format!("GUI_USER_INTERRUPTED: the local user interrupted GUI control ({})", interrupt::reason())
 }
 
+fn paused_message() -> String {
+    "GUI_PAUSED: the local user paused GUI control from the floating bar".to_string()
+}
+
+/// True when the local user stopped (hard stop) or paused control; either ends the batch.
+pub fn control_stopped() -> bool {
+    interrupt::is_triggered() || interrupt::is_paused()
+}
+
 fn animate(options: &ExecuteOptions) -> bool {
     options.show_cursor && options.glide_ms > 0
 }
@@ -36,12 +73,15 @@ fn ripple(options: &ExecuteOptions, x: i32, y: i32) {
     }
 }
 
-/// Sleep up to `ms` in short slices so a local user interrupt stops a `wait` action promptly.
+/// Sleep up to `ms` in short slices so a local user interrupt or pause stops a `wait` promptly.
 fn sleep_interruptible(ms: u64) -> Result<(), String> {
     let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
     loop {
         if interrupt::is_triggered() {
             return Err(interrupted_message());
+        }
+        if interrupt::is_paused() {
+            return Err(paused_message());
         }
         let now = std::time::Instant::now();
         if now >= end {
@@ -72,11 +112,11 @@ pub fn execute_actions(actions: &[Value], screen: (u32, u32)) -> Vec<ActionOutco
 }
 
 /// Execute the request's actions sequentially. Never panics on malformed action objects.
-/// Stops early when the local user interrupt guard is triggered.
+/// Stops early when the local user interrupt guard is triggered or control is paused.
 pub fn execute_actions_with(actions: &[Value], screen: (u32, u32), options: &ExecuteOptions) -> Vec<ActionOutcome> {
     let mut outcomes = Vec::with_capacity(actions.len());
     for (index, action) in actions.iter().enumerate() {
-        if interrupt::is_triggered() {
+        if control_stopped() {
             break;
         }
         let started = std::time::Instant::now();
@@ -88,7 +128,7 @@ pub fn execute_actions_with(actions: &[Value], screen: (u32, u32), options: &Exe
             ms: started.elapsed().as_secs_f64() * 1000.0,
             error,
         });
-        if interrupt::is_triggered() {
+        if control_stopped() {
             break;
         }
     }
@@ -99,6 +139,9 @@ fn perform(action: &Value, screen: (u32, u32), options: &ExecuteOptions) -> Resu
     let result = perform_inner(action, screen, options);
     if interrupt::is_triggered() {
         return Err(interrupted_message());
+    }
+    if interrupt::is_paused() {
+        return Err(paused_message());
     }
     result
 }
@@ -184,6 +227,11 @@ pub fn release_all() -> Result<usize, HelperError> {
     win::release_all()
 }
 
+/// Current physical pointer position (screen pixels).
+pub fn cursor_position() -> (i32, i32) {
+    win::cursor_position()
+}
+
 // Helper so `perform` reads cleanly for key combos.
 
 #[cfg(windows)]
@@ -204,6 +252,7 @@ mod win {
         if inputs.is_empty() {
             return Ok(());
         }
+        let _guard = InjectGuard::enter();
         let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent as usize != inputs.len() {
             let err = unsafe { windows::Win32::Foundation::GetLastError() };
@@ -232,7 +281,7 @@ mod win {
                     mouseData: data,
                     dwFlags: MOUSE_EVENT_FLAGS(flags),
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: INJECTED_EXTRA_INFO,
                 },
             },
         }
@@ -314,7 +363,7 @@ mod win {
     }
 
     /// Glide the pointer along the eased path from its current position to (x, y) over
-    /// `duration_ms`, checking the local user interrupt flag between steps.
+    /// `duration_ms`, checking the local user interrupt/pause state between steps.
     pub fn mouse_move_glide(x: i32, y: i32, screen: (u32, u32), duration_ms: u32) -> Result<(), String> {
         if duration_ms == 0 {
             return mouse_move(x, y, screen);
@@ -331,6 +380,9 @@ mod win {
             if interrupt::is_triggered() {
                 return Err(interrupted_message());
             }
+            if interrupt::is_paused() {
+                return Err(paused_message());
+            }
             let elapsed = (step as f64) * duration / (steps as f64);
             let (gx, gy) = cursor_fx::glide_point(from, to, elapsed, duration);
             mouse_move(gx, gy, screen)?;
@@ -345,7 +397,10 @@ mod win {
 
     pub fn mouse_move(x: i32, y: i32, screen: (u32, u32)) -> Result<(), String> {
         let (nx, ny) = absolute(x, y, screen);
-        send(&[mouse_input(MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0, nx, ny, 0)])
+        send(&[mouse_input(MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0, nx, ny, 0)])?;
+        // Keep the persistent AI cursor overlay glued to every injected coordinate.
+        overlay::move_to(x, y);
+        Ok(())
     }
 
     pub fn mouse_click(x: i32, y: i32, button: &str, screen: (u32, u32)) -> Result<(), String> {
@@ -355,7 +410,9 @@ mod win {
             mouse_input(MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0, nx, ny, 0),
             mouse_input(down, 0, 0, 0),
             mouse_input(up, 0, 0, 0),
-        ])
+        ])?;
+        overlay::move_to(x, y);
+        Ok(())
     }
 
     pub fn mouse_double_click(x: i32, y: i32, screen: (u32, u32)) -> Result<(), String> {
@@ -365,6 +422,7 @@ mod win {
             mouse_input(MOUSEEVENTF_LEFTDOWN.0, 0, 0, 0),
             mouse_input(MOUSEEVENTF_LEFTUP.0, 0, 0, 0),
         ])?;
+        overlay::move_to(x, y);
         std::thread::sleep(std::time::Duration::from_millis(35));
         send(&[
             mouse_input(MOUSEEVENTF_LEFTDOWN.0, 0, 0, 0),
@@ -380,14 +438,18 @@ mod win {
                 mouse_input(MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0, nx1, ny1, 0),
                 mouse_input(MOUSEEVENTF_LEFTDOWN.0, 0, 0, 0),
             ])?;
+            overlay::move_to(x1, y1);
             let steps = 8;
             for step in 1..=steps {
-                if interrupt::is_triggered() {
+                if control_stopped() {
                     break;
                 }
                 let nx = nx1 + ((nx2 - nx1) * step) / steps;
                 let ny = ny1 + ((ny2 - ny1) * step) / steps;
                 send(&[mouse_input(MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0, nx, ny, 0)])?;
+                let px = x1 + ((x2 - x1) * step) / steps;
+                let py = y1 + ((y2 - y1) * step) / steps;
+                overlay::move_to(px, py);
                 std::thread::sleep(std::time::Duration::from_millis(8));
             }
             Ok(())

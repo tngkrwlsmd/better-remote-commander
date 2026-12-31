@@ -37,6 +37,50 @@ pub fn is_black_frame(pixels: &[u8], width: u32, height: u32) -> bool {
     true
 }
 
+/// Holds a desktop frame consumed by `probe()` (the zero-wait DXGI peek) until the next
+/// `capture()` takes it.
+///
+/// `peek_change()` calls `AcquireNextFrame(0)` + `ReleaseFrame()` to answer "did the desktop
+/// change?". Previously that discarded the only copy of the new frame, so a `capture()` right
+/// after a `probe()` that reported `changed: true` timed out (`Grab::Unchanged`) and returned the
+/// stale pre-change cache. Now the grabbed pixels are stashed here and `grab()` takes them before
+/// asking DXGI for another frame, so probe → capture always returns the new frame. Generic so the
+/// hand-off is unit-tested on every OS.
+pub struct ConsumedFrames<T> {
+    pending: Option<T>,
+}
+
+impl<T> Default for ConsumedFrames<T> {
+    fn default() -> Self {
+        Self { pending: None }
+    }
+}
+
+impl<T> ConsumedFrames<T> {
+    pub fn new() -> Self {
+        Self { pending: None }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Record one zero-wait peek: `peeked` is `Some(frame)` when a new desktop frame was consumed.
+    /// Returns whether the desktop changed since the last capture.
+    pub fn record_peek(&mut self, peeked: Option<T>) -> bool {
+        if let Some(frame) = peeked {
+            self.pending = Some(frame);
+            return true;
+        }
+        self.pending.is_some()
+    }
+
+    /// `capture()`: hand out the frame stashed by the last peek before asking DXGI for another.
+    pub fn take(&mut self) -> Option<T> {
+        self.pending.take()
+    }
+}
+
 struct EncodedCache {
     key: String,
     bytes: Vec<u8>,
@@ -104,7 +148,8 @@ impl Capture {
         self.last.as_ref().map(|l| (l.frame_id.clone(), l.screen_hash.clone()))
     }
 
-    /// Cheap desktop-change check for `probe` (DXGI dirty metadata only, no encoding).
+    /// Cheap desktop-change check for `probe` (no encoding). A frame consumed by the peek is kept
+    /// for the next `capture()` so `probe` → `capture` never returns the stale cache.
     /// Returns None when no duplication is active (before the first capture).
     pub fn pending_change(&mut self) -> Option<bool> {
         #[cfg(not(windows))]
@@ -259,7 +304,7 @@ impl Capture {
 
 #[cfg(windows)]
 mod dxgi {
-    use super::{is_black_frame, Grab};
+    use super::{is_black_frame, ConsumedFrames, Grab};
     use windows::core::Interface;
     use windows::Win32::Foundation::{HMODULE, RECT};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0};
@@ -281,6 +326,8 @@ mod dxgi {
         /// One black-frame retry per duplicator: on a static desktop no replacement frame arrives,
         /// so waiting again on every capture would just add latency.
         black_retry_used: bool,
+        /// Frame consumed by `probe()` (zero-wait peek), kept for the next `capture()`.
+        consumed: ConsumedFrames<(Vec<u8>, Vec<(i32, i32, i32, i32)>)>,
     }
 
     enum Acquired {
@@ -319,7 +366,15 @@ mod dxgi {
             if width == 0 || height == 0 {
                 return Err("desktop duplication reported an empty mode".into());
             }
-            Ok(DxgiDuplicator { _device: device, _context: context, duplication, width, height, black_retry_used: false })
+            Ok(DxgiDuplicator {
+                _device: device,
+                _context: context,
+                duplication,
+                width,
+                height,
+                black_retry_used: false,
+                consumed: ConsumedFrames::new(),
+            })
         }
     }
 
@@ -328,19 +383,17 @@ mod dxgi {
     }
 
     impl DxgiDuplicator {
-        /// Acquire-and-release a pending desktop frame to report whether the screen changed.
-        pub fn peek_change(&self) -> Option<bool> {
-            unsafe {
-                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-                let mut resource: Option<IDXGIResource> = None;
-                match self.duplication.AcquireNextFrame(0, &mut info, &mut resource) {
-                    Ok(()) => {
-                        let _ = self.duplication.ReleaseFrame();
-                        Some(true)
-                    }
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Some(false),
-                    Err(_) => None,
-                }
+        /// Zero-wait desktop-change peek for `probe`. When a new frame is pending it is copied
+        /// out now and kept in `consumed` so the following `capture()` returns this fresh frame
+        /// instead of the stale pre-change cache.
+        pub fn peek_change(&mut self) -> Option<bool> {
+            if self.consumed.has_pending() {
+                return Some(true);
+            }
+            match unsafe { self.acquire(0) } {
+                Acquired::Frame { pixels, dirty_raw } => Some(self.consumed.record_peek(Some((pixels, dirty_raw)))),
+                Acquired::Timeout => Some(false),
+                Acquired::Fatal(_) => None,
             }
         }
 
@@ -397,10 +450,13 @@ mod dxgi {
 
         pub fn grab(&mut self) -> Grab {
             unsafe {
-                let mut first = match self.acquire(0) {
-                    Acquired::Timeout => return Grab::Unchanged,
-                    Acquired::Fatal(reason) => return Grab::Failed(reason),
-                    Acquired::Frame { pixels, dirty_raw } => (pixels, dirty_raw),
+                let mut first = match self.consumed.take() {
+                    Some(frame) => frame,
+                    None => match self.acquire(0) {
+                        Acquired::Timeout => return Grab::Unchanged,
+                        Acquired::Fatal(reason) => return Grab::Failed(reason),
+                        Acquired::Frame { pixels, dirty_raw } => (pixels, dirty_raw),
+                    },
                 };
                 // DXGI Desktop Duplication can hand out an all-zero first frame right after
                 // DuplicateOutput (observed on Windows 11). Discard it, wait briefly once for a
@@ -495,7 +551,50 @@ mod gdi {
 
 #[cfg(test)]
 mod tests {
-    use super::is_black_frame;
+    use super::{is_black_frame, ConsumedFrames};
+
+    #[test]
+    fn probe_frame_is_kept_for_the_next_capture() {
+        let mut consumed: ConsumedFrames<&'static str> = ConsumedFrames::new();
+        assert!(!consumed.has_pending());
+        // probe(): a pending desktop frame is consumed and reported as changed.
+        assert!(consumed.record_peek(Some("new-frame")));
+        assert!(consumed.has_pending());
+        // capture(): takes the peeked frame instead of the stale pre-change cache.
+        assert_eq!(consumed.take(), Some("new-frame"));
+        assert!(!consumed.has_pending());
+        assert_eq!(consumed.take(), None);
+        // Static desktop: probe() reports unchanged and capture reuses its cache.
+        assert!(!consumed.record_peek(None));
+        assert_eq!(consumed.take(), None);
+        // Two probes before one capture: changed stays true and the first consumed frame is kept.
+        assert!(consumed.record_peek(Some("frame-a")));
+        assert!(consumed.record_peek(None));
+        assert_eq!(consumed.take(), Some("frame-a"));
+    }
+
+    #[test]
+    fn probe_then_capture_returns_the_new_frame_not_the_stale_cache() {
+        // Simulates the reported bug: cache holds "old"; the desktop changes to "new"; probe()
+        // consumes "new" from DXGI; capture() must hash "new" (changed: true), not "old".
+        let mut consumed: ConsumedFrames<&'static str> = ConsumedFrames::new();
+        let mut cache: &'static str = "old";
+        let mut capture = |consumed: &mut ConsumedFrames<&'static str>, next: Option<&'static str>| -> (&'static str, bool) {
+            let frame = consumed.take().or(next).unwrap_or(cache);
+            let changed = frame != cache;
+            cache = frame;
+            (frame, changed)
+        };
+        // First capture fills the cache.
+        assert_eq!(capture(&mut consumed, Some("old")), ("old", false));
+        // Desktop changes: probe() reports changed: true without losing the new frame.
+        assert!(consumed.record_peek(Some("new")));
+        // capture() right after probe() returns the NEW frame, not the stale cache.
+        assert_eq!(capture(&mut consumed, None), ("new", true));
+        // Unchanged desktop: probe() -> false, capture() -> cached frame, changed: false.
+        assert!(!consumed.record_peek(None));
+        assert_eq!(capture(&mut consumed, None), ("new", false));
+    }
 
     #[test]
     fn all_zero_frame_is_black() {

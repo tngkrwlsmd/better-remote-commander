@@ -4,7 +4,7 @@
 // tested on Linux without the Windows binary.
 //
 // Env switches:
-//   FAKE_GUI_HELPER_MODE   normal | session0 | password | crash-once | hang | big-frame | interrupt
+//   FAKE_GUI_HELPER_MODE   normal | session0 | password | crash-once | hang | big-frame | interrupt | paused | user_button
 //   FAKE_GUI_HELPER_LOG    append every received request as one JSON line
 //   FAKE_GUI_HELPER_STATE  marker file for crash-once
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
@@ -65,13 +65,33 @@ async function bigFrame() {
   return bigFramePromise;
 }
 
+function guardOverlay() {
+  if (mode === 'paused') return { cursorVisible: false, controlBarVisible: true, barState: 'paused', excludeFromCapture: true };
+  if (mode === 'user_button') return { cursorVisible: false, controlBarVisible: false, barState: 'hidden', excludeFromCapture: false };
+  return { cursorVisible: true, controlBarVisible: true, barState: 'active', excludeFromCapture: true };
+}
+
+function guardState() {
+  const paused = mode === 'paused';
+  const triggered = mode === 'interrupt' || mode === 'user_button';
+  return {
+    ok: true, armed: true, explicit: true, triggered,
+    reason: mode === 'user_button' ? 'user_button' : (mode === 'interrupt' ? 'esc_double' : 'none'),
+    paused, resumeSeq: paused ? 0 : 1, available: true, escWindowMs: 1000, mouseDeadzonePx: 12, note: null,
+    overlay: guardOverlay(), ms: 0.2,
+  };
+}
+
 async function handle(req) {
   if (logPath) appendFileSync(logPath, JSON.stringify(req) + '\n');
   const okSession = mode !== 'session0';
   const session = okSession ? SESSION_OK : SESSION_ZERO;
   switch (req.cmd) {
     case 'status':
-      return send({ ok: true, version: '0.1.0', protocol: 1, session, screen: { width: 1366, height: 768, scale: 1 }, cursor: { x: 100, y: 200 }, ms: 0.4 });
+      return send({
+        ok: true, version: '0.1.0', protocol: 1, session, screen: { width: 1366, height: 768, scale: 1 }, cursor: { x: 100, y: 200 },
+        options: { showCursor: true, glideMs: 150, clickRipple: true }, interrupt: guardState(), overlay: guardOverlay(), ms: 0.4,
+      });
     case 'probe':
       if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
       return send({
@@ -108,6 +128,18 @@ async function handle(req) {
           error: { code: 'GUI_USER_INTERRUPTED', message: 'The local user interrupted GUI control (esc_double); the batch was aborted and held inputs were released.' },
         });
       }
+      if (mode === 'user_button') {
+        return send({
+          ok: false, interrupted: true, reason: 'user_button', outcomes: [], totalMs: 0.6, session, overlay: guardOverlay(),
+          error: { code: 'GUI_USER_INTERRUPTED', message: 'The local user interrupted GUI control (user_button); the batch was aborted and held inputs were released.' },
+        });
+      }
+      if (mode === 'paused') {
+        return send({
+          ok: false, paused: true, resumeSeq: 0, interrupted: false, outcomes: [], totalMs: 0.3, session, overlay: guardOverlay(),
+          error: { code: 'GUI_PAUSED', message: 'The local user paused GUI control from the floating bar; wait for [재개] (resume) and re-observe the screen.' },
+        });
+      }
       if (mode === 'crash-once' && statePath && !existsSync(statePath)) {
         writeFileSync(statePath, 'crashed\n');
         process.exit(1);
@@ -124,15 +156,13 @@ async function handle(req) {
     case 'options':
       return send({ ok: true, options: { showCursor: req.showCursor === true, glideMs: 150, clickRipple: req.showCursor === true }, ms: 0.2 });
     case 'interrupt_arm':
-      return send({ ok: true, armed: true, explicit: true, triggered: false, reason: 'none', available: true, escWindowMs: 1000, mouseDeadzonePx: 12, note: null, ms: 0.3 });
+      return send({ ...guardState(), explicit: true, ms: 0.3 });
     case 'interrupt_disarm': {
-      const triggered = mode === 'interrupt';
-      return send({ ok: true, armed: false, explicit: false, triggered, reason: triggered ? 'esc_double' : 'none', available: true, escWindowMs: 1000, mouseDeadzonePx: 12, note: null, ms: 0.2 });
+      const state = guardState();
+      return send({ ...state, armed: false, explicit: false, paused: false, overlay: { cursorVisible: false, controlBarVisible: false, barState: 'hidden', excludeFromCapture: false } });
     }
-    case 'interrupt_status': {
-      const triggered = mode === 'interrupt';
-      return send({ ok: true, armed: true, explicit: true, triggered, reason: triggered ? 'esc_double' : 'none', available: true, escWindowMs: 1000, mouseDeadzonePx: 12, note: null, ms: 0.2 });
-    }
+    case 'interrupt_status':
+      return send(guardState());
     case 'release_all':
       return send({ ok: true, released: 259, ms: 0.6 });
     default:

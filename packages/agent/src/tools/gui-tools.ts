@@ -340,6 +340,13 @@ export async function handleGuiAct(raw: unknown): Promise<ToolResult> {
         { ...(preCheckMs !== undefined ? { preCheckMs } : {}), executeMs: Date.now() - executeStarted },
       );
     }
+    if (error instanceof AgentError && error.code === 'GUI_PAUSED') {
+      // Paused from the floating bar: the helper already released held inputs; never replay.
+      return withGuiTiming(
+        guiError('GUI_PAUSED', error.message, { status: 'paused', paused: true }),
+        { ...(preCheckMs !== undefined ? { preCheckMs } : {}), executeMs: Date.now() - executeStarted },
+      );
+    }
     throw error;
   }
   const executeMs = Date.now() - executeStarted;

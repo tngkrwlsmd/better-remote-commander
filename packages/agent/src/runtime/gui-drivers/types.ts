@@ -94,6 +94,35 @@ export interface GuiProbeResult {
   capturedAt: number;
 }
 
+/** Overlay state exposed by the native helper (`overlay` in `status` / `interrupt_status`). */
+export interface GuiOverlayState {
+  /** Persistent AI cursor is currently shown. */
+  cursorVisible: boolean;
+  /** Top-center floating control bar is currently shown. */
+  controlBarVisible: boolean;
+  /** `active` (`AI 제어 중 · Esc×2  [일시정지] [중단]`), `paused` (`일시정지됨  [재개] [중단]`) or `hidden`. */
+  barState: 'hidden' | 'active' | 'paused' | string;
+  /** `WDA_EXCLUDEFROMCAPTURE` was applied to the overlay windows (best effort). */
+  excludeFromCapture: boolean;
+}
+
+/**
+ * Local user guard state reported by the helper (`interrupt_status`). The floating bar pauses
+ * (`paused: true`, `[일시정지]`), resumes (`resumeSeq` increments, `[재개]`) or hard-stops
+ * (`triggered: true`, reason `user_button` / `esc_double` / `mouse_move`).
+ */
+export interface GuiInterruptState {
+  armed?: boolean;
+  explicit?: boolean;
+  triggered: boolean;
+  paused: boolean;
+  /** Monotonic counter incremented on every resume (`[재개]`). */
+  resumeSeq: number;
+  reason?: string;
+  available?: boolean;
+  overlay?: GuiOverlayState;
+}
+
 /** Per-stage millisecond timings surfaced in `_meta.guiTiming` and `observation.timing`. */
 export interface GuiTiming {
   helperProbeMs?: number;
@@ -111,6 +140,8 @@ export interface GuiTiming {
   actionsExecuted?: number;
   tokenChunks?: number;
   staleRetries?: number;
+  /** Times the local user paused the run from the floating bar and resumed it. */
+  pauses?: number;
 }
 
 export interface GuiObservation {
@@ -161,4 +192,9 @@ export interface GuiBackend {
   armInterrupt?(): Promise<unknown>;
   /** Disarm the local emergency interrupt guard installed by armInterrupt(). */
   disarmInterrupt?(): Promise<void>;
+  /**
+   * Current local guard state: paused (`[일시정지]`), resume counter (`[재개]`) and hard stop
+   * (`[중단]` / Esc×2 / physical mouse). Best effort — drivers without a guard omit it.
+   */
+  interruptStatus?(): Promise<GuiInterruptState>;
 }
