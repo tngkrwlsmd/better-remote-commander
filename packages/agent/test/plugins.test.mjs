@@ -334,6 +334,46 @@ test('installer helpers: npm bin choice, uv names, input validation', () => {
   assert.throws(() => installer.validateNpm('a&b', '1.0.0'), /invalid/);
 });
 
+// Korean Windows cmd.exe wording: "'npm.cmd'은(는) 내부 또는 외부 명령, 실행할 수 있는 프로그램, 또는 배치 파일이 아닙니다." in CP949.
+const NPM_CP949_HEX = '276e706d2e636d6427c0ba28b4c22920b3bbbace20b6c7b4c220bfdcbace20b8edb7c92c20bdc7c7e0c7d220bcf620c0d6b4c220c7c1b7ceb1d7b7a52c20b6c7b4c220b9e8c4a120c6c4c0cfc0cc20bec6b4d5b4cfb4d92e';
+const NPM_CP949_TEXT = "'npm.cmd'은(는) 내부 또는 외부 명령, 실행할 수 있는 프로그램, 또는 배치 파일이 아닙니다.";
+
+test('process output decoding: UTF-8 Korean unchanged, Windows CP949 cmd.exe errors cleanly', () => {
+  assert.equal(util.decodeProcessOutput(Buffer.from(NPM_CP949_TEXT, 'utf8')), NPM_CP949_TEXT);
+  const cp949 = Buffer.from(NPM_CP949_HEX, 'hex');
+  const win = util.decodeProcessOutput(cp949, 'win32');
+  assert.equal(win, NPM_CP949_TEXT);
+  assert.equal((win.match(/\uFFFD/g) ?? []).length, 0);
+  assert.equal(util.decodeProcessOutput(Buffer.alloc(0), 'win32'), '');
+  // Off Windows, non-UTF-8 bytes keep the lossy UTF-8 fallback.
+  assert.ok(util.decodeProcessOutput(cp949, 'linux').includes('\uFFFD'));
+});
+
+test('missing npm and DLL-not-found errors get actionable messages', () => {
+  const missing = util.decodeProcessOutput(Buffer.from(NPM_CP949_HEX, 'hex'), 'win32');
+  assert.equal(util.isNpmMissing({ code: 1, stdout: '', stderr: missing, timedOut: false }), true);
+  assert.equal(util.isNpmMissing({ code: 1, stdout: '', stderr: "'npm' is not recognized as an internal or external command", timedOut: false }), true);
+  assert.equal(util.isNpmMissing({ code: null, stdout: '', stderr: 'spawn npm ENOENT', timedOut: false }), true);
+  assert.equal(util.isNpmMissing({ code: 1, stdout: '', stderr: 'npm ERR! 404 Not Found', timedOut: false }), false);
+  assert.equal(util.isNpmMissing({ code: 127, stdout: '', stderr: '', timedOut: true }), false);
+  assert.equal(util.NPM_MISSING_MESSAGE, 'npm이 설치되어 있지 않습니다. Node.js(npm 포함)를 설치한 뒤 다시 시도하세요.');
+
+  const dll = util.runError('rtk.exe --version', { code: 3221225781, stdout: '', stderr: '', timedOut: false });
+  assert.match(dll, /exit 3221225781/);
+  assert.ok(dll.endsWith(util.DLL_MISSING_HINT), dll);
+  assert.equal(util.DLL_MISSING_HINT, '(필수 DLL 누락: Visual C++ 재배포 패키지 설치 필요)');
+  assert.equal(util.runError('rtk.exe --version', { code: 1, stdout: '', stderr: 'boom', timedOut: false }), 'rtk.exe --version failed (exit 1): boom');
+});
+
+test('runProcess captures Unicode output and streams stderr lines', async () => {
+  const lines = [];
+  const r = await util.runProcess(process.execPath, ['-e', 'process.stdout.write("출력"); process.stderr.write("한 줄\\n둘째 줄\\n")'], { log: (level, msg) => lines.push(`${level}:${msg}`) });
+  assert.equal(r.code, 0);
+  assert.equal(r.stdout, '출력');
+  assert.equal(r.stderr.trim(), '한 줄\n둘째 줄');
+  assert.deepEqual(lines, ['debug:한 줄', 'debug:둘째 줄']);
+});
+
 test('CLI: --add-plugin --command, --list-plugins, --disable-plugin, --remove-plugin', () => {
   const home = path.join(scratch, 'cli-home');
   const cli = path.join(dist, 'cli.js');

@@ -15,6 +15,10 @@ import type { InstallLog } from './types.js';
 
 const isWindows = process.platform === 'win32';
 const MAX_CAPTURE = 1_000_000;
+/** Windows NTSTATUS exit code 0xC0000135 (STATUS_DLL_NOT_FOUND), as Node reports it. */
+const DLL_NOT_FOUND = 3221225781;
+export const DLL_MISSING_HINT = '(필수 DLL 누락: Visual C++ 재배포 패키지 설치 필요)';
+export const NPM_MISSING_MESSAGE = 'npm이 설치되어 있지 않습니다. Node.js(npm 포함)를 설치한 뒤 다시 시도하세요.';
 
 export interface RunResult {
   code: number | null;
@@ -41,11 +45,40 @@ function killTree(pid: number | undefined): void {
   }
 }
 
+/**
+ * Decode a child process's bytes. Tools normally print UTF-8, but Windows cmd.exe prints its own
+ * messages (e.g. "'npm.cmd'은(는) 내부 또는 외부 명령...") in the console code page, CP949/EUC-KR
+ * on Korean Windows. Strict UTF-8 first, then EUC-KR on Windows, then lossy UTF-8.
+ */
+export function decodeProcessOutput(buffer: Buffer, platform: string = process.platform): string {
+  if (!buffer.length) return '';
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch { /* not UTF-8 */ }
+  if (platform === 'win32') {
+    try {
+      const korean = new TextDecoder('euc-kr').decode(buffer);
+      if (!korean.includes('\uFFFD')) return korean;
+    } catch { /* encoding unavailable */ }
+  }
+  return new TextDecoder('utf-8').decode(buffer);
+}
+
+const NPM_MISSING_OUTPUT = /is not recognized as an internal or external command|not recognized|내부 또는 외부 명령|ENOENT/i;
+
+/** True when a failed run means the npm executable itself is missing. */
+export function isNpmMissing(r: RunResult): boolean {
+  if (r.timedOut) return false;
+  if (r.code === 127 || r.code === 9009) return true;
+  return NPM_MISSING_OUTPUT.test(`${r.stderr}\n${r.stdout}`);
+}
+
 /** Run a program to completion (stdin closed, output captured, killed on timeout). Never throws. */
 export function runProcess(command: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
   return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    const captured = { stdout: 0, stderr: 0 };
     let timedOut = false;
     let child;
     try {
@@ -64,17 +97,42 @@ export function runProcess(command: string, args: string[], opts: RunOptions = {
     const timer = opts.timeoutMs
       ? setTimeout(() => { timedOut = true; killTree(child.pid); }, opts.timeoutMs)
       : undefined;
-    child.stdout?.setEncoding('utf8');
-    child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (d: string) => { if (stdout.length < MAX_CAPTURE) stdout += d; });
-    child.stderr?.on('data', (d: string) => {
-      if (stderr.length < MAX_CAPTURE) stderr += d;
-      if (opts.log) for (const line of d.split(/\r?\n/)) if (line.trim()) opts.log('debug', line.trim());
+    const capture = (chunks: Buffer[], stream: 'stdout' | 'stderr', chunk: Buffer) => {
+      const room = MAX_CAPTURE - captured[stream];
+      if (room <= 0) return;
+      const part = chunk.length > room ? chunk.subarray(0, room) : chunk;
+      chunks.push(part);
+      captured[stream] += part.length;
+    };
+    // Log complete lines from raw bytes so a multibyte character split across chunks is not broken.
+    let pending: Buffer[] = [];
+    const logLine = (line: Buffer) => {
+      const text = decodeProcessOutput(line).trim();
+      if (text) opts.log?.('debug', text);
+    };
+    child.stdout?.on('data', (d: Buffer) => capture(stdoutChunks, 'stdout', d));
+    child.stderr?.on('data', (d: Buffer) => {
+      capture(stderrChunks, 'stderr', d);
+      let start = 0;
+      for (let i = 0; i < d.length; i++) {
+        if (d[i] !== 0x0a) continue;
+        pending.push(d.subarray(start, i));
+        logLine(Buffer.concat(pending));
+        pending = [];
+        start = i + 1;
+      }
+      if (start < d.length) pending.push(Buffer.from(d.subarray(start)));
     });
-    child.on('error', (e) => { stderr += `${stderr ? '\n' : ''}${e.message}`; });
+    child.on('error', (e) => capture(stderrChunks, 'stderr', Buffer.from(`${captured.stderr ? '\n' : ''}${e.message}`)));
     child.on('close', (code) => {
       if (timer) clearTimeout(timer);
-      resolve({ code, stdout, stderr, timedOut });
+      if (pending.length) logLine(Buffer.concat(pending));
+      resolve({
+        code,
+        stdout: decodeProcessOutput(Buffer.concat(stdoutChunks)),
+        stderr: decodeProcessOutput(Buffer.concat(stderrChunks)),
+        timedOut,
+      });
     });
   });
 }
@@ -84,7 +142,8 @@ export function runError(what: string, r: RunResult): string {
   const why = r.timedOut ? 'timed out' : `exit ${r.code ?? 'signal'}`;
   const out = (r.stderr.trim() || r.stdout.trim()).replace(/\u001b\[[0-9;]*m/g, '');
   const tail = out.length > 1500 ? `...${out.slice(-1500)}` : out;
-  return `${what} failed (${why})${tail ? `: ${tail}` : ''}`;
+  const dll = !r.timedOut && (r.code === DLL_NOT_FOUND || r.code === DLL_NOT_FOUND - 2 ** 32) ? ` ${DLL_MISSING_HINT}` : '';
+  return `${what} failed (${why})${tail ? `: ${tail}` : ''}${dll}`;
 }
 
 /** Find a program on PATH without spawning anything (honours PATHEXT on Windows). */

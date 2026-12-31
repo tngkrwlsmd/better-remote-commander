@@ -19,7 +19,7 @@ import { setPluginInstaller } from './manager.js';
 import { exeName, pluginPaths, uvEnv } from './paths.js';
 import { MANAGED_PYTHON, resolvePython, ensureUv } from './python.js';
 import type { InstallLog, InstallResult, PluginInstaller, PluginRecord, PluginSource, PluginUninstaller } from './types.js';
-import { archiveKind, downloadVerified, extractOne, runError, runProcess, withLock, writeExecutable } from './util.js';
+import { archiveKind, downloadVerified, extractOne, isNpmMissing, NPM_MISSING_MESSAGE, runError, runProcess, withLock, writeExecutable } from './util.js';
 
 const isWindows = process.platform === 'win32';
 const NPM_TIMEOUT_MS = 15 * 60_000;
@@ -30,6 +30,11 @@ type PypiSource = Extract<PluginSource, { type: 'pypi' }>;
 type BinarySource = Extract<PluginSource, { type: 'binary' }>;
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Clean actionable message when npm itself is missing, else the regular run error. */
+function npmError(what: string, r: Parameters<typeof runError>[1]): string {
+  return isNpmMissing(r) ? NPM_MISSING_MESSAGE : runError(what, r);
+}
 
 // ---------------------------------------------------------------------------
 // Validation (arguments end up on a command line)
@@ -116,7 +121,7 @@ export function npmInstall(pkg: string, version: string, log: InstallLog): Promi
     log('info', `npm install ${pkg}@${version}`);
     const args = npmArgs(npm, ['install', '--prefix', prefix, `${pkg}@${version}`, '--no-audit', '--no-fund', '--omit=dev', '--save-exact', '--loglevel=error']);
     const r = await runProcess(npm.cmd, args, { env: npmEnv(), cwd: prefix, timeoutMs: NPM_TIMEOUT_MS, shell: npm.shell, log });
-    if (r.code !== 0) throw new Error(runError(`npm install ${pkg}@${version}`, r));
+    if (r.code !== 0) throw new Error(npmError(`npm install ${pkg}@${version}`, r));
     const pj = readJson(path.join(npmPackageDir(pkg), 'package.json'));
     if (!pj) throw new Error(`npm install ${pkg}@${version} finished but the package is missing`);
     if (pj.version !== version) throw new Error(`npm installed ${pkg}@${String(pj.version)}, expected ${version}`);
@@ -132,7 +137,7 @@ export function npmUninstall(pkg: string, log: InstallLog): Promise<void> {
     const npm = npmCommand();
     log('info', `npm uninstall ${pkg}`);
     const r = await runProcess(npm.cmd, npmArgs(npm, ['uninstall', '--prefix', prefix, pkg, '--no-audit', '--no-fund', '--loglevel=error']), { env: npmEnv(), cwd: prefix, timeoutMs: NPM_TIMEOUT_MS, shell: npm.shell, log });
-    if (r.code !== 0) throw new Error(runError(`npm uninstall ${pkg}`, r));
+    if (r.code !== 0) throw new Error(npmError(`npm uninstall ${pkg}`, r));
   });
 }
 
