@@ -4,7 +4,7 @@
 //!   request  `[u32 LE len][JSON]`
 //!   response `[u32 LE len][JSON header][u8 hasPayload][payload]`
 //! Commands: `status`, `probe`, `capture`, `action`, `release_all`, `options`,
-//! `interrupt_arm`, `interrupt_disarm`, `interrupt_status`, `find_color`, `uia_find`.
+//! `interrupt_arm`, `interrupt_disarm`, `interrupt_status`, `find_color`, `uia_find`, `uia_list`.
 //! `--version` prints the helper/protocol version; `--bench [n]` measures capture/encode/probe/input.
 mod capture;
 mod cursor_fx;
@@ -240,6 +240,7 @@ fn handle_request(request: &Value, state: &mut HelperState) -> (Value, Option<Ve
         "action" => handle_action(request, state),
         "find_color" => handle_find_color(request, state, started),
         "uia_find" => handle_uia_find(request, state, started),
+        "uia_list" => handle_uia_list(request, state, started),
         "release_all" => {
             // Releasing inputs ends a visual session; while paused the bar stays up for [재개]/[중단].
             if !interrupt::is_paused() {
@@ -428,6 +429,54 @@ fn handle_uia_find(request: &Value, state: &mut HelperState, started: Instant) -
             obj.insert("windowTitle".into(), Value::String(found.window_title));
             obj.insert("windowMatched".into(), Value::Bool(found.window_matched));
             obj.insert("matches".into(), Value::Array(matches));
+            obj.insert("visited".into(), json!(found.visited));
+            obj.insert("scanMs".into(), json!(scan_ms));
+            obj.insert("session".into(), info.to_json());
+            obj.insert("ms".into(), json!(ms(started)));
+            (Value::Object(obj), None)
+        }
+        Err(err) => error_response(err, json!({ "session": info.to_json() })),
+    }
+}
+
+/// Compact, secret-safe foreground control summary: visible, enabled interactive controls of the
+/// foreground window (control type + name only; password fields masked as `[password]`; a
+/// control Value is never read). Bounded in count and bytes so it can sit next to every
+/// observation and tell the planner the exact localized control names on turn 1.
+fn handle_uia_list(request: &Value, state: &mut HelperState, started: Instant) -> (Value, Option<Vec<u8>>) {
+    let info = match session_guard() {
+        Ok(info) => info,
+        Err(resp) => return resp,
+    };
+    let query = match reflex::UiaListQuery::from_json(request) {
+        Ok(query) => query,
+        Err(err) => return error_response(err, json!({ "session": info.to_json() })),
+    };
+    let scan_started = Instant::now();
+    match state.uia.list(&query) {
+        Ok(found) => {
+            let scan_ms = ms(scan_started);
+            let controls: Vec<Value> = found
+                .summary
+                .controls
+                .iter()
+                .map(|control| {
+                    json!({
+                        "name": control.name,
+                        "controlType": control.control_type,
+                        "isPassword": control.is_password,
+                    })
+                })
+                .collect();
+            let mut obj = Map::new();
+            obj.insert("ok".into(), Value::Bool(true));
+            obj.insert("windowId".into(), Value::String(found.window_id));
+            obj.insert("windowTitle".into(), Value::String(found.window_title));
+            obj.insert("windowMatched".into(), Value::Bool(found.window_matched));
+            obj.insert("controls".into(), Value::Array(controls));
+            obj.insert("count".into(), json!(found.summary.controls.len()));
+            obj.insert("total".into(), json!(found.summary.total));
+            obj.insert("truncated".into(), Value::Bool(found.summary.truncated));
             obj.insert("visited".into(), json!(found.visited));
             obj.insert("scanMs".into(), json!(scan_ms));
             obj.insert("session".into(), info.to_json());

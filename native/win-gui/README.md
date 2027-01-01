@@ -52,7 +52,8 @@ The response header carries `payloadBytes`; when `hasPayload` is 1 exactly that 
 | `interrupt_disarm` | — | same fields after unhooking (`triggered`/`reason` keep the last takeover until the next arm); hides the overlay |
 | `interrupt_status` | — | same fields without changing anything |
 | `find_color` | `rgb` `[r,g,b]` (0-255, required), optional `tolerance` (0-255, default 24, Euclidean RGB distance), `roi` (`{x,y,width,height}`, clipped to the frame), `minPixels` (default 4), `clusterRadius` (1-128, default 8), `prefer` (`largest` default / `nearest_center` / `first`), `maxResults` (1-32, default 5), `stride` (1-2, default 1) | `found`, `matches[{x,y,pixels,bbox}]` (cluster centroid = rounded pixel average), `frameId`, `screenHash`, `changed`, `source`, `width`, `height`, `scanMs`, `sampledPixels`, `matchedPixels`, plus the foreground window fields (`windowId`, `windowTitle`, `isPassword`, `isPasswordKnown`) |
-| `uia_find` | `name` (1-256 chars, case-insensitive substring; `exact: true` for whole-name equality), `controlType` (e.g. `Button`, `Edit`, or numeric UIA control type id), optional `windowId` (pinned foreground hwnd; a different foreground window returns `windowMatched: false` with no matches), `maxResults` (1-20, default 5); at least one of `name` / `controlType` is required | `windowId`, `windowTitle`, `windowMatched`, `matches[{name, controlType, x, y, width, height, centerX, centerY, enabled, isPassword}]`, `visited`, `scanMs`. Only visible, enabled controls with non-empty bounds are returned, ordered top-to-bottom then left-to-right. A control's Value is never read; password fields are only flagged `isPassword: true` |
+| `uia_find` | `name` (1-256 chars, case-insensitive; `exact: true` for whole-name equality only), `controlType` (e.g. `Button`, `Edit`, or numeric UIA control type id), optional `windowId` (pinned foreground hwnd; a different foreground window returns `windowMatched: false` with no matches), `maxResults` (1-20, default 5); at least one of `name` / `controlType` is required | `windowId`, `windowTitle`, `windowMatched`, `matches[{name, controlType, x, y, width, height, centerX, centerY, enabled, isPassword}]`, `visited`, `scanMs`. Only visible, enabled controls with non-empty bounds are returned. With `exact: false` matches are strictly ranked: exact name (ordinal before case-insensitive) → prefix → substring, ties on shorter names, interactive control type, then top-to-bottom / left-to-right. A control's Value is never read; password fields are only flagged `isPassword: true` |
+| `uia_list` | optional `windowId` (pinned foreground hwnd; a different foreground window returns `windowMatched: false` with no controls), `maxControls` (1-64, default 40) | `windowId`, `windowTitle`, `windowMatched`, `controls[{name, controlType, isPassword}]`, `count`, `total`, `truncated`, `visited`, `scanMs`. Bounded (count and 4 KiB bytes) summary of visible, enabled interactive controls of the foreground window (deduplicated, top-to-bottom / left-to-right); password fields are masked as `[password]` and a control's Value is never read |
 
 `action` types: `click` (x, y, button), `double_click`, `move`, `drag` (fromX/fromY/toX/toY),
 `scroll` (direction, amount, optional x/y), `type` (Unicode via `KEYEVENTF_UNICODE`), `key`
@@ -73,8 +74,11 @@ status (including `paused` / `resumeSeq` / `overlay`) and `overlay`.
     8-connected-merged, so a blob spanning several cells is one cluster while separate blobs stay
     separate; clusters below `minPixels` are dropped and the rest are ordered by `prefer`.
   - `uia_find` walks visible, enabled UIA descendants of the foreground window (at most 2000
-    elements per call), filters by name / control type and returns control centers. The pure
-    matcher and the colour scan live in `src/reflex.rs` and are unit-tested on every OS.
+    elements per call), filters by name / control type and returns control centers ranked with
+    exact-name priority (an exact "더하기" outranks "메모리 값 더하기"). `uia_list` uses the same
+    walk to return a bounded, secret-safe interactive control summary used next to observations
+    and in `CLICK_UIA [not_found]` feedback. The pure matcher, summary and colour scan live in
+    `src/reflex.rs` and are unit-tested on every OS.
 
 - **Session guard**: `status` reports `interactive` / `desktopAccessible`; every other command fails
   with `GUI_NEEDS_USER` when the helper runs in session 0, in a session whose WTS connect state is

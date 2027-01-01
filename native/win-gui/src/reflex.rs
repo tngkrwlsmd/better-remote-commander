@@ -18,6 +18,16 @@
 //! Matches collected UIA control nodes (visible, enabled, non-empty bounds) by name and UIA
 //! control type; never reads or returns a control's value (password fields are flagged with
 //! `is_password` only).
+//!
+//! With `exact: false` matches are strictly ranked so an exact control always beats a fuzzy
+//! one: (1) exact name match (ordinal exact before case-insensitive exact), (2) prefix match,
+//! (3) substring match. Ties break on interactive control type first, then shorter names, then
+//! top-to-bottom / left-to-right position.
+//!
+//! ## `uia_list`
+//! A bounded, secret-safe summary of the foreground window's visible, enabled interactive
+//! controls (type + name only, password fields masked as `[password]`; a Value is never read).
+//! Count and total serialized bytes are capped so the list can be fed to the planner on turn 1.
 
 use crate::protocol::HelperError;
 use serde_json::Value;
@@ -33,6 +43,11 @@ pub const MAX_STRIDE: u32 = 2;
 pub const DEFAULT_UIA_MAX_RESULTS: usize = 5;
 pub const MAX_UIA_RESULTS_CAP: usize = 20;
 pub const MAX_UIA_NAME_CHARS: usize = 256;
+pub const DEFAULT_UIA_LIST_MAX_CONTROLS: usize = 40;
+pub const MAX_UIA_LIST_CONTROLS_CAP: usize = 64;
+pub const MAX_UIA_LIST_BYTES: usize = 4096;
+pub const MAX_UIA_SUMMARY_NAME_CHARS: usize = 80;
+pub const MASKED_PASSWORD_NAME: &str = "[password]";
 
 fn invalid(message: impl Into<String>) -> HelperError {
     HelperError::new("INVALID_ARGUMENT", message)
@@ -621,57 +636,238 @@ pub struct UiaMatch {
     pub is_password: bool,
 }
 
-/// True when `node` is a visible, enabled control with real bounds and matches every query filter.
-#[cfg_attr(all(not(windows), not(test)), allow(dead_code))]
-pub fn uia_node_matches(node: &UiaNode, query: &UiaQuery) -> bool {
+/// UIA control types a person can act on (used to keep the `uia_list` summary compact).
+pub fn is_interactive_control_type(name: &str) -> bool {
+    matches!(
+        name,
+        "button"
+            | "checkbox"
+            | "combobox"
+            | "edit"
+            | "hyperlink"
+            | "listitem"
+            | "menuitem"
+            | "radiobutton"
+            | "splitbutton"
+            | "slider"
+            | "spinner"
+            | "tabitem"
+            | "treeitem"
+            | "dataitem"
+            | "thumb"
+    )
+}
+
+/// 0 = exact name, 1 = prefix, 2 = substring; None when the name does not match at all.
+/// `needle_lower` is the trimmed, lowercased query name. With `exact: true` only an exact
+/// (case-insensitive) name matches.
+fn uia_name_tier(name: &str, needle_lower: &str, exact: bool) -> Option<u8> {
+    let haystack = name.trim().to_lowercase();
+    if haystack.is_empty() {
+        return None;
+    }
+    if haystack == needle_lower {
+        return Some(0);
+    }
+    if exact {
+        return None;
+    }
+    if haystack.starts_with(needle_lower) {
+        return Some(1);
+    }
+    if haystack.contains(needle_lower) {
+        return Some(2);
+    }
+    None
+}
+
+/// Match tier of `node` against `query`: None when filtered out (hidden, disabled, empty bounds,
+/// wrong control type, or name does not match).
+fn uia_node_rank(node: &UiaNode, query: &UiaQuery) -> Option<(u8, bool)> {
     if !node.enabled || node.offscreen || node.width <= 0 || node.height <= 0 {
-        return false;
+        return None;
     }
     if let Some(want_id) = query.control_type {
         if node.control_type != control_type_name(want_id) {
-            return false;
+            return None;
         }
     }
     if let Some(needle) = query.name.as_ref() {
-        let needle = needle.trim().to_lowercase();
-        let haystack = node.name.trim().to_lowercase();
-        if haystack.is_empty() {
-            return false;
-        }
-        let matched = if query.exact {
-            haystack == needle
-        } else {
-            haystack.contains(&needle)
-        };
-        if !matched {
-            return false;
-        }
+        let needle_trimmed = needle.trim();
+        let needle_lower = needle_trimmed.to_lowercase();
+        let tier = uia_name_tier(&node.name, &needle_lower, query.exact)?;
+        // Ordinal (case-sensitive) exact match is the strongest signal inside tier 0.
+        let ordinal_exact = node.name.trim() == needle_trimmed;
+        return Some((tier, ordinal_exact));
     }
-    true
+    Some((0, false))
 }
 
-/// Filter collected nodes and return matching control centers ordered top-to-bottom, left-to-right.
+/// Filter collected nodes and rank matching controls: exact name first, then prefix, then
+/// substring; ties break on interactive control type, shorter name, then top-to-bottom /
+/// left-to-right position.
 #[cfg_attr(all(not(windows), not(test)), allow(dead_code))]
 pub fn match_uia_nodes(nodes: &[UiaNode], query: &UiaQuery) -> Vec<UiaMatch> {
-    let mut found: Vec<UiaMatch> = nodes
+    struct Ranked {
+        tier: u8,
+        ordinal_bad: u8,
+        interactive_bad: u8,
+        name_chars: usize,
+        matched: UiaMatch,
+    }
+    let mut ranked: Vec<Ranked> = nodes
         .iter()
-        .filter(|node| uia_node_matches(node, query))
-        .map(|node| UiaMatch {
-            name: node.name.trim().chars().take(120).collect(),
-            control_type: node.control_type.clone(),
-            x: node.x,
-            y: node.y,
-            width: node.width,
-            height: node.height,
-            center_x: node.x + node.width / 2,
-            center_y: node.y + node.height / 2,
-            enabled: node.enabled,
-            is_password: node.is_password,
+        .filter_map(|node| {
+            let (tier, ordinal_exact) = uia_node_rank(node, query)?;
+            Some(Ranked {
+                tier,
+                ordinal_bad: if ordinal_exact { 0 } else { 1 },
+                interactive_bad: if is_interactive_control_type(&node.control_type) { 0 } else { 1 },
+                name_chars: node.name.trim().chars().count(),
+                matched: UiaMatch {
+                    name: node.name.trim().chars().take(120).collect(),
+                    control_type: node.control_type.clone(),
+                    x: node.x,
+                    y: node.y,
+                    width: node.width,
+                    height: node.height,
+                    center_x: node.x + node.width / 2,
+                    center_y: node.y + node.height / 2,
+                    enabled: node.enabled,
+                    is_password: node.is_password,
+                },
+            })
         })
         .collect();
-    found.sort_by(|a, b| (a.y, a.x, &a.name).cmp(&(b.y, b.x, &b.name)));
+    ranked.sort_by(|a, b| {
+        (
+            a.tier,
+            a.ordinal_bad,
+            a.name_chars,
+            a.interactive_bad,
+            a.matched.y,
+            a.matched.x,
+            a.matched.name.as_str(),
+        )
+            .cmp(&(
+                b.tier,
+                b.ordinal_bad,
+                b.name_chars,
+                b.interactive_bad,
+                b.matched.y,
+                b.matched.x,
+                b.matched.name.as_str(),
+            ))
+    });
+    let mut found: Vec<UiaMatch> = ranked.into_iter().map(|entry| entry.matched).collect();
     found.truncate(query.max_results);
     found
+}
+
+// ---------------------------------------------------------------------------
+// uia_list (pure bounded, secret-safe foreground control summary)
+// ---------------------------------------------------------------------------
+
+/// Validated `uia_list` request. All fields are optional.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiaListQuery {
+    pub window_id: Option<String>,
+    pub max_controls: usize,
+}
+
+impl UiaListQuery {
+    pub fn from_json(req: &Value) -> Result<Self, HelperError> {
+        let window_id = match req.get("windowId") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let text = value.as_str().ok_or_else(|| invalid("'windowId' must be a string"))?;
+                if text.is_empty() || text.len() > 24 || !text.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(invalid("'windowId' must be a decimal window handle"));
+                }
+                Some(text.to_string())
+            }
+        };
+        let max_controls = match opt_i64(req, "maxControls")? {
+            None => DEFAULT_UIA_LIST_MAX_CONTROLS,
+            Some(n) if (1..=MAX_UIA_LIST_CONTROLS_CAP as i64).contains(&n) => n as usize,
+            Some(_) => return Err(invalid(format!("'maxControls' must be an integer 1-{}", MAX_UIA_LIST_CONTROLS_CAP))),
+        };
+        Ok(Self { window_id, max_controls })
+    }
+}
+
+/// One control in the compact foreground summary: never carries a control value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiaSummaryItem {
+    pub name: String,
+    pub control_type: String,
+    pub is_password: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiaSummary {
+    pub controls: Vec<UiaSummaryItem>,
+    /// Distinct interactive controls seen before the count/byte caps were applied.
+    pub total: usize,
+    pub truncated: bool,
+}
+
+/// Build a bounded, secret-safe control summary from collected UIA nodes: only visible, enabled
+/// interactive controls with a name (or password flag), deduplicated, sorted top-to-bottom /
+/// left-to-right, password fields masked as `[password]`, count and bytes capped. No control
+/// value is ever present on `UiaNode`.
+#[cfg_attr(all(not(windows), not(test)), allow(dead_code))]
+pub fn summarize_uia_nodes(nodes: &[UiaNode], query: &UiaListQuery) -> UiaSummary {
+    let mut candidates: Vec<(i32, i32, UiaSummaryItem)> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String, bool)> = std::collections::HashSet::new();
+    for node in nodes {
+        if !node.enabled || node.offscreen || node.width <= 0 || node.height <= 0 {
+            continue;
+        }
+        if !is_interactive_control_type(&node.control_type) {
+            continue;
+        }
+        let trimmed = node.name.trim();
+        if trimmed.is_empty() && !node.is_password {
+            continue;
+        }
+        let name = if node.is_password {
+            MASKED_PASSWORD_NAME.to_string()
+        } else {
+            // Collapse whitespace runs and clip long labels so one control cannot blow the budget.
+            let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+            collapsed.chars().take(MAX_UIA_SUMMARY_NAME_CHARS).collect::<String>()
+        };
+        let item = UiaSummaryItem {
+            name: name.clone(),
+            control_type: node.control_type.clone(),
+            is_password: node.is_password,
+        };
+        if !seen.insert((name, node.control_type.clone(), node.is_password)) {
+            continue;
+        }
+        candidates.push((node.y, node.x, item));
+    }
+    candidates.sort_by(|a, b| (a.0, a.1, &a.2.name, &a.2.control_type).cmp(&(b.0, b.1, &b.2.name, &b.2.control_type)));
+    let total = candidates.len();
+    let mut controls: Vec<UiaSummaryItem> = Vec::new();
+    let mut bytes = 0usize;
+    let mut truncated = false;
+    for (_, _, item) in candidates {
+        if controls.len() >= query.max_controls {
+            truncated = true;
+            continue;
+        }
+        // JSON-ish estimate: name + control type + fixed overhead per entry.
+        let cost = item.name.len() + item.control_type.len() + 32;
+        if bytes + cost > MAX_UIA_LIST_BYTES {
+            truncated = true;
+            continue;
+        }
+        bytes += cost;
+        controls.push(item);
+    }
+    UiaSummary { controls, total, truncated }
 }
 
 #[cfg(test)]
@@ -938,11 +1134,11 @@ mod tests {
         ];
         let partial = match_uia_nodes(&nodes, &uia_query(Some("save")));
         assert_eq!(partial.len(), 2);
-        // Top-to-bottom then left-to-right (both share y=20, so x=10 comes first).
-        assert_eq!(partial[0].name, "Save As");
-        assert_eq!(partial[1].name, "Save");
+        // Exact name beats prefix even when the prefix control sits further left / higher up.
+        assert_eq!(partial[0].name, "Save");
+        assert_eq!(partial[1].name, "Save As");
 
-        let mut exact = uia_query(Some("save"));
+        let mut exact = uia_query(Some("Save"));
         exact.exact = true;
         let exact_matches = match_uia_nodes(&nodes, &exact);
         assert_eq!(exact_matches.len(), 1);
@@ -998,6 +1194,153 @@ mod tests {
         let found = match_uia_nodes(&nodes, &q);
         assert_eq!(found.len(), 3);
         assert_eq!(found.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["Item 0", "Item 1", "Item 2"]);
+    }
+
+    #[test]
+    fn korean_calculator_exact_name_beats_longer_substring_even_when_it_sits_later() {
+        // Windows Calculator (ko-KR): "메모리 값 더하기" / "모든 메모리 지우기" sit above the
+        // operator buttons, so positional ordering alone picked the wrong control.
+        let nodes = vec![
+            node("메모리 값 더하기", "button", 10, 10, 80, 30),
+            node("모든 메모리 지우기", "button", 10, 50, 80, 30),
+            node("메모리 지우기", "button", 10, 90, 80, 30),
+            node("더하기", "button", 300, 400, 60, 40),
+            node("지우기", "button", 240, 400, 60, 40),
+            node("일치", "button", 360, 500, 60, 40),
+            node("7", "button", 100, 420, 60, 40),
+        ];
+        let add = match_uia_nodes(&nodes, &uia_query(Some("더하기")));
+        assert_eq!(add.len(), 2);
+        assert_eq!(add[0].name, "더하기", "exact '더하기' must outrank '메모리 값 더하기'");
+        assert_eq!(add[1].name, "메모리 값 더하기");
+        assert_eq!((add[0].center_x, add[0].center_y), (330, 420));
+
+        let clear = match_uia_nodes(&nodes, &uia_query(Some("지우기")));
+        assert_eq!(clear[0].name, "지우기", "exact '지우기' must outrank '모든 메모리 지우기'/'메모리 지우기'");
+        assert_eq!(clear.len(), 3);
+        // Inside the substring tier the shorter name wins over position.
+        assert_eq!(clear[1].name, "메모리 지우기");
+        assert_eq!(clear[2].name, "모든 메모리 지우기");
+
+        let equals = match_uia_nodes(&nodes, &uia_query(Some("일치")));
+        assert_eq!(equals.len(), 1);
+        assert_eq!(equals[0].name, "일치");
+        assert_eq!((equals[0].center_x, equals[0].center_y), (390, 520));
+    }
+
+    #[test]
+    fn match_ranking_orders_exact_then_prefix_then_substring_with_tiebreaks() {
+        let nodes = vec![
+            node("Quick Save Report", "button", 10, 10, 60, 20), // substring
+            node("Save As", "button", 10, 40, 60, 20),           // prefix
+            node("SAVE", "button", 10, 70, 60, 20),              // case-insensitive exact
+            node("Save", "button", 10, 100, 60, 20),             // ordinal exact
+            node("Save", "text", 10, 130, 60, 20),               // same name, non-interactive
+            node("Saved", "button", 10, 160, 60, 20),            // prefix, longer
+        ];
+        let mut full = uia_query(Some("Save"));
+        full.max_results = 10;
+        let found = match_uia_nodes(&nodes, &full);
+        let names: Vec<&str> = found.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["Save", "Save", "SAVE", "Saved", "Save As", "Quick Save Report"]);
+        // Ordinal exact first; for the same length/interactive kind the button beats the text.
+        assert_eq!(found[0].control_type, "button");
+        assert_eq!(found[1].control_type, "text");
+        assert_eq!(found[2].name, "SAVE");
+        // Inside the prefix tier the shorter name wins over position.
+        assert_eq!(found[3].name, "Saved");
+        assert_eq!(found[4].name, "Save As");
+        assert_eq!(found[5].name, "Quick Save Report");
+        // maxResults still caps the ranked list after ordering.
+        let mut q = uia_query(Some("Save"));
+        q.max_results = 2;
+        let capped = match_uia_nodes(&nodes, &q);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0].name, "Save");
+        assert_eq!(capped[1].name, "Save");
+        assert_eq!(capped[1].control_type, "text");
+        // exact:true still accepts only an exact (case-insensitive) name.
+        let mut exact = uia_query(Some("Save"));
+        exact.exact = true;
+        assert_eq!(match_uia_nodes(&nodes, &exact).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["Save", "Save", "SAVE"]);
+    }
+
+    #[test]
+    fn interactive_control_type_beats_decorative_label_with_the_same_exact_name() {
+        let nodes = vec![
+            node("더하기", "text", 10, 10, 60, 20),
+            node("더하기", "button", 300, 400, 60, 40),
+        ];
+        let found = match_uia_nodes(&nodes, &uia_query(Some("더하기")));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].control_type, "button");
+        assert_eq!(found[1].control_type, "text");
+    }
+
+    #[test]
+    fn uia_list_summary_is_interactive_bounded_deduped_and_masks_passwords() {
+        let mut secret = node("비밀번호", "edit", 10, 10, 100, 24);
+        secret.is_password = true;
+        let mut hidden = node("숨김", "button", 0, 0, 40, 20);
+        hidden.offscreen = true;
+        let mut disabled = node("비활성", "button", 0, 0, 40, 20);
+        disabled.enabled = false;
+        let nodes = vec![
+            secret,
+            node("계산기", "window", 0, 0, 400, 600),
+            node("표준", "text", 0, 0, 80, 20),
+            node("더하기", "button", 300, 400, 60, 40),
+            node("더하기", "button", 300, 400, 60, 40), // duplicate control
+            node("7", "button", 100, 420, 60, 40),
+            node("  일치  ", "button", 360, 500, 60, 40),
+            hidden,
+            disabled,
+        ];
+        let summary = summarize_uia_nodes(&nodes, &UiaListQuery { window_id: None, max_controls: 40 });
+        let names: Vec<&str> = summary.controls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["[password]", "더하기", "7", "일치"]);
+        assert_eq!(summary.total, 4);
+        assert!(!summary.truncated);
+        assert_eq!(summary.controls[0].control_type, "edit");
+        assert!(summary.controls[0].is_password);
+        assert!(!names.iter().any(|name| name.contains("비밀번호")), "password field names are masked");
+
+        // Count cap.
+        let capped = summarize_uia_nodes(&nodes, &UiaListQuery { window_id: None, max_controls: 2 });
+        assert_eq!(capped.controls.len(), 2);
+        assert_eq!(capped.total, 4);
+        assert!(capped.truncated);
+
+        // Byte cap: many long names stop before the byte budget is exceeded.
+        let long_nodes: Vec<UiaNode> = (0..30)
+            .map(|i| node(&format!("{}{}", "가".repeat(78), i), "button", 0, i * 10, 50, 8))
+            .collect();
+        let byte_capped = summarize_uia_nodes(&long_nodes, &UiaListQuery { window_id: None, max_controls: 64 });
+        assert!(byte_capped.controls.len() < 30);
+        assert!(byte_capped.truncated);
+        let estimated: usize = byte_capped.controls.iter().map(|c| c.name.len() + c.control_type.len() + 32).sum();
+        assert!(estimated <= MAX_UIA_LIST_BYTES);
+        // Long names are clipped to 80 characters.
+        assert!(byte_capped.controls.iter().all(|c| c.name.chars().count() <= MAX_UIA_SUMMARY_NAME_CHARS));
+    }
+
+    #[test]
+    fn uia_list_query_json_defaults_and_validation() {
+        let q = UiaListQuery::from_json(&serde_json::json!({})).unwrap();
+        assert_eq!(q.window_id, None);
+        assert_eq!(q.max_controls, DEFAULT_UIA_LIST_MAX_CONTROLS);
+        let full = UiaListQuery::from_json(&serde_json::json!({ "windowId": "123456", "maxControls": 64 })).unwrap();
+        assert_eq!(full.window_id.as_deref(), Some("123456"));
+        assert_eq!(full.max_controls, 64);
+        for bad in [
+            serde_json::json!({ "windowId": "abc" }),
+            serde_json::json!({ "maxControls": 0 }),
+            serde_json::json!({ "maxControls": 65 }),
+            serde_json::json!({ "maxControls": "ten" }),
+        ] {
+            let err = UiaListQuery::from_json(&bad).unwrap_err();
+            assert_eq!(err.code, "INVALID_ARGUMENT", "{:?}", bad);
+        }
     }
 
     #[test]

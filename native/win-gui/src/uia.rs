@@ -1,9 +1,10 @@
-//! Lightweight foreground window + UIA focused-element probe (`IsPassword` only; no tree walk)
-//! and the `uia_find` local reflex search (visible, enabled controls by name / control type;
-//! never reads or returns a control value, password fields are only flagged).
+//! Lightweight foreground window + UIA focused-element probe (`IsPassword` only; no tree walk),
+//! the `uia_find` local reflex search (visible, enabled controls by name / control type) and the
+//! `uia_list` compact foreground control summary. Neither search ever reads or returns a control
+//! value: password fields are only flagged (and masked in the summary).
 use crate::protocol::HelperError;
 use crate::rect::Rect;
-use crate::reflex::{UiaMatch, UiaQuery};
+use crate::reflex::{UiaListQuery, UiaMatch, UiaQuery, UiaSummary};
 #[cfg(windows)]
 use crate::reflex::{self, UiaNode};
 
@@ -14,6 +15,17 @@ pub struct UiaFindResult {
     /// False when the request pinned `windowId` but the foreground window is a different one.
     pub window_matched: bool,
     pub matches: Vec<UiaMatch>,
+    /// Number of UIA elements examined before filtering.
+    pub visited: usize,
+}
+
+/// Result of a `uia_list` compact foreground control summary.
+pub struct UiaListResult {
+    pub window_id: String,
+    pub window_title: String,
+    /// False when the request pinned `windowId` but the foreground window is a different one.
+    pub window_matched: bool,
+    pub summary: UiaSummary,
     /// Number of UIA elements examined before filtering.
     pub visited: usize,
 }
@@ -157,6 +169,43 @@ fn foreground_window_text(hwnd: windows::Win32::Foundation::HWND) -> (String, St
 #[cfg(windows)]
 const UIA_FIND_MAX_ELEMENTS: usize = 2000;
 
+/// Collect visible/inspectable UIA nodes from one FindAll result (bounded element count).
+/// Only the IsPassword flag is read; a control's Value is never requested.
+#[cfg(windows)]
+unsafe fn collect_nodes(
+    found: &windows::Win32::UI::Accessibility::IUIAutomationElementArray,
+) -> (Vec<UiaNode>, usize) {
+    let count = found.Length().unwrap_or(0).max(0) as usize;
+    let limit = count.min(UIA_FIND_MAX_ELEMENTS);
+    let mut nodes: Vec<UiaNode> = Vec::with_capacity(limit.min(64));
+    let mut visited = 0usize;
+    for i in 0..limit {
+        let Ok(element) = found.GetElement(i as i32) else { continue };
+        visited += 1;
+        let name = element.CurrentName().map(|text| text.to_string()).unwrap_or_default();
+        let control_type = element
+            .CurrentControlType()
+            .map(|id| reflex::control_type_name(id.0).to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let rect = element.CurrentBoundingRectangle().unwrap_or_default();
+        let enabled = element.CurrentIsEnabled().map(|flag| flag.as_bool()).unwrap_or(false);
+        let offscreen = element.CurrentIsOffscreen().map(|flag| flag.as_bool()).unwrap_or(true);
+        let is_password = element.CurrentIsPassword().map(|flag| flag.as_bool()).unwrap_or(false);
+        nodes.push(UiaNode {
+            name,
+            control_type,
+            x: rect.left,
+            y: rect.top,
+            width: (rect.right - rect.left).max(0),
+            height: (rect.bottom - rect.top).max(0),
+            enabled,
+            offscreen,
+            is_password,
+        });
+    }
+    (nodes, visited)
+}
+
 #[cfg(windows)]
 impl UiaProbe {
     /// Search visible, enabled UIA controls in the foreground window (never reads values).
@@ -199,37 +248,50 @@ impl UiaProbe {
             let found = root
                 .FindAll(TreeScope_Descendants, &condition)
                 .map_err(|e| HelperError::new("GUI_CAPTURE_FAILED", format!("UIA FindAll failed: {}", e)))?;
-            let count = found.Length().unwrap_or(0).max(0) as usize;
-            let limit = count.min(UIA_FIND_MAX_ELEMENTS);
-            let mut nodes: Vec<UiaNode> = Vec::with_capacity(limit.min(64));
-            let mut visited = 0usize;
-            for i in 0..limit {
-                let Ok(element) = found.GetElement(i as i32) else { continue };
-                visited += 1;
-                let name = element.CurrentName().map(|text| text.to_string()).unwrap_or_default();
-                let control_type = element
-                    .CurrentControlType()
-                    .map(|id| reflex::control_type_name(id.0).to_string())
-                    .unwrap_or_else(|_| "unknown".to_string());
-                let rect = element.CurrentBoundingRectangle().unwrap_or_default();
-                let enabled = element.CurrentIsEnabled().map(|flag| flag.as_bool()).unwrap_or(false);
-                let offscreen = element.CurrentIsOffscreen().map(|flag| flag.as_bool()).unwrap_or(true);
-                // Only the IsPassword flag is read; a control's Value is never requested.
-                let is_password = element.CurrentIsPassword().map(|flag| flag.as_bool()).unwrap_or(false);
-                nodes.push(UiaNode {
-                    name,
-                    control_type,
-                    x: rect.left,
-                    y: rect.top,
-                    width: (rect.right - rect.left).max(0),
-                    height: (rect.bottom - rect.top).max(0),
-                    enabled,
-                    offscreen,
-                    is_password,
-                });
-            }
+            let (nodes, visited) = collect_nodes(&found);
             let matches = reflex::match_uia_nodes(&nodes, query);
             Ok(UiaFindResult { window_id, window_title, window_matched: true, matches, visited })
+        }
+    }
+
+    /// Bounded, secret-safe summary of the foreground window's visible, enabled interactive
+    /// controls (control type + name only; password fields masked; no Value is ever read).
+    pub fn list(&mut self, query: &UiaListQuery) -> Result<UiaListResult, HelperError> {
+        use windows::Win32::UI::Accessibility::TreeScope_Descendants;
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_invalid() {
+            return Err(HelperError::new("GUI_CAPTURE_FAILED", "no foreground window is available for a UIA control list"));
+        }
+        let (window_id, window_title) = foreground_window_text(hwnd);
+        if let Some(expected) = query.window_id.as_deref() {
+            if expected != window_id {
+                return Ok(UiaListResult {
+                    window_id,
+                    window_title,
+                    window_matched: false,
+                    summary: UiaSummary { controls: Vec::new(), total: 0, truncated: false },
+                    visited: 0,
+                });
+            }
+        }
+        let automation = self.automation().ok_or_else(|| {
+            HelperError::new("GUI_UNSUPPORTED", "Windows UI Automation is not available in this session")
+        })?;
+        unsafe {
+            let root = automation
+                .ElementFromHandle(hwnd)
+                .map_err(|e| HelperError::new("GUI_CAPTURE_FAILED", format!("UIA ElementFromHandle failed: {}", e)))?;
+            let condition = automation
+                .CreateTrueCondition()
+                .map_err(|e| HelperError::new("GUI_CAPTURE_FAILED", format!("UIA CreateTrueCondition failed: {}", e)))?;
+            let found = root
+                .FindAll(TreeScope_Descendants, &condition)
+                .map_err(|e| HelperError::new("GUI_CAPTURE_FAILED", format!("UIA FindAll failed: {}", e)))?;
+            let (nodes, visited) = collect_nodes(&found);
+            let summary = reflex::summarize_uia_nodes(&nodes, query);
+            Ok(UiaListResult { window_id, window_title, window_matched: true, summary, visited })
         }
     }
 }
@@ -238,6 +300,10 @@ impl UiaProbe {
 impl UiaProbe {
     pub fn find(&mut self, _query: &UiaQuery) -> Result<UiaFindResult, HelperError> {
         Err(HelperError::new("GUI_UNSUPPORTED", "UIA control search requires the Windows helper"))
+    }
+
+    pub fn list(&mut self, _query: &UiaListQuery) -> Result<UiaListResult, HelperError> {
+        Err(HelperError::new("GUI_UNSUPPORTED", "UIA control listing requires the Windows helper"))
     }
 }
 
