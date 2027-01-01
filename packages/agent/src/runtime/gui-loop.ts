@@ -38,8 +38,20 @@
  *     foreground window: if the active window changes mid-reflex the reflex stops at once and
  *     control returns to the VLM to re-plan.
  *   - A colour reflex is capped by `max` (hard cap 50) and also hands control back to the VLM on
- *     not_found / max / sensitive (password field focused) — the stream is closed and the next
- *     step re-observes and asks the VLM with the fresh screen.
+ *     not_found / max / sensitive (password field focused) / unchanged — the stream is closed and
+ *     the next step re-observes and asks the VLM with the fresh screen.
+ *   - Duplicate-click guard: right after a click the browser has not repainted yet, so the cached
+ *     pre-click frame still shows the same target. After every reflex click the loop waits
+ *     (bounded: `probe()` polled every 16 ms up to 120 ms, overridable with
+ *     BRC_GUI_REFLEX_SETTLE_POLL_MS / BRC_GUI_REFLEX_SETTLE_MS) for a visual change before the
+ *     next `find_color` scan. If the matched frame is still the one just clicked and the centroid
+ *     is within 8 px of the clicked point, the click is suppressed and the burst stops
+ *     (`stop: 'unchanged'`) instead of re-clicking the same spot; a repaint resumes the next
+ *     target on the first poll.
+ *   - Reflex stale policy: `CLICK_COLOR` / `CLICK_UIA` re-scan the live frame right before
+ *     clicking, so a same-window repaint while the VLM was thinking is NOT stale (no redundant
+ *     staleRetry / second VLM call). A changed active window still aborts (one retry, then
+ *     GUI_STALE_STATE), and fixed-coordinate actions keep the strict frame + window check.
  *   - Telemetry: vlmCalls, reflexActions, reflexHits, reflexMisses, reflexMedianMs,
  *     reflexTotalMs in `timing` / `_meta.guiTiming` and step history.
  */
@@ -142,7 +154,7 @@ interface ReflexOutcome {
   hits: number;
   misses: number;
   latencies: number[];
-  stop?: 'max' | 'not_found' | 'window_changed' | 'sensitive' | 'clicked';
+  stop?: 'max' | 'not_found' | 'window_changed' | 'sensitive' | 'unchanged' | 'clicked';
   detail?: string;
   code?: string;
   reason?: string;
@@ -298,14 +310,24 @@ export interface StaleProbeResult {
  * Cheap stale-state probe before dispatching a step's first action ("targets" policy inside
  * gui_run): the active window and whether the desktop changed since the observed frame.
  * A missing or failing probe never blocks (drivers without probe() keep the old behavior).
+ *
+ * `windowOnly` is used for local reflex lines (`CLICK_COLOR` / `CLICK_UIA`): the reflex re-scans
+ * the live frame right before clicking, so a repaint inside the same window while the VLM was
+ * thinking does not invalidate the plan — only a changed active window does. Fixed-coordinate
+ * actions keep the strict frame + window check.
  */
-export async function probeStaleState(backend: GuiBackend, observation: GuiObservation): Promise<StaleProbeResult> {
+export async function probeStaleState(
+  backend: GuiBackend,
+  observation: GuiObservation,
+  options: { windowOnly?: boolean } = {},
+): Promise<StaleProbeResult> {
   if (typeof backend.probe !== 'function') return { stale: false, window: false };
   let probe: GuiProbeResult;
   try { probe = await backend.probe(); } catch { return { stale: false, window: false }; }
   if (observation.windowId && probe.windowId && probe.windowId !== observation.windowId) {
     return { stale: true, window: true, reason: `The active window changed before acting (observed ${observation.windowId}, current ${probe.windowId}).` };
   }
+  if (options.windowOnly) return { stale: false, window: false };
   if (probe.frameId && observation.frameId && probe.frameId !== observation.frameId) {
     return { stale: true, window: false, reason: `The screen frame changed before acting (observed ${observation.frameId}, current ${probe.frameId}).` };
   }
@@ -313,6 +335,105 @@ export async function probeStaleState(backend: GuiBackend, observation: GuiObser
     return { stale: true, window: false, reason: 'The desktop changed after the observation frame was captured.' };
   }
   return { stale: false, window: false };
+}
+
+/** Post-click settle tuning for the local colour reflex (ms / px). */
+export const GUI_REFLEX_SETTLE = {
+  defaultCapMs: 120,
+  defaultPollMs: 16,
+  maxCapMs: 1000,
+  maxPollMs: 250,
+  /** Same-coordinate debounce radius around the just-clicked point. */
+  duplicateRadiusPx: 8,
+} as const;
+
+/** Resolve the bounded post-click settle wait from env (tests shorten it). */
+export function guiReflexSettleConfig(env: NodeJS.ProcessEnv = process.env): { pollMs: number; capMs: number } {
+  const read = (name: string, fallback: number, max: number): number => {
+    const raw = Number.parseInt(env[name] ?? '', 10);
+    return Number.isFinite(raw) ? Math.max(0, Math.min(max, raw)) : fallback;
+  };
+  return {
+    pollMs: Math.max(1, read('BRC_GUI_REFLEX_SETTLE_POLL_MS', GUI_REFLEX_SETTLE.defaultPollMs, GUI_REFLEX_SETTLE.maxPollMs)),
+    capMs: read('BRC_GUI_REFLEX_SETTLE_MS', GUI_REFLEX_SETTLE.defaultCapMs, GUI_REFLEX_SETTLE.maxCapMs),
+  };
+}
+
+/** Frame identity of a reflex scan / probe (frameId, or screenHash when frameId is absent). */
+export interface ReflexFrameSnapshot {
+  frameId?: string;
+  screenHash?: string;
+}
+
+function reflexFrameSnapshot(frame: { frameId?: string; screenHash?: string } | undefined): ReflexFrameSnapshot {
+  return {
+    ...(frame?.frameId ? { frameId: frame.frameId } : {}),
+    ...(frame?.screenHash ? { screenHash: frame.screenHash } : {}),
+  };
+}
+
+/** true/false when both sides report a frame identity; undefined when the driver does not. */
+export function isSameReflexFrame(a: ReflexFrameSnapshot, b: ReflexFrameSnapshot): boolean | undefined {
+  if (a.frameId && b.frameId) return a.frameId === b.frameId;
+  if (a.screenHash && b.screenHash) return a.screenHash === b.screenHash;
+  return undefined;
+}
+
+/** True when (ax, ay) is within the duplicate-click radius of (bx, by). */
+export function isSameReflexPoint(ax: number, ay: number, bx: number, by: number, radius = GUI_REFLEX_SETTLE.duplicateRadiusPx): boolean {
+  const dx = ax - bx;
+  const dy = ay - by;
+  return dx * dx + dy * dy <= radius * radius;
+}
+
+export type ReflexSettleResult = 'changed' | 'unchanged' | 'unknown';
+
+/**
+ * Wait (bounded) for the desktop to visually react to a reflex click before the next find_color
+ * scan. Uses the cheap `probe()` (DXGI zero-wait peek, no screenshot) so the repaint is picked up
+ * on the first poll; a frame consumed by the peek is kept for the next scan. Drivers without a
+ * probe (or without a desktop-change signal) get one short tick and report `unknown`, leaving the
+ * decision to the next scan's frameId/screenHash. Wall-clock timers are used on purpose: the
+ * injected `now()` clock in tests advances only on driver calls.
+ */
+export async function waitForReflexFrameChange(
+  backend: GuiBackend,
+  clicked: ReflexFrameSnapshot,
+  options: { check: () => void; pollMs: number; capMs: number },
+): Promise<ReflexSettleResult> {
+  const sleep = (ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const probe = backend.probe;
+  if (typeof probe !== 'function') {
+    options.check();
+    await sleep(Math.max(1, options.pollMs));
+    return 'unknown';
+  }
+  const startedAt = Date.now();
+  for (;;) {
+    options.check();
+    let result: GuiProbeResult | undefined;
+    try { result = await probe.call(backend); } catch { return 'unknown'; }
+    let hasChangeSignal = false;
+    let changed = false;
+    if (result) {
+      if (typeof result.changed === 'boolean') hasChangeSignal = true;
+      if (result.changed === true) changed = true;
+      if (clicked.frameId && result.frameId && result.frameId !== clicked.frameId) changed = true;
+      if (clicked.screenHash && result.screenHash && result.screenHash !== clicked.screenHash) changed = true;
+    }
+    if (changed) return 'changed';
+    if (!hasChangeSignal) {
+      // No desktop-change signal (e.g. GDI capture): let the next scan hash decide.
+      options.check();
+      await sleep(Math.max(1, options.pollMs));
+      return 'unknown';
+    }
+    const elapsed = Date.now() - startedAt;
+    if (elapsed >= options.capMs) return 'unchanged';
+    const wait = Math.min(Math.max(1, options.pollMs), Math.max(1, options.capMs - elapsed));
+    options.check();
+    await sleep(wait);
+  }
 }
 
 export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> {
@@ -329,6 +450,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
   const history: GuiPlanHistoryEntry[] = [];
   const mode: GuiObservationMode = options.observeMode ?? 'hybrid';
   const pausePollMs = guiPausePollMs();
+  const reflexSettle = guiReflexSettleConfig();
   let lastObservation: GuiObservation | undefined;
   let lastFrameId: string | undefined;
   let executedActions = 0;
@@ -440,6 +562,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
             }
             const expectedWindow = current.windowId;
             const maxClicks = Math.max(1, Math.min(GUI_REFLEX_LIMITS.maxClicksCap, target.maxClicks ?? GUI_REFLEX_LIMITS.defaultMaxClicks));
+            let lastClick: { x: number; y: number; frame: ReflexFrameSnapshot; settle: ReflexSettleResult | 'none' } | undefined;
             for (let i = 0; i < maxClicks; i++) {
               const guard = await reflexGuard();
               if (guard.interrupted) return result({ status: 'interrupted', misses: 0, reason: guard.interrupted });
@@ -472,6 +595,18 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
               if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || (width !== undefined && x >= width) || (height !== undefined && y >= height)) {
                 return result({ status: 'done', stop: 'not_found', misses: 1, detail: 'The colour match is outside the screen bounds; control returns to the planner.' });
               }
+              // Duplicate-click guard: right after a click the browser may not have repainted yet, so
+              // the cached pre-click frame still shows the same target. Never click the same spot
+              // again on an unchanged frame — stop the burst cleanly and hand control to the VLM.
+              if (lastClick && isSameReflexPoint(x, y, lastClick.x, lastClick.y)) {
+                const sameFrame = isSameReflexFrame(reflexFrameSnapshot(found), lastClick.frame);
+                if (sameFrame === true || (sameFrame === undefined && lastClick.settle === 'unchanged')) {
+                  return result({
+                    status: 'done', stop: 'unchanged', misses: 1,
+                    detail: `The screen did not change after the reflex click at (${lastClick.x}, ${lastClick.y}) and the same target is still at (${x}, ${y}); the reflex stopped instead of clicking it again.`,
+                  });
+                }
+              }
               const clicked = await reflexClick(x, y);
               latencies.push(Math.max(0, now() - startedAt));
               if (!clicked.ok) {
@@ -480,6 +615,14 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
                 return result({ status: 'failed', misses: 0, error: clicked.error });
               }
               hits += 1;
+              const clickedFrame = reflexFrameSnapshot(found);
+              lastClick = { x, y, frame: clickedFrame, settle: 'none' };
+              if (i + 1 < maxClicks) {
+                // Give the compositor a moment to repaint the click result before scanning again.
+                lastClick.settle = await waitForReflexFrameChange(backend, clickedFrame, {
+                  check, pollMs: reflexSettle.pollMs, capMs: reflexSettle.capMs,
+                });
+              }
             }
             return result({ status: 'done', stop: 'max', misses: 0, detail: `The colour reflex reached its click cap (${maxClicks}); control returns to the planner.` });
           };
@@ -630,10 +773,13 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
               }
 
               // Stale-state probe before the first input of the step (actions and reflex lines).
+              // Reflex lines re-scan the live frame, so only a changed active window makes them
+              // stale; fixed-coordinate actions keep the strict frame + window check.
               if (staleCheckPending) {
                 staleCheckPending = false;
+                const reflexLine = event.type === 'reflex_color' || event.type === 'reflex_uia';
                 let stale: StaleProbeResult = { stale: false, window: false };
-                try { stale = await probeStaleState(backend, observation); } catch { /* probe failures never block */ }
+                try { stale = await probeStaleState(backend, observation, reflexLine ? { windowOnly: true } : {}); } catch { /* probe failures never block */ }
                 const decision = staleDecision(stale);
                 if (decision === 'retry') { staleAgain = true; break; }
                 if (decision === 'escalate') {

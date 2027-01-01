@@ -19,13 +19,16 @@ for (const key of ['BRC_GUI_ENABLED', 'BRC_GUI_RUN', 'BRC_GUI_ALLOW_SENSITIVE', 
   'FAKE_GUI_HELPER_MODE', 'FAKE_GUI_HELPER_FIND_MODE', 'FAKE_GUI_HELPER_UIA_MODE', 'FAKE_GUI_HELPER_LOG']) {
   delete process.env[key];
 }
+// Shorten the bounded post-click settle wait so the regression tests stay fast.
+process.env.BRC_GUI_REFLEX_SETTLE_MS = '40';
+process.env.BRC_GUI_REFLEX_SETTLE_POLL_MS = '5';
 
 const fixture = fileURLToPath(new URL('./fixtures/fake-gui-helper.mjs', import.meta.url));
 const { callTool } = await import('../dist/dispatcher.js');
 const { configManager } = await import('../dist/core/config-manager.js');
 const { setGuiBackend } = await import('../dist/runtime/gui-drivers/index.js');
 const { WindowsNativeDriver } = await import('../dist/runtime/gui-drivers/windows-native-driver.js');
-const { runGuiLoop, medianMs } = await import('../dist/runtime/gui-loop.js');
+const { runGuiLoop, medianMs, guiReflexSettleConfig, isSameReflexFrame, isSameReflexPoint } = await import('../dist/runtime/gui-loop.js');
 const { resetGuiRunner } = await import('../dist/runtime/gui-runner.js');
 const { setGuiPlanner, OpenAiCompatibleGuiPlanner, createGuiPlannerFromEnv } = await import('../dist/runtime/gui-planner.js');
 const { GuiLineStreamParser, parseGuiLineProtocol, parseClickColorLine, parseClickUiaLine, GUI_REFLEX_LIMITS } = await import('../dist/runtime/gui-line-parser.js');
@@ -71,7 +74,7 @@ function scriptedPlanner(scripts, calls) {
 }
 
 function makeBackend(spec = {}) {
-  const calls = { observe: [], execute: [], executeAt: [], release: 0, findColor: [], uiaFind: [], interrupt: [] };
+  const calls = { observe: [], execute: [], executeAt: [], release: 0, findColor: [], uiaFind: [], interrupt: [], probe: [] };
   let obsCount = 0;
   let findIndex = 0;
   let clickCount = 0;
@@ -128,6 +131,13 @@ function makeBackend(spec = {}) {
       calls.uiaFind.push(request);
       if (spec.uiaFind) return spec.uiaFind(request, { calls, state });
       return { matches: [] };
+    };
+  }
+  if (spec.probe) {
+    backend.probe = async () => {
+      calls.probe.push(Date.now());
+      if (spec.probe) return spec.probe({ calls, state, index: calls.probe.length - 1 });
+      return { isPassword: false, windowId: state.windowId, capturedAt: Date.now() };
     };
   }
   return { backend, calls, state };
@@ -557,7 +567,8 @@ test('colour reflex stops at the max safety cap and returns control to the VLM',
   ], calls);
   let n = 0;
   const { backend, calls: backendCalls } = makeBackend({
-    findColor: () => colorMatch(200 + (n++) * 5, 150),
+    // Each scan sees a freshly repainted frame (frameId changes), so the debounce does not fire.
+    findColor: () => colorMatch(200 + (n++) * 5, 150, { frameId: `scan_${n}` }),
   });
   const result = await runGuiLoop({ goal: 'aim', maxSteps: 4, timeoutMs: 10_000, planner, backend });
   assert.equal(result.status, 'done');
@@ -579,7 +590,8 @@ test('reflex halts immediately on GUI_PAUSED and resumes with a fresh VLM plan',
   const pauseState = { paused: false, resumeSeq: 0 };
   let pollsAfterPause = 0;
   const { backend, calls: backendCalls } = makeBackend({
-    findColor: () => colorMatch(300, 300),
+    // Every target click repaints the frame (new frameId) at the same colour hotspot.
+    findColor: (_request, { index }) => colorMatch(300, 300, { frameId: `scan_${index}` }),
     onExecute: (_actions, { clickCount }) => {
       if (clickCount >= 2) pauseState.paused = true; // [일시정지] pressed right after the 2nd click
       return undefined;
@@ -610,7 +622,7 @@ test('reflex halts on GUI_USER_INTERRUPTED, releases inputs and never retries', 
   const calls = { plannerCalls: [] };
   const planner = scriptedPlanner([['CLICK_COLOR 255,0,0 max=10'], ['DONE must not be called']], calls);
   const { backend, calls: backendCalls } = makeBackend({
-    findColor: () => colorMatch(300, 300),
+    findColor: (_request, { index }) => colorMatch(300, 300, { frameId: `scan_${index}` }),
     onExecute: (_actions, { clickCount }) => {
       if (clickCount >= 2) throw new AgentError('GUI_USER_INTERRUPTED', 'The local user interrupted GUI control (esc_double); the batch was aborted and held inputs were released.');
       return undefined;
@@ -669,6 +681,180 @@ test('runGuiLoop passes the policy coordSpace through to planStream', async () =
   const result = await runGuiLoop({ goal: 'x', maxSteps: 2, timeoutMs: 10_000, planner, backend, coordSpace: 'normalized1000' });
   assert.equal(result.status, 'done');
   assert.equal(calls.plannerCalls[0].coordSpace, 'normalized1000');
+});
+
+// ---------------------------------------------------------------------------
+// 3b) duplicate-click guard + reflex stale policy (same-window repaint vs window change)
+// ---------------------------------------------------------------------------
+
+test('settle config clamps env overrides and frame/point helpers work on the 8px radius', () => {
+  assert.deepEqual(guiReflexSettleConfig({}), { pollMs: 16, capMs: 120 });
+  assert.deepEqual(guiReflexSettleConfig({ BRC_GUI_REFLEX_SETTLE_MS: '5000', BRC_GUI_REFLEX_SETTLE_POLL_MS: '0' }), { pollMs: 1, capMs: 1000 });
+  assert.deepEqual(guiReflexSettleConfig({ BRC_GUI_REFLEX_SETTLE_MS: 'nope', BRC_GUI_REFLEX_SETTLE_POLL_MS: '-3' }), { pollMs: 1, capMs: 120 });
+  assert.equal(isSameReflexFrame({ frameId: 'f1', screenHash: 'a' }, { frameId: 'f1', screenHash: 'b' }), true);
+  assert.equal(isSameReflexFrame({ frameId: 'f1' }, { frameId: 'f2' }), false);
+  assert.equal(isSameReflexFrame({ screenHash: 'a' }, { screenHash: 'a' }), true);
+  assert.equal(isSameReflexFrame({}, { frameId: 'f1' }), undefined);
+  assert.equal(isSameReflexPoint(100, 100, 100, 100), true);
+  assert.equal(isSameReflexPoint(108, 100, 100, 100), true, 'exactly 8px is inside the radius');
+  assert.equal(isSameReflexPoint(109, 100, 100, 100), false);
+  assert.equal(isSameReflexPoint(106, 106, 100, 100), false, 'diagonal 8.49px is outside');
+});
+
+test('CLICK_COLOR does not duplicate a click when the cached frame is still unchanged after the click', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 255,0,0 tol=20 max=10'],
+    ['DONE replanned after the unchanged screen'],
+  ], calls);
+  const frozen = { frameId: 'f_frozen_frame', screenHash: 's'.repeat(64) };
+  const { backend, calls: backendCalls } = makeBackend({
+    screen: { width: 1366, height: 768 },
+    // probe reports the same frame and no desktop change for the whole settle window
+    probe: () => ({ isPassword: false, windowId: 'win-1', frameId: frozen.frameId, screenHash: frozen.screenHash, changed: false, capturedAt: Date.now() }),
+    // find_color keeps returning the cached pre-click frame with the same hotspot
+    findColor: () => colorMatch(500, 400, frozen),
+  });
+  const result = await runGuiLoop({ goal: 'hit targets', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(backendCalls.execute.length, 1, 'the cached pre-click frame must never cause a second click on the same spot');
+  assert.equal(backendCalls.findColor.length, 2);
+  assert.ok(backendCalls.probe.length >= 1, 'the reflex polled the cheap probe for a visual change after the click');
+  assert.equal(result.timing.reflexHits, 1);
+  assert.equal(result.timing.reflexMisses, 1);
+  assert.match(result.history[0].actions[0], /^click_color\(255,0,0/);
+  assert.match(result.history[0].actions[0], /1 click\(s\).*\[unchanged\]/);
+  assert.match(result.history[0].note, /did not change after the reflex click/);
+  assert.equal(calls.plannerCalls.length, 2, 'the burst stopped and handed control back to the VLM');
+});
+
+test('CLICK_COLOR resumes the next target as soon as the frame changes after a click', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 255,0,0 tol=20 max=10'],
+    ['DONE cleared'],
+  ], calls);
+  let clicked = false;
+  const { backend, calls: backendCalls } = makeBackend({
+    screen: { width: 1366, height: 768 },
+    // First probe after the click still sees the old frame; the second probe sees the repaint.
+    probe: ({ calls: c }) => ({
+      isPassword: false, windowId: 'win-1', changed: clicked && c.probe.length >= 2, capturedAt: Date.now(),
+    }),
+    onExecute: () => { clicked = true; return undefined; },
+    findColor: (_request, { index }) => {
+      if (index === 0) return colorMatch(300, 200, { frameId: 'f_first', screenHash: 'a'.repeat(64) });
+      if (index === 1) return colorMatch(700, 200, { frameId: 'f_second', screenHash: 'b'.repeat(64) });
+      return { found: false, matches: [], windowId: 'win-1' };
+    },
+  });
+  const result = await runGuiLoop({ goal: 'hit targets', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.deepEqual(backendCalls.execute.map((a) => [a.x, a.y]), [[300, 200], [700, 200]]);
+  assert.equal(backendCalls.findColor.length, 3);
+  assert.ok(backendCalls.probe.length >= 2 && backendCalls.probe.length <= 4,
+    `settle stops on the first changed probe instead of polling the whole cap (${backendCalls.probe.length} polls)`);
+  assert.equal(result.timing.reflexHits, 2);
+  assert.equal(result.timing.reflexMisses, 1);
+  assert.match(result.history[0].actions[0], /2 click\(s\).*\[not_found\]/);
+  assert.equal(calls.plannerCalls.length, 2);
+});
+
+test('a changed frameId at the same hotspot allows the next CLICK_COLOR click', async () => {
+  // Same hotspot coordinate but a changed frameId (the screen really repainted): the click proceeds.
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 255,0,0 max=2'],
+    ['DONE capped'],
+  ], calls);
+  let n = 0;
+  const { backend, calls: backendCalls } = makeBackend({
+    screen: { width: 1366, height: 768 },
+    probe: () => ({ isPassword: false, windowId: 'win-1', changed: true, capturedAt: Date.now() }),
+    findColor: () => colorMatch(500, 400, { frameId: `f_${n++}`, screenHash: 'c'.repeat(64) }),
+  });
+  const result = await runGuiLoop({ goal: 'aim', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(backendCalls.execute.length, 2);
+  assert.equal(result.timing.reflexHits, 2);
+  assert.match(result.history[0].actions[0], /2 click\(s\).*\[max\]/);
+});
+
+test('a same-window frame repaint during VLM inference does not staleRetry a CLICK_COLOR plan', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 255,0,0 max=1'],
+    ['DONE after reflex'],
+  ], calls);
+  let scan = 0;
+  const { backend, calls: backendCalls } = makeBackend({
+    // The frame repainted while the VLM was thinking, but the active window is the same.
+    probe: () => ({ isPassword: false, windowId: 'win-1', frameId: 'f_changed_while_thinking', screenHash: 'z'.repeat(64), changed: true, capturedAt: Date.now() }),
+    findColor: () => colorMatch(400 + (scan++) * 20, 300, { frameId: `scan_frame_${scan}`, windowId: 'win-1' }),
+  });
+  const result = await runGuiLoop({ goal: 'aim', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(result.timing.staleRetries, 0, 'CLICK_COLOR re-scans the live frame, so a same-window repaint is not stale');
+  assert.equal(calls.plannerCalls.length, 2, 'one VLM plan + one after the reflex handed back (no redundant retry)');
+  assert.equal(backendCalls.observe.length, 2);
+  assert.equal(backendCalls.execute.length, 1);
+  assert.equal(result.history[0].staleRetry, undefined);
+});
+
+test('a same-window frame repaint during VLM inference does not staleRetry a CLICK_UIA plan', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_UIA "Save" type=Button', 'DONE saved'],
+  ], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    probe: () => ({ isPassword: false, windowId: 'win-1', frameId: 'f_changed_while_thinking', screenHash: 'z'.repeat(64), changed: true, capturedAt: Date.now() }),
+    uiaFind: () => ({ matches: [uiaMatch('Save')], windowId: 'win-1', windowMatched: true }),
+  });
+  const result = await runGuiLoop({ goal: 'save', maxSteps: 3, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(result.timing.staleRetries, 0);
+  assert.equal(calls.plannerCalls.length, 1, 'no redundant VLM re-plan for the same window');
+  assert.equal(backendCalls.observe.length, 1);
+  assert.equal(backendCalls.execute.length, 1);
+});
+
+test('a windowId change during VLM inference still aborts a CLICK_COLOR plan with GUI_STALE_STATE', async () => {
+  const calls = { plannerCalls: [] };
+  // The last script is repeated for every call: even the retry re-plans a CLICK_COLOR while the
+  // active window keeps changing, which must escalate instead of clicking in the wrong window.
+  const planner = scriptedPlanner([['CLICK_COLOR 255,0,0 max=5']], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    probe: () => ({ isPassword: false, windowId: 'win-2', frameId: 'f_other', changed: false, capturedAt: Date.now() }),
+    findColor: () => colorMatch(300, 300, { windowId: 'win-1' }),
+  });
+  const result = await runGuiLoop({ goal: 'aim', maxSteps: 3, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'escalated');
+  assert.equal(result.escalationCode, 'GUI_STALE_STATE');
+  assert.match(result.reason, /active window changed/i);
+  assert.equal(backendCalls.execute.length, 0, 'nothing was clicked after the active window changed');
+  assert.equal(backendCalls.findColor.length, 0);
+  assert.equal(result.timing.staleRetries, 1);
+  assert.equal(calls.plannerCalls.length, 2, 'one retry re-plan, then escalation');
+  assert.equal(backendCalls.observe.length, 2);
+  assert.equal(result.history[0].error, 'GUI_STALE_STATE');
+});
+
+test('a same-window frame repaint during VLM inference still staleRetries a fixed click(x, y) plan', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['C 10 20', 'DONE first'],
+    ['C 11 22', 'DONE replanned'],
+  ], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    probe: () => ({ isPassword: false, windowId: 'win-1', frameId: 'f_new_frame', screenHash: 'z'.repeat(64), changed: true, capturedAt: Date.now() }),
+  });
+  const result = await runGuiLoop({ goal: 'click', maxSteps: 2, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(result.timing.staleRetries, 1, 'fixed coordinates keep the strict frame check');
+  assert.equal(calls.plannerCalls.length, 2);
+  assert.equal(backendCalls.observe.length, 2);
+  assert.deepEqual(backendCalls.execute, [{ type: 'click', x: 11, y: 22, button: 'left' }]);
+  assert.equal(result.history[0].staleRetry, true);
 });
 
 test('medianMs computes the median for odd and even samples', () => {
