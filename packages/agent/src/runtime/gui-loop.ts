@@ -40,14 +40,18 @@
  *   - A colour reflex is capped by `max` (hard cap 50) and also hands control back to the VLM on
  *     not_found / max / sensitive (password field focused) / unchanged — the stream is closed and
  *     the next step re-observes and asks the VLM with the fresh screen.
- *   - Duplicate-click guard: right after a click the browser has not repainted yet, so the cached
- *     pre-click frame still shows the same target. After every reflex click the loop waits
- *     (bounded: `probe()` polled every 16 ms up to 120 ms, overridable with
- *     BRC_GUI_REFLEX_SETTLE_POLL_MS / BRC_GUI_REFLEX_SETTLE_MS) for a visual change before the
- *     next `find_color` scan. If the matched frame is still the one just clicked and the centroid
- *     is within 8 px of the clicked point, the click is suppressed and the burst stops
- *     (`stop: 'unchanged'`) instead of re-clicking the same spot; a repaint resumes the next
- *     target on the first poll.
+ *   - Duplicate-click guard + content-hash settle: right after a click the browser has not
+ *     repainted yet, so the cached pre-click frame still shows the same target. The loop never
+ *     trusts the DXGI "a frame was presented" signal — `probe().changed` is true even for
+ *     cursor-only frames whose pixels are identical, so it cannot prove a repaint. After every
+ *     reflex click the loop keeps re-scanning with `find_color` (which captures the freshest
+ *     frame and returns its content hash `frameId`/`screenHash`) every 16 ms up to 200 ms
+ *     (BRC_GUI_REFLEX_SETTLE_POLL_MS / BRC_GUI_REFLEX_SETTLE_MS) until the scanned frame hash
+ *     actually differs from the clicked frame (or the target moved past 8 px / disappeared).
+ *     A scan that still returns the clicked frame at the same spot (≤ 8 px) is never clicked
+ *     again: once the bounded window expires the burst stops (`stop: 'unchanged'`) and hands
+ *     control back to the VLM. The scan that proves the repaint is used for the next click, so
+ *     the settle adds no extra scan when the frame has already changed.
  *   - Reflex stale policy: `CLICK_COLOR` / `CLICK_UIA` re-scan the live frame right before
  *     clicking, so a same-window repaint while the VLM was thinking is NOT stale (no redundant
  *     staleRetry / second VLM call). A changed active window still aborts (one retry, then
@@ -337,9 +341,10 @@ export async function probeStaleState(
   return { stale: false, window: false };
 }
 
-/** Post-click settle tuning for the local colour reflex (ms / px). */
+/** Post-click content-settle tuning for the local colour reflex (ms / px). */
 export const GUI_REFLEX_SETTLE = {
-  defaultCapMs: 120,
+  /** Bounded wait for the repaint after a click before the burst gives up with [unchanged]. */
+  defaultCapMs: 200,
   defaultPollMs: 16,
   maxCapMs: 1000,
   maxPollMs: 250,
@@ -386,54 +391,30 @@ export function isSameReflexPoint(ax: number, ay: number, bx: number, by: number
   return dx * dx + dy * dy <= radius * radius;
 }
 
-export type ReflexSettleResult = 'changed' | 'unchanged' | 'unknown';
+/** The just-clicked point and the content identity (frameId/screenHash) of the frame it was on. */
+export interface ReflexClickAnchor extends ReflexFrameSnapshot {
+  x: number;
+  y: number;
+}
+
+/** Anchor plus the wall-clock deadline of the bounded post-click content settle. */
+interface ReflexClickAnchorState extends ReflexClickAnchor {
+  settleDeadline: number;
+}
 
 /**
- * Wait (bounded) for the desktop to visually react to a reflex click before the next find_color
- * scan. Uses the cheap `probe()` (DXGI zero-wait peek, no screenshot) so the repaint is picked up
- * on the first poll; a frame consumed by the peek is kept for the next scan. Drivers without a
- * probe (or without a desktop-change signal) get one short tick and report `unknown`, leaving the
- * decision to the next scan's frameId/screenHash. Wall-clock timers are used on purpose: the
- * injected `now()` clock in tests advances only on driver calls.
+ * True when a `find_color` scan is still looking at the frame that was just clicked: the scanned
+ * centroid is within the duplicate radius of the clicked point AND the scanned frame has the same
+ * content identity (`frameId`/`screenHash`). A driver that reports no frame identity (undefined)
+ * cannot prove the screen repainted, so it is treated as unchanged too.
+ *
+ * The DXGI "a frame was presented" signal is deliberately NOT an input here: cursor movement and
+ * other metadata-only presents report `changed: true` with pixel-identical content, which is what
+ * made the earlier probe-based settle exit on the stale pre-click frame.
  */
-export async function waitForReflexFrameChange(
-  backend: GuiBackend,
-  clicked: ReflexFrameSnapshot,
-  options: { check: () => void; pollMs: number; capMs: number },
-): Promise<ReflexSettleResult> {
-  const sleep = (ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms));
-  const probe = backend.probe;
-  if (typeof probe !== 'function') {
-    options.check();
-    await sleep(Math.max(1, options.pollMs));
-    return 'unknown';
-  }
-  const startedAt = Date.now();
-  for (;;) {
-    options.check();
-    let result: GuiProbeResult | undefined;
-    try { result = await probe.call(backend); } catch { return 'unknown'; }
-    let hasChangeSignal = false;
-    let changed = false;
-    if (result) {
-      if (typeof result.changed === 'boolean') hasChangeSignal = true;
-      if (result.changed === true) changed = true;
-      if (clicked.frameId && result.frameId && result.frameId !== clicked.frameId) changed = true;
-      if (clicked.screenHash && result.screenHash && result.screenHash !== clicked.screenHash) changed = true;
-    }
-    if (changed) return 'changed';
-    if (!hasChangeSignal) {
-      // No desktop-change signal (e.g. GDI capture): let the next scan hash decide.
-      options.check();
-      await sleep(Math.max(1, options.pollMs));
-      return 'unknown';
-    }
-    const elapsed = Date.now() - startedAt;
-    if (elapsed >= options.capMs) return 'unchanged';
-    const wait = Math.min(Math.max(1, options.pollMs), Math.max(1, options.capMs - elapsed));
-    options.check();
-    await sleep(wait);
-  }
+export function isStaleReflexScan(found: ReflexFrameSnapshot, x: number, y: number, anchor: ReflexClickAnchor): boolean {
+  if (!isSameReflexPoint(x, y, anchor.x, anchor.y)) return false;
+  return isSameReflexFrame(found, anchor) !== false;
 }
 
 export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> {
@@ -562,67 +543,77 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
             }
             const expectedWindow = current.windowId;
             const maxClicks = Math.max(1, Math.min(GUI_REFLEX_LIMITS.maxClicksCap, target.maxClicks ?? GUI_REFLEX_LIMITS.defaultMaxClicks));
-            let lastClick: { x: number; y: number; frame: ReflexFrameSnapshot; settle: ReflexSettleResult | 'none' } | undefined;
+            // Post-click content settle: after a click the next scan may still return the cached
+            // pre-click frame (same frameId/screenHash at the same spot). That scan is not clicked
+            // again; the loop re-scans every pollMs until the frame content actually changes
+            // (new frameId/screenHash, or the target moved past 8 px / disappeared) or the bounded
+            // settle window (`anchor.settleDeadline`, wall clock) expires with [unchanged].
+            let lastClick: ReflexClickAnchorState | undefined;
             for (let i = 0; i < maxClicks; i++) {
-              const guard = await reflexGuard();
-              if (guard.interrupted) return result({ status: 'interrupted', misses: 0, reason: guard.interrupted });
-              if (guard.paused) return result({ status: 'paused', misses: 0 });
-              const startedAt = now();
-              const found: GuiColorResult = await backend.findColor({
-                rgb: target.rgb,
-                tolerance: target.tolerance,
-                minPixels: target.minPixels,
-                clusterRadius: target.clusterRadius,
-                prefer: target.prefer,
-                maxResults: 1,
-                ...(target.roi ? { roi: target.roi } : {}),
-              });
-              if (expectedWindow && found.windowId && found.windowId !== expectedWindow) {
-                return result({
-                  status: 'done', stop: 'window_changed', misses: 1,
-                  detail: `The active window changed during the colour reflex (expected ${expectedWindow}, current ${found.windowId}); control returns to the planner.`,
+              let found: GuiColorResult;
+              let x = 0;
+              let y = 0;
+              let scanStartedAt = now();
+              // Scan the freshest frame; while a post-click settle is pending, keep polling until
+              // the scanned content differs from the frame that was clicked.
+              for (;;) {
+                const guard = await reflexGuard();
+                if (guard.interrupted) return result({ status: 'interrupted', misses: 0, reason: guard.interrupted });
+                if (guard.paused) return result({ status: 'paused', misses: 0 });
+                scanStartedAt = now();
+                const scanWallStartedAt = Date.now(); // wall clock for the poll cadence
+                found = await backend.findColor({
+                  rgb: target.rgb,
+                  tolerance: target.tolerance,
+                  minPixels: target.minPixels,
+                  clusterRadius: target.clusterRadius,
+                  prefer: target.prefer,
+                  maxResults: 1,
+                  ...(target.roi ? { roi: target.roi } : {}),
                 });
-              }
-              const match = found.found ? found.matches?.[0] : undefined;
-              if (!match) return result({ status: 'done', stop: 'not_found', misses: 1, detail: 'The colour reflex found no matching target and returned control to the planner.' });
-              if (found.isPassword && !options.allowSensitive) {
-                return result({ status: 'done', stop: 'sensitive', misses: 1, detail: 'A password field is focused; the colour reflex stopped and returned control to the planner.' });
-              }
-              const x = Math.round(match.x);
-              const y = Math.round(match.y);
-              const width = current.screen?.width ?? found.width;
-              const height = current.screen?.height ?? found.height;
-              if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || (width !== undefined && x >= width) || (height !== undefined && y >= height)) {
-                return result({ status: 'done', stop: 'not_found', misses: 1, detail: 'The colour match is outside the screen bounds; control returns to the planner.' });
-              }
-              // Duplicate-click guard: right after a click the browser may not have repainted yet, so
-              // the cached pre-click frame still shows the same target. Never click the same spot
-              // again on an unchanged frame — stop the burst cleanly and hand control to the VLM.
-              if (lastClick && isSameReflexPoint(x, y, lastClick.x, lastClick.y)) {
-                const sameFrame = isSameReflexFrame(reflexFrameSnapshot(found), lastClick.frame);
-                if (sameFrame === true || (sameFrame === undefined && lastClick.settle === 'unchanged')) {
+                if (expectedWindow && found.windowId && found.windowId !== expectedWindow) {
+                  return result({
+                    status: 'done', stop: 'window_changed', misses: 1,
+                    detail: `The active window changed during the colour reflex (expected ${expectedWindow}, current ${found.windowId}); control returns to the planner.`,
+                  });
+                }
+                const match = found.found ? found.matches?.[0] : undefined;
+                if (!match) return result({ status: 'done', stop: 'not_found', misses: 1, detail: 'The colour reflex found no matching target and returned control to the planner.' });
+                if (found.isPassword && !options.allowSensitive) {
+                  return result({ status: 'done', stop: 'sensitive', misses: 1, detail: 'A password field is focused; the colour reflex stopped and returned control to the planner.' });
+                }
+                x = Math.round(match.x);
+                y = Math.round(match.y);
+                const width = current.screen?.width ?? found.width;
+                const height = current.screen?.height ?? found.height;
+                if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || (width !== undefined && x >= width) || (height !== undefined && y >= height)) {
+                  return result({ status: 'done', stop: 'not_found', misses: 1, detail: 'The colour match is outside the screen bounds; control returns to the planner.' });
+                }
+                // Duplicate-click guard: a scan that still returns the clicked frame at the same
+                // spot (≤ 8 px) is the stale pre-click frame, not a new target. Never click it.
+                if (!lastClick || !isStaleReflexScan(reflexFrameSnapshot(found), x, y, lastClick)) break;
+                const remaining = lastClick.settleDeadline - Date.now();
+                if (remaining <= 0) {
                   return result({
                     status: 'done', stop: 'unchanged', misses: 1,
                     detail: `The screen did not change after the reflex click at (${lastClick.x}, ${lastClick.y}) and the same target is still at (${x}, ${y}); the reflex stopped instead of clicking it again.`,
                   });
                 }
+                // Keep the poll cadence: wait only for the remainder of this poll interval and
+                // never past the settle deadline. The repaint usually lands within a few polls,
+                // and the scan that sees it is reused for the click below.
+                const wait = Math.max(0, Math.min(scanWallStartedAt + reflexSettle.pollMs - Date.now(), remaining));
+                if (wait > 0) await new Promise<void>((resolve) => setTimeout(resolve, wait));
               }
               const clicked = await reflexClick(x, y);
-              latencies.push(Math.max(0, now() - startedAt));
+              latencies.push(Math.max(0, now() - scanStartedAt));
               if (!clicked.ok) {
                 if (clicked.paused) return result({ status: 'paused', misses: 0 });
                 if (clicked.interrupted) return result({ status: 'interrupted', misses: 0, reason: clicked.interrupted });
                 return result({ status: 'failed', misses: 0, error: clicked.error });
               }
               hits += 1;
-              const clickedFrame = reflexFrameSnapshot(found);
-              lastClick = { x, y, frame: clickedFrame, settle: 'none' };
-              if (i + 1 < maxClicks) {
-                // Give the compositor a moment to repaint the click result before scanning again.
-                lastClick.settle = await waitForReflexFrameChange(backend, clickedFrame, {
-                  check, pollMs: reflexSettle.pollMs, capMs: reflexSettle.capMs,
-                });
-              }
+              lastClick = { x, y, ...reflexFrameSnapshot(found), settleDeadline: Date.now() + reflexSettle.capMs };
             }
             return result({ status: 'done', stop: 'max', misses: 0, detail: `The colour reflex reached its click cap (${maxClicks}); control returns to the planner.` });
           };

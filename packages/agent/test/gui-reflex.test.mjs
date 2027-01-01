@@ -28,7 +28,7 @@ const { callTool } = await import('../dist/dispatcher.js');
 const { configManager } = await import('../dist/core/config-manager.js');
 const { setGuiBackend } = await import('../dist/runtime/gui-drivers/index.js');
 const { WindowsNativeDriver } = await import('../dist/runtime/gui-drivers/windows-native-driver.js');
-const { runGuiLoop, medianMs, guiReflexSettleConfig, isSameReflexFrame, isSameReflexPoint } = await import('../dist/runtime/gui-loop.js');
+const { runGuiLoop, medianMs, guiReflexSettleConfig, isSameReflexFrame, isSameReflexPoint, isStaleReflexScan } = await import('../dist/runtime/gui-loop.js');
 const { resetGuiRunner } = await import('../dist/runtime/gui-runner.js');
 const { setGuiPlanner, OpenAiCompatibleGuiPlanner, createGuiPlannerFromEnv } = await import('../dist/runtime/gui-planner.js');
 const { GuiLineStreamParser, parseGuiLineProtocol, parseClickColorLine, parseClickUiaLine, GUI_REFLEX_LIMITS } = await import('../dist/runtime/gui-line-parser.js');
@@ -687,10 +687,10 @@ test('runGuiLoop passes the policy coordSpace through to planStream', async () =
 // 3b) duplicate-click guard + reflex stale policy (same-window repaint vs window change)
 // ---------------------------------------------------------------------------
 
-test('settle config clamps env overrides and frame/point helpers work on the 8px radius', () => {
-  assert.deepEqual(guiReflexSettleConfig({}), { pollMs: 16, capMs: 120 });
+test('settle config clamps env overrides and frame/point/stale-scan helpers work on the 8px content hash rule', () => {
+  assert.deepEqual(guiReflexSettleConfig({}), { pollMs: 16, capMs: 200 });
   assert.deepEqual(guiReflexSettleConfig({ BRC_GUI_REFLEX_SETTLE_MS: '5000', BRC_GUI_REFLEX_SETTLE_POLL_MS: '0' }), { pollMs: 1, capMs: 1000 });
-  assert.deepEqual(guiReflexSettleConfig({ BRC_GUI_REFLEX_SETTLE_MS: 'nope', BRC_GUI_REFLEX_SETTLE_POLL_MS: '-3' }), { pollMs: 1, capMs: 120 });
+  assert.deepEqual(guiReflexSettleConfig({ BRC_GUI_REFLEX_SETTLE_MS: 'nope', BRC_GUI_REFLEX_SETTLE_POLL_MS: '-3' }), { pollMs: 1, capMs: 200 });
   assert.equal(isSameReflexFrame({ frameId: 'f1', screenHash: 'a' }, { frameId: 'f1', screenHash: 'b' }), true);
   assert.equal(isSameReflexFrame({ frameId: 'f1' }, { frameId: 'f2' }), false);
   assert.equal(isSameReflexFrame({ screenHash: 'a' }, { screenHash: 'a' }), true);
@@ -699,6 +699,12 @@ test('settle config clamps env overrides and frame/point helpers work on the 8px
   assert.equal(isSameReflexPoint(108, 100, 100, 100), true, 'exactly 8px is inside the radius');
   assert.equal(isSameReflexPoint(109, 100, 100, 100), false);
   assert.equal(isSameReflexPoint(106, 106, 100, 100), false, 'diagonal 8.49px is outside');
+  // A scan is stale only when the content hash AND the point are both unchanged.
+  const anchor = { x: 700, y: 200, frameId: 'f_1', screenHash: 'a'.repeat(64) };
+  assert.equal(isStaleReflexScan({ frameId: 'f_1', screenHash: 'a'.repeat(64) }, 703, 201, anchor), true, 'same frame + same spot');
+  assert.equal(isStaleReflexScan({ frameId: 'f_2', screenHash: 'b'.repeat(64) }, 700, 200, anchor), false, 'repainted frame at the same spot is fresh content');
+  assert.equal(isStaleReflexScan({ frameId: 'f_1', screenHash: 'a'.repeat(64) }, 709, 200, anchor), false, 'moved target is fresh content');
+  assert.equal(isStaleReflexScan({}, 700, 200, anchor), true, 'no frame identity cannot prove a repaint');
 });
 
 test('CLICK_COLOR does not duplicate a click when the cached frame is still unchanged after the click', async () => {
@@ -708,40 +714,39 @@ test('CLICK_COLOR does not duplicate a click when the cached frame is still unch
     ['DONE replanned after the unchanged screen'],
   ], calls);
   const frozen = { frameId: 'f_frozen_frame', screenHash: 's'.repeat(64) };
+  const clock = { t: 1_000_000 };
   const { backend, calls: backendCalls } = makeBackend({
     screen: { width: 1366, height: 768 },
-    // probe reports the same frame and no desktop change for the whole settle window
-    probe: () => ({ isPassword: false, windowId: 'win-1', frameId: frozen.frameId, screenHash: frozen.screenHash, changed: false, capturedAt: Date.now() }),
+    // Cursor-only DXGI presents report changed:true on a pixel-identical frame (the bc605b2 trap);
+    // the settle must rely on the scanned frame hash only and still stop after the bounded window.
+    probe: () => ({ isPassword: false, windowId: 'win-1', frameId: frozen.frameId, screenHash: frozen.screenHash, changed: true, capturedAt: Date.now() }),
     // find_color keeps returning the cached pre-click frame with the same hotspot
-    findColor: () => colorMatch(500, 400, frozen),
+    findColor: () => { clock.t += 7; return colorMatch(500, 400, frozen); },
+    onExecute: () => { clock.t += 2; return undefined; },
   });
-  const result = await runGuiLoop({ goal: 'hit targets', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  const result = await runGuiLoop({ goal: 'hit targets', maxSteps: 4, timeoutMs: 15_000, planner, backend, now: () => clock.t });
   assert.equal(result.status, 'done');
   assert.equal(backendCalls.execute.length, 1, 'the cached pre-click frame must never cause a second click on the same spot');
-  assert.equal(backendCalls.findColor.length, 2);
-  assert.ok(backendCalls.probe.length >= 1, 'the reflex polled the cheap probe for a visual change after the click');
+  assert.ok(backendCalls.findColor.length >= 3, `the reflex kept polling find_color until the settle window expired (${backendCalls.findColor.length} scans)`);
   assert.equal(result.timing.reflexHits, 1);
   assert.equal(result.timing.reflexMisses, 1);
+  assert.equal(result.timing.reflexTotalMs, 9, 'settle polls are excluded from the reflex find+click latency');
   assert.match(result.history[0].actions[0], /^click_color\(255,0,0/);
   assert.match(result.history[0].actions[0], /1 click\(s\).*\[unchanged\]/);
   assert.match(result.history[0].note, /did not change after the reflex click/);
   assert.equal(calls.plannerCalls.length, 2, 'the burst stopped and handed control back to the VLM');
 });
 
-test('CLICK_COLOR resumes the next target as soon as the frame changes after a click', async () => {
+test('CLICK_COLOR resumes the next target on the first scan after a click when the repaint already arrived', async () => {
   const calls = { plannerCalls: [] };
   const planner = scriptedPlanner([
     ['CLICK_COLOR 255,0,0 tol=20 max=10'],
     ['DONE cleared'],
   ], calls);
-  let clicked = false;
   const { backend, calls: backendCalls } = makeBackend({
     screen: { width: 1366, height: 768 },
-    // First probe after the click still sees the old frame; the second probe sees the repaint.
-    probe: ({ calls: c }) => ({
-      isPassword: false, windowId: 'win-1', changed: clicked && c.probe.length >= 2, capturedAt: Date.now(),
-    }),
-    onExecute: () => { clicked = true; return undefined; },
+    // probe() reports changed:true (cursor-only presents) but the frame hash decides.
+    probe: () => ({ isPassword: false, windowId: 'win-1', changed: true, capturedAt: Date.now() }),
     findColor: (_request, { index }) => {
       if (index === 0) return colorMatch(300, 200, { frameId: 'f_first', screenHash: 'a'.repeat(64) });
       if (index === 1) return colorMatch(700, 200, { frameId: 'f_second', screenHash: 'b'.repeat(64) });
@@ -751,13 +756,76 @@ test('CLICK_COLOR resumes the next target as soon as the frame changes after a c
   const result = await runGuiLoop({ goal: 'hit targets', maxSteps: 4, timeoutMs: 10_000, planner, backend });
   assert.equal(result.status, 'done');
   assert.deepEqual(backendCalls.execute.map((a) => [a.x, a.y]), [[300, 200], [700, 200]]);
-  assert.equal(backendCalls.findColor.length, 3);
-  assert.ok(backendCalls.probe.length >= 2 && backendCalls.probe.length <= 4,
-    `settle stops on the first changed probe instead of polling the whole cap (${backendCalls.probe.length} polls)`);
+  assert.equal(backendCalls.findColor.length, 3, 'the already-repainted frame is clicked without extra settle polls');
   assert.equal(result.timing.reflexHits, 2);
   assert.equal(result.timing.reflexMisses, 1);
   assert.match(result.history[0].actions[0], /2 click\(s\).*\[not_found\]/);
   assert.equal(calls.plannerCalls.length, 2);
+});
+
+test('bc605b2 regression: changed:true on pixel-identical presents does not end the burst; the repaint 2-3 polls later keeps clicking in the SAME burst', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 255,0,0 tol=20 max=10'],
+    ['DONE cleared'],
+  ], calls);
+  // targets: (300,200)/f_1 -> (700,200)/f_2 -> (900,300)/f_3 -> gone. After each click two scans
+  // still return the cached clicked frame (the DXGI peek reported changed:true in between), the
+  // third scan is the real repaint with the next target.
+  const scans = [
+    [300, 200, 'f_1'], [300, 200, 'f_1'], [300, 200, 'f_1'],
+    [700, 200, 'f_2'], [705, 200, 'f_2'], [702, 200, 'f_2'],
+    [900, 300, 'f_3'], [900, 302, 'f_3'], [903, 300, 'f_3'],
+    null,
+  ];
+  const { backend, calls: backendCalls } = makeBackend({
+    screen: { width: 1366, height: 768 },
+    // probe() claims a new desktop frame was presented on every poll, yet the content is identical.
+    probe: () => ({ isPassword: false, windowId: 'win-1', frameId: 'f_1', screenHash: 'a'.repeat(64), changed: true, capturedAt: Date.now() }),
+    findColor: (_request, { index }) => {
+      const scan = scans[Math.min(index, scans.length - 1)];
+      if (!scan) return { found: false, matches: [], windowId: 'win-1', frameId: 'f_4', screenHash: 'd'.repeat(64) };
+      return colorMatch(scan[0], scan[1], { frameId: scan[2], screenHash: scan[2].padEnd(64, scan[2][2]) });
+    },
+  });
+  const result = await runGuiLoop({ goal: 'hit targets', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.deepEqual(backendCalls.execute.map((a) => [a.x, a.y]), [[300, 200], [700, 200], [900, 300]],
+    'all three targets are clicked inside the one CLICK_COLOR burst, none repeated on a stale frame');
+  assert.equal(backendCalls.findColor.length, scans.length);
+  assert.equal(result.timing.vlmCalls, 2, 'one VLM plan for the burst + one closing plan, not one per target');
+  assert.equal(result.timing.reflexActions, 1);
+  assert.equal(result.timing.reflexHits, 3);
+  assert.equal(result.timing.reflexMisses, 1);
+  assert.equal(calls.plannerCalls.length, 2);
+  assert.match(result.history[0].actions[0], /3 click\(s\).*\[not_found\]/);
+});
+
+test('CLICK_COLOR settle timeout with the same frameId/screenHash and centroid <= 8px ends with [unchanged] and 0 duplicate clicks', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_COLOR 255,0,0 max=10'],
+    ['DONE replanned'],
+  ], calls);
+  const frozen = { frameId: 'f_frozen', screenHash: 'f'.repeat(64) };
+  const { backend, calls: backendCalls } = makeBackend({
+    screen: { width: 1366, height: 768 },
+    probe: () => ({ isPassword: false, windowId: 'win-1', frameId: frozen.frameId, screenHash: frozen.screenHash, changed: true, capturedAt: Date.now() }),
+    // Every scan after the click returns the same content hash within the 8px debounce radius.
+    findColor: (_request, { index }) => colorMatch(600 + (index === 0 ? 0 : (index % 2) * 6), 350 - (index % 2) * 5, frozen),
+  });
+  const started = Date.now();
+  const result = await runGuiLoop({ goal: 'aim', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  const elapsed = Date.now() - started;
+  assert.equal(result.status, 'done');
+  assert.equal(backendCalls.execute.length, 1, 'exactly one click: the unchanged frame is never clicked twice');
+  assert.ok(backendCalls.findColor.length >= 3, `settle polled find_color until the 40ms cap (${backendCalls.findColor.length} scans)`);
+  assert.ok(elapsed >= 30 && elapsed < 2000, `bounded settle wait (${elapsed}ms for a 40ms cap, not an unbounded spin)`);
+  assert.equal(result.timing.reflexHits, 1);
+  assert.equal(result.timing.reflexMisses, 1);
+  assert.match(result.history[0].actions[0], /1 click\(s\).*\[unchanged\]/);
+  assert.match(result.history[0].note, /did not change after the reflex click/);
+  assert.equal(calls.plannerCalls.length, 2, 'control returns to the VLM after the bounded settle expires');
 });
 
 test('a changed frameId at the same hotspot allows the next CLICK_COLOR click', async () => {
