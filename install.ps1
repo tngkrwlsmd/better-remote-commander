@@ -131,8 +131,38 @@ try {
 
   $extractDir = Join-Path $tmp 'extracted'
   New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
-  try { & tar.exe -xzf $archivePath -C $extractDir } catch { throw '압축파일을 풀지 못했습니다. 파일이 손상되었거나 올바른 BRC 에이전트 압축파일이 아닙니다.' }
-  if ($LASTEXITCODE -ne 0) { throw '압축파일을 풀지 못했습니다. 파일이 손상되었거나 올바른 BRC 에이전트 압축파일이 아닙니다.' }
+  $extractError = '압축파일을 풀지 못했습니다. 파일이 손상되었거나 올바른 BRC 에이전트 압축파일이 아닙니다.'
+  $tarExtracted = $false
+  $previousErrorAction = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = 'Continue'
+    & tar.exe -xzf $archivePath -C $extractDir 2>$null
+    if ($LASTEXITCODE -eq 0) { $tarExtracted = $true }
+  } catch { } finally { $ErrorActionPreference = $previousErrorAction }
+  if (-not $tarExtracted) {
+    # 표준 Windows 권한(개발자 모드 아님)에서는 tar.exe가 디렉터리 심볼릭 링크를 만들지 못한다.
+    # 추출에 필요한 런타임과 도우미 두 파일만 먼저 풀고, 번들 Node 추출기로 전체를 안전하게 푼다.
+    if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+    $bootstrapDir = Join-Path $tmp 'bootstrap'
+    New-Item -ItemType Directory -Path $bootstrapDir -Force | Out-Null
+    $bootNode = Join-Path $bootstrapDir 'runtime\node.exe'
+    $bootExtractor = Join-Path $bootstrapDir 'tar-extract.mjs'
+    $attempts = @(
+      @('./runtime/node.exe', './tar-extract.mjs'),
+      @('runtime/node.exe', 'tar-extract.mjs')
+    )
+    foreach ($patterns in $attempts) {
+      if ((Test-Path -LiteralPath $bootNode -PathType Leaf) -and (Test-Path -LiteralPath $bootExtractor -PathType Leaf)) { break }
+      try {
+        $ErrorActionPreference = 'Continue'
+        & tar.exe -xzf $archivePath -C $bootstrapDir @patterns 2>$null
+      } catch { } finally { $ErrorActionPreference = $previousErrorAction }
+    }
+    if (-not ((Test-Path -LiteralPath $bootNode -PathType Leaf) -and (Test-Path -LiteralPath $bootExtractor -PathType Leaf))) { throw $extractError }
+    & $bootNode $bootExtractor $archivePath $extractDir
+    if ($LASTEXITCODE -ne 0) { throw $extractError }
+  }
 
   $srcDir = $extractDir
   $srcNode = Join-Path $srcDir 'runtime\node.exe'

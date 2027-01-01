@@ -17,7 +17,12 @@ await access(join(root,'brc-agent.ico'));
 await copyFile(resolve('packages/agent/assets/brc-tray.ps1'), join(root,'brc-tray.ps1'));
 await access(join(root,'brc-tray.ps1'));
 const windows=process.platform==='win32';
-if(windows)await copyFile(resolve('scripts/restore-windows-agent-links.mjs'), join(root,'restore-windows-agent-links.mjs'));
+if(windows){
+  await copyFile(resolve('scripts/restore-windows-agent-links.mjs'), join(root,'restore-windows-agent-links.mjs'));
+  // install.ps1이 표준 권한 Windows에서 tar.exe 대신 사용하는 Node 추출기(ESM으로 실행되도록 .mjs로 복사).
+  await copyFile(resolve('packages/agent/dist/tar-extract.js'), join(root,'tar-extract.mjs'));
+  await access(join(root,'tar-extract.mjs'));
+}
 const runtime=join(root,'runtime');
 await mkdir(runtime,{mode:0o755});
 const binary=join(runtime,windows?'node.exe':'node');

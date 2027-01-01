@@ -14,6 +14,7 @@ import { hasPendingRemoval, homeDir, loadCredentials, pairDevice, type DeviceCre
 import { isUnencryptedRemoteRelay, normalizeRelayUrl } from './transport/relay-url.js';
 import { synchronizeSavedRemoval } from './transport/unregister.js';
 import { buildRestartPlan, runningAgentPids, serviceStatus, stopAgentProcess, uninstallService as removeLoginService, type RestartMode } from './service.js';
+import { extractTarGzPortable } from './tar-extract.js';
 import { startTray, stopTray } from './tray.js';
 import { createTerminalPrompts } from './terminal-setup.js';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -226,10 +227,15 @@ async function validatePackageRoot(root: string): Promise<PackageInfo> {
   return info;
 }
 
-function extractTarGz(archive: string, destination: string): void {
-  const tar = process.platform === 'win32' ? 'tar.exe' : 'tar';
+async function extractTarGz(archive: string, destination: string): Promise<void> {
+  if (process.platform === 'win32') {
+    // 표준 Windows 권한(개발자 모드 아님)에서는 tar.exe가 디렉터리 심볼릭 링크를 만들지 못한다.
+    // Node 추출기가 디렉터리 링크를 정션으로 복원하고 경로 이탈을 검사한다.
+    await extractTarGzPortable(archive, destination);
+    return;
+  }
   try {
-    execFileSync(tar, ['-xzf', archive, '-C', destination], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 180000, windowsHide: true });
+    execFileSync('tar', ['-xzf', archive, '-C', destination], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 180000, windowsHide: true });
   } catch {
     throw new Error('압축파일을 풀지 못했습니다. 파일이 손상되었거나 올바른 BRC 에이전트 압축파일(.tar.gz)이 아닙니다.');
   }
@@ -291,7 +297,7 @@ async function prepareFromArchive(archivePath: string): Promise<PreparedPackage>
     await rm(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
   };
   try {
-    extractTarGz(resolved, tempRoot);
+    await extractTarGz(resolved, tempRoot);
     let root = tempRoot;
     if (!existsSync(path.join(root, 'brc-package.json'))) {
       const entries = (await readdir(tempRoot, { withFileTypes: true })).filter((entry) => entry.name !== '__MACOSX' && entry.name !== '.DS_Store');
@@ -431,6 +437,56 @@ function runInstalledCommand(installDir: string, args: string[]): { code: number
   const cli = path.join(installDir, 'dist', 'cli.js');
   const result = spawnSync(runtime, [cli, ...args], { encoding: 'utf8', timeout: 120000, windowsHide: true });
   return { code: result.status ?? 1, output: `${result.stdout ?? ''}${result.stderr ?? ''}`.trim() };
+}
+
+/** 설치 폴더의 번들 런타임으로 에이전트를 백그라운드 프로세스로 직접 시작한다. */
+function spawnInstalledAgent(installDir: string): boolean {
+  const runtime = runtimeBinary(installDir);
+  const cli = path.join(installDir, 'dist', 'cli.js');
+  if (!existsSync(runtime) || !existsSync(cli) || !loadCredentials()) return false;
+  try {
+    const child = spawn(runtime, [cli, '--no-browser', '--non-interactive'], { detached: true, stdio: 'ignore', windowsHide: true, cwd: installDir });
+    child.unref();
+    return Boolean(child.pid);
+  } catch {
+    return false;
+  }
+}
+
+/** 등록된 로그인 서비스(작업 스케줄러·systemd·launchd)를 시작하고 실행을 확인한다. */
+async function startRegisteredService(installDir: string): Promise<boolean> {
+  const service = serviceStatus();
+  if (!service.registered || service.kind === 'none') return false;
+  const plan = buildRestartPlan(process.platform, service.kind, {
+    cliPath: path.join(installDir, 'dist', 'cli.js'),
+    nodePath: runtimeBinary(installDir),
+    installDir,
+    uid: typeof process.getuid === 'function' ? process.getuid() : undefined,
+  });
+  if (plan.spawn || plan.start.length === 0) return false;
+  for (const command of plan.start) {
+    try {
+      execFileSync(command.command, command.args, { stdio: 'ignore', timeout: 60000, windowsHide: true });
+    } catch {
+      continue;
+    }
+    if (await waitForRunningAgent(installDir, process.pid, plan.verifyTimeoutMs)) return true;
+  }
+  return false;
+}
+
+/**
+ * 설치된 에이전트가 실행 중인지 확인하고, 멈춰 있으면 등록된 서비스를 먼저 시작해 보고
+ * 그래도 실행되지 않으면 설치 폴더의 런타임으로 직접 백그라운드 실행한다.
+ * 자동 시작 등록이 실패하거나 설치 폴더 교체 중 에이전트를 멈춘 뒤에도 PC가 오프라인으로 남지 않게 한다.
+ */
+async function ensureInstalledAgentRunning(installDir: string): Promise<boolean> {
+  if (!loadCredentials()) return false;
+  if (runningAgentPids({ installDir, excludePid: process.pid }).length > 0) return true;
+  if (await startRegisteredService(installDir)) return true;
+  if (runningAgentPids({ installDir, excludePid: process.pid }).length > 0) return true;
+  if (spawnInstalledAgent(installDir) && await waitForRunningAgent(installDir, process.pid, 8000)) return true;
+  return false;
 }
 
 /**
@@ -575,7 +631,11 @@ export async function installAgent(options: InstallAgentOptions = {}): Promise<I
 
     const sourceIsInstallDir = isSamePath(prepared.root, installDir);
     const hadInstall = !sourceIsInstallDir && existsSync(path.join(installDir, 'brc-package.json'));
+    let hadRunningAgent = false;
+    let hadRegisteredService = false;
     if (!sourceIsInstallDir) {
+      if (hadInstall) hadRunningAgent = runningAgentPids({ installDir, excludePid: process.pid }).length > 0;
+      hadRegisteredService = serviceStatus().registered;
       if (hadInstall) stopAgentProcess({ installDir, excludePid: process.pid });
       stopTray(installDir);
     }
@@ -585,7 +645,17 @@ export async function installAgent(options: InstallAgentOptions = {}): Promise<I
         const deploy = await deployPreparedDirectory(prepared.root, installDir, version);
         await deploy.commit();
       } catch (error) {
-        if (hadInstall) startTray(installDir);
+        if (hadInstall) {
+          startTray(installDir);
+          // 교체 실패로 되돌린 이전 버전이 오프라인으로 남지 않게 다시 실행한다.
+          if (hadRunningAgent || hadRegisteredService) {
+            const recovered = await ensureInstalledAgentRunning(installDir);
+            if (!recovered) {
+              const message = error instanceof Error ? error.message : String(error);
+              throw new Error(`${message}\n  이전 버전의 에이전트를 다시 시작하지 못했습니다. 설치 폴더의 update.cmd 또는 "brc-agent --restart"를 실행하세요.`);
+            }
+          }
+        }
         throw error;
       }
     }
@@ -593,19 +663,37 @@ export async function installAgent(options: InstallAgentOptions = {}): Promise<I
 
     let serviceRegistered = serviceStatus().registered;
     let serviceNote: string;
+    const extraNotes: string[] = [];
     if (options.service === false) {
       serviceNote = '자동 시작: 건너뜀 (--no-service)';
+      // 교체를 위해 멈춘 기존 에이전트가 있었다면 다시 실행한다.
+      if (hadInstall && (hadRunningAgent || hadRegisteredService)) {
+        const recovered = await ensureInstalledAgentRunning(installDir);
+        if (!recovered) extraNotes.push('  실행 중이던 에이전트를 다시 시작하지 못했습니다. 설치 폴더의 update.cmd 또는 "brc-agent --restart"를 실행하세요.');
+      }
     } else if (!credentials) {
       serviceNote = '자동 시작: 연결 정보가 없어 건너뜀';
     } else {
       const result = runInstalledCommand(installDir, ['--install-service']);
       if (result.code === 0) {
         serviceRegistered = true;
-        serviceNote = '자동 시작: 등록됨 (로그인할 때 자동으로 시작)';
+        // 등록 명령이 성공해도 실제 에이전트가 실행 중인지 확인하고, 아니면 직접 시작한다.
+        const running = await ensureInstalledAgentRunning(installDir);
+        serviceNote = running
+          ? '자동 시작: 등록됨 (로그인할 때 자동으로 시작)'
+          : '자동 시작: 등록했지만 에이전트가 실행 중인지 확인하지 못했습니다. 설치 폴더의 update.cmd 또는 "brc-agent --restart"를 실행하세요.';
         startTray(installDir);
       } else {
         serviceRegistered = serviceStatus().registered;
-        serviceNote = `자동 시작: 등록하지 못했습니다. ${serviceFailureReason(result.output)}`;
+        const reason = serviceFailureReason(result.output);
+        // 자동 시작 등록이 실패해도 에이전트는 지금 켜 둔다(등록은 다음에 다시 시도할 수 있다).
+        const recovered = await ensureInstalledAgentRunning(installDir);
+        if (recovered) {
+          serviceNote = `자동 시작: 등록하지 못했습니다. ${reason} 에이전트는 지금 바로 실행 중이지만 로그인할 때 자동으로 시작되지는 않습니다.`;
+          startTray(installDir);
+        } else {
+          serviceNote = `자동 시작: 등록하지 못했습니다. ${reason} 에이전트도 실행하지 못했습니다. 설치 폴더의 update.cmd 또는 "brc-agent --restart"를 다시 실행하세요.`;
+        }
       }
     }
 
@@ -613,6 +701,7 @@ export async function installAgent(options: InstallAgentOptions = {}): Promise<I
     const lines = [`BRC 에이전트 설치 완료 (v${version})`, `  설치 위치: ${installDir}`];
     if (saved) lines.push(`  릴레이: ${saved.relayUrl} · 기기 "${saved.name}" (${saved.deviceId})`);
     lines.push(`  ${serviceNote}`);
+    lines.push(...extraNotes);
     if (process.platform === 'win32') {
       if (pathAdded) lines.push('  새 터미널을 열면 brc-agent 명령을 사용할 수 있습니다.');
       else lines.push(`  터미널에서 brc-agent를 쓰려면 PATH에 추가하세요: ${installDir}`);
@@ -743,6 +832,7 @@ export async function updateAgent(options: UpdateAgentOptions = {}): Promise<Upd
     }
     const toVersion = prepared.info.version;
     const serviceWasRegistered = serviceStatus().registered;
+    const agentWasRunning = runningAgentPids({ installDir, excludePid: process.pid }).length > 0;
     stopAgentProcess({ installDir, excludePid: process.pid });
     stopTray(installDir);
     log(`v${fromVersion} → v${toVersion} 교체 중...`);
@@ -751,22 +841,50 @@ export async function updateAgent(options: UpdateAgentOptions = {}): Promise<Upd
       deploy = await deployPreparedDirectory(prepared.root, installDir, toVersion);
     } catch (error) {
       startTray(installDir);
+      // 교체 실패로 되돌린 이전 버전이 오프라인으로 남지 않게 다시 실행한다.
+      if (agentWasRunning || serviceWasRegistered) {
+        const recovered = await ensureInstalledAgentRunning(installDir);
+        if (!recovered) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(`${message}\n  이전 버전의 에이전트를 다시 시작하지 못했습니다. 설치 폴더의 update.cmd 또는 "brc-agent --restart"를 실행하세요.`);
+        }
+      }
       throw error;
     }
     let serviceNote: string;
     let serviceRestarted = false;
+    let agentNote: string | undefined;
     try {
       if (process.platform === 'win32') registerWindowsIntegration(installDir, toVersion);
       if (serviceWasRegistered) {
         const result = runInstalledCommand(installDir, ['--install-service']);
-        if (result.code === 0) { serviceRestarted = true; serviceNote = '자동 시작: 다시 시작됨'; }
-        else serviceNote = `자동 시작: 다시 시작하지 못했습니다. ${serviceFailureReason(result.output)}`;
+        if (result.code === 0) {
+          serviceRestarted = true;
+          const running = await ensureInstalledAgentRunning(installDir);
+          serviceNote = running
+            ? '자동 시작: 다시 시작됨'
+            : '자동 시작: 등록했지만 에이전트가 실행 중인지 확인하지 못했습니다. 설치 폴더의 update.cmd 또는 "brc-agent --restart"를 실행하세요.';
+        } else {
+          const reason = serviceFailureReason(result.output);
+          // 서비스 재등록이 실패해도 에이전트를 직접 실행해 PC가 오프라인으로 남지 않게 한다.
+          const recovered = await ensureInstalledAgentRunning(installDir);
+          serviceNote = recovered
+            ? `자동 시작: 다시 시작하지 못했습니다. ${reason} 에이전트는 지금 바로 실행 중이지만 다음 로그인 때 자동으로 시작되지 않을 수 있습니다.`
+            : `자동 시작: 다시 시작하지 못했습니다. ${reason} 에이전트도 다시 시작하지 못했습니다. 설치 폴더의 update.cmd 또는 "brc-agent --restart"를 다시 실행하세요.`;
+        }
       } else {
         serviceNote = '자동 시작: 등록되어 있지 않아 그대로 둠';
+        if (agentWasRunning) {
+          const recovered = await ensureInstalledAgentRunning(installDir);
+          agentNote = recovered
+            ? '  실행 중이던 에이전트를 다시 시작했습니다.'
+            : '  실행 중이던 에이전트를 다시 시작하지 못했습니다. 설치 폴더의 update.cmd 또는 "brc-agent --restart"를 실행하세요.';
+        }
       }
     } catch (error) {
       await deploy.rollback();
       startTray(installDir);
+      if (agentWasRunning || serviceWasRegistered) await ensureInstalledAgentRunning(installDir);
       throw error;
     }
     await deploy.commit();
@@ -777,6 +895,7 @@ export async function updateAgent(options: UpdateAgentOptions = {}): Promise<Upd
         : `BRC 에이전트를 v${fromVersion}에서 v${toVersion}(으)로 업데이트했습니다.`,
       `  설치 위치: ${installDir}`,
       `  ${serviceNote}`,
+      ...(agentNote ? [agentNote] : []),
       `  연결 정보와 설정(${homeDir()})은 그대로 유지했습니다.`,
     ];
     return { installDir, changed: true, fromVersion, toVersion, serviceRestarted, lines };

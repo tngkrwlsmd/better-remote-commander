@@ -50,10 +50,11 @@ function fixtureDir(version, extra = '') {
   writeFileSync(path.join(dir, 'dist', 'cli.js'),
     `const version = ${JSON.stringify(version)};\n` +
     `const extra = ${JSON.stringify(extra)};\n` +
-    `if (process.argv.includes('--version')) { console.log('brc-agent ' + version + ' (core ' + version + ')'); process.exit(0); }\n` +
+    `import { writeFileSync } from 'node:fs';\n` +
+    `if (process.argv.includes('--version')) { if (extra === 'fail-version') { console.error('simulated broken package'); process.exit(1); } console.log('brc-agent ' + version + ' (core ' + version + ')'); process.exit(0); }\n` +
     `if (process.argv.includes('--fake-agent')) { setInterval(() => {}, 1000); }\n` +
-    `if (process.argv.includes('--no-browser')) { console.log('fake-agent ' + version + ' ' + extra); setInterval(() => {}, 1000); }\n` +
-    `if (process.argv.includes('--install-service')) { console.log('installed-service'); process.exit(0); }\n` +
+    `if (process.argv.includes('--no-browser')) { writeFileSync(new URL('./agent-started.txt', import.meta.url), version); console.log('fake-agent ' + version + ' ' + extra); setInterval(() => {}, 1000); }\n` +
+    `if (process.argv.includes('--install-service')) { if (extra === 'service-fail') { console.error('Service setup failed: schtasks failed'); process.exit(1); } console.log('installed-service'); process.exit(0); }\n` +
     `console.log('fake-cli ' + version + ' ' + extra + ' ' + process.argv.slice(2).join(' '));\n`);
   const runtimeFile = path.join(dir, 'runtime', runtimeName);
   if (windows) {
@@ -475,6 +476,112 @@ test('컴파일된 CLI의 --install/--status/--update/--restart/--stop/--uninsta
   assert.equal(existsSync(path.join(env.home, 'device.json')), true, 'default uninstall keeps ~/.brc settings');
 });
 
+test('자동 시작 등록이 실패해도 설치된 에이전트를 직접 실행하고 경고를 표시한다', { timeout: 120000 }, async () => {
+  const env = useEnv('install-service-fallback');
+  seedCredentials(env.home);
+  const v1 = await archiveFor('v1', '9.1.0', 'one');
+  await installAgent({ archive: v1, installDir: env.install, nonInteractive: true, service: false });
+  const failing = await archiveFor('service-fail', '9.3.0', 'service-fail');
+  try {
+    const result = await installAgent({ archive: failing, installDir: env.install, nonInteractive: true, service: true });
+    const text = result.lines.join('\n');
+    assert.match(text, /자동 시작: 등록하지 못했습니다/);
+    assert.match(text, /에이전트는 지금 바로 실행 중/);
+    assert.equal(result.serviceRegistered, false);
+    assert.equal(JSON.parse(readFileSync(path.join(env.install, 'brc-package.json'), 'utf8')).version, '9.3.0');
+    const marker = path.join(env.install, 'dist', 'agent-started.txt');
+    await waitFor(() => runningAgentPids({ installDir: env.install, excludePid: process.pid }).length > 0 && existsSync(marker), 'fallback agent');
+    assert.equal(readFileSync(marker, 'utf8'), '9.3.0', 'fallback must run the newly installed agent');
+  } finally {
+    stopAgentProcess({ installDir: env.install, excludePid: process.pid });
+  }
+});
+
+test('자동 시작 등록이 성공해도 에이전트가 실행 중이 아니면 직접 실행한다', { timeout: 120000 }, async () => {
+  const env = useEnv('install-service-verify');
+  seedCredentials(env.home);
+  const archive = await archiveFor('v1', '9.1.0', 'one');
+  try {
+    const result = await installAgent({ archive, installDir: env.install, nonInteractive: true, service: true });
+    assert.match(result.lines.join('\n'), /자동 시작: 등록됨/);
+    assert.equal(result.serviceRegistered, true);
+    const marker = path.join(env.install, 'dist', 'agent-started.txt');
+    await waitFor(() => existsSync(marker) && readFileSync(marker, 'utf8') === '9.1.0' && runningAgentPids({ installDir: env.install, excludePid: process.pid }).length > 0, 'agent started after service verification');
+  } finally {
+    stopAgentProcess({ installDir: env.install, excludePid: process.pid });
+  }
+});
+
+test('설치 폴더 교체가 실패하면 되돌린 이전 버전의 에이전트를 다시 시작한다', { timeout: 120000 }, async () => {
+  const env = useEnv('install-failure-restart');
+  seedCredentials(env.home);
+  const v1 = await archiveFor('v1', '9.1.0', 'one');
+  await installAgent({ archive: v1, installDir: env.install, nonInteractive: true, service: false });
+  const oldAgent = spawn(path.join(env.install, 'runtime', runtimeName), [path.join(env.install, 'dist', 'cli.js'), '--no-browser', '--non-interactive'], { stdio: 'ignore', windowsHide: true });
+  const marker = path.join(env.install, 'dist', 'agent-started.txt');
+  try {
+    await waitFor(() => runningAgentPids({ installDir: env.install, excludePid: process.pid }).length > 0 && existsSync(marker), 'running v1 agent');
+    rmSync(marker, { force: true });
+    // 복사본 검증은 통과하지만 설치 폴더로 옮긴 뒤 실행 검증이 실패하는 패키지(기존 Windows 시험과 같은 fixture).
+    const broken = linkedFixtureDir('9.4.0', 'fail-after-rename');
+    await assert.rejects(
+      installAgent({ sourceDir: broken, installDir: env.install, nonInteractive: true, service: false }),
+      /이전 버전으로 되돌렸습니다/,
+    );
+    assert.equal(JSON.parse(readFileSync(path.join(env.install, 'brc-package.json'), 'utf8')).version, '9.1.0');
+    await waitFor(() => existsSync(marker) && readFileSync(marker, 'utf8') === '9.1.0' && runningAgentPids({ installDir: env.install, excludePid: process.pid }).length > 0, 'restarted v1 agent');
+  } finally {
+    stopAgentProcess({ installDir: env.install, excludePid: process.pid });
+    if (oldAgent.exitCode === null) oldAgent.kill('SIGKILL');
+  }
+});
+
+test('실행 중인 에이전트를 --no-service로 다시 설치해도 새 버전 에이전트로 다시 시작한다', { timeout: 120000 }, async () => {
+  const env = useEnv('install-rerun-agent');
+  seedCredentials(env.home);
+  const v1 = await archiveFor('v1', '9.1.0', 'one');
+  await installAgent({ archive: v1, installDir: env.install, nonInteractive: true, service: false });
+  const oldAgent = spawn(path.join(env.install, 'runtime', runtimeName), [path.join(env.install, 'dist', 'cli.js'), '--no-browser', '--non-interactive'], { stdio: 'ignore', windowsHide: true });
+  const marker = path.join(env.install, 'dist', 'agent-started.txt');
+  try {
+    await waitFor(() => runningAgentPids({ installDir: env.install, excludePid: process.pid }).length > 0 && existsSync(marker), 'running v1 agent');
+    rmSync(marker, { force: true });
+    const v2 = await archiveFor('v2', '9.2.0', 'two');
+    const result = await installAgent({ archive: v2, installDir: env.install, nonInteractive: true, service: false });
+    assert.equal(result.version, '9.2.0');
+    await waitFor(() => existsSync(marker) && readFileSync(marker, 'utf8') === '9.2.0' && runningAgentPids({ installDir: env.install, excludePid: process.pid }).length > 0, 'restarted v2 agent');
+  } finally {
+    stopAgentProcess({ installDir: env.install, excludePid: process.pid });
+    if (oldAgent.exitCode === null) oldAgent.kill('SIGKILL');
+  }
+});
+
+test('업데이트 중 서비스 재등록이 실패해도 에이전트를 직접 다시 시작한다', { skip: windows, timeout: 60000 }, async () => {
+  const env = useEnv('update-service-fallback');
+  seedCredentials(env.home);
+  const fakeHome = path.join(env.base, 'fakehome');
+  mkdirSync(path.join(fakeHome, '.config', 'systemd', 'user'), { recursive: true });
+  writeFileSync(path.join(fakeHome, '.config', 'systemd', 'user', 'brc-agent.service'), '[Unit]\n');
+  const v1 = await archiveFor('v1', '9.1.0', 'one');
+  const v2 = await archiveFor('update-service-fail', '9.2.5', 'service-fail');
+  const previousHome = process.env.HOME;
+  try {
+    await installAgent({ archive: v1, installDir: env.install, nonInteractive: true, service: false });
+    process.env.HOME = fakeHome;
+    const updated = await updateAgent({ fromArchive: v2, installDir: env.install });
+    const text = updated.lines.join('\n');
+    assert.match(text, /자동 시작: 다시 시작하지 못했습니다/);
+    assert.match(text, /에이전트는 지금 바로 실행 중/);
+    assert.equal(updated.serviceRestarted, false);
+    const marker = path.join(env.install, 'dist', 'agent-started.txt');
+    await waitFor(() => runningAgentPids({ installDir: env.install, excludePid: process.pid }).length > 0 && existsSync(marker), 'restarted agent after update');
+    assert.equal(readFileSync(marker, 'utf8'), '9.2.5');
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    stopAgentProcess({ installDir: env.install, excludePid: process.pid });
+  }
+});
+
 test('Windows 정션 패키지 설치·업데이트·롤백 뒤에도 모든 링크가 설치 폴더 안을 가리킨다', { skip: !windows, timeout: 150000 }, async () => {
   const env = useEnv('junction-lifecycle');
   seedCredentials(env.home);
@@ -522,6 +629,8 @@ test('install.ps1 / install.sh는 원본 프로젝트·npm 전역 설치를 가�
   assert.ok(sh.includes('--archive') && sh.includes('--update') && sh.includes('--uninstall') && sh.includes('--status') && sh.includes('--purge') && sh.includes('--yes'));
   assert.ok(bundle.includes("['install','update','uninstall']"), 'bundle-agent must create friendly launchers');
   assert.ok(bundle.includes('install.cmd') || bundle.includes('${name}.cmd'), 'bundle-agent must create Windows launchers');
+  assert.ok(ps.includes('tar-extract.mjs') && ps.includes('bootNode'), 'install.ps1 must fall back to the bundled Node extractor when tar.exe cannot create links');
+  assert.ok(bundle.includes("'tar-extract.mjs'") && bundle.includes("packages/agent/dist/tar-extract.js"), 'bundle-agent must include the standalone Node extractor');
 
   const bash = spawnSync(windows ? 'bash' : 'bash', ['-n', path.join(repoRoot, 'install.sh')], { encoding: 'utf8' });
   if (!bash.error) assert.equal(bash.status, 0, bash.stderr);
