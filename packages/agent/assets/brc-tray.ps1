@@ -112,11 +112,11 @@ try {
     $relayUrl = if ($device.RelayUrl) { $device.RelayUrl } else { '등록 안 됨' }
     $nl = [Environment]::NewLine
     $lines = @(
-      '버전: v' + $script:Version,
-      '기기 이름: ' + $deviceName,
-      '연결 상태: ' + $status,
-      '릴레이 주소: ' + $relayUrl,
-      '설치 경로: ' + $script:InstallDir
+      ('버전: v' + $script:Version),
+      ('기기 이름: ' + $deviceName),
+      ('연결 상태: ' + $status),
+      ('릴레이 주소: ' + $relayUrl),
+      ('설치 경로: ' + $script:InstallDir)
     )
     [void][System.Windows.Forms.MessageBox]::Show(($lines -join $nl), 'BRC Agent 앱 정보', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
   }
