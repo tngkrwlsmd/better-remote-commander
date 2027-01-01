@@ -61,21 +61,40 @@ export const UI_BUTTON_LABELS = new Set([
 ]);
 const UI_SYMBOL_LABEL = /^[\p{P}\p{S}\p{N}\s]+$/u;
 
+// Exact standard Windows/browser UI labels seen misread as person/financial names in live
+// multi-app E2E runs (Explorer sidebar "갤러리", Notepad "굵게(Ctrl+B)", window buttons, column
+// headers). Only exact matches on interactive control types are exempt from the person model;
+// the deterministic email/phone/card/RRN/secret patterns ALWAYS run first, and labels carrying
+// long digit sequences are never exempt.
+export const UI_STANDARD_LABELS = new Set([
+  '갤러리', '굵게', '굵게(ctrl+b)', '최소화', '최대화', '복원', '유형', '종류', '수정한 날짜', '이름', '크기',
+]);
+const UI_LABEL_EXEMPTION_CONTROL_TYPES = new Set([
+  'button', 'menuitem', 'listitem', 'treeitem', 'tabitem', 'checkbox', 'radiobutton', 'splitbutton',
+]);
+
 // Long digit sequences (8+ digits, optionally separated) may be card/account numbers, so such a
 // label is never treated as a benign UI symbol and goes through the PII model.
 const LONG_DIGIT_SEQUENCE = /\d(?:[ -]?\d){7,}/;
-export function isBenignButtonLabel(text: string): boolean {
+export function isBenignButtonLabel(text: string, controlType = 'button'): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > 48) return false;
   if (LONG_DIGIT_SEQUENCE.test(trimmed)) return false;
-  if (UI_SYMBOL_LABEL.test(trimmed)) return true;
-  return UI_BUTTON_LABELS.has(trimmed.replace(/\s+/g, ' ').toLowerCase());
+  const ctl = controlType.trim().toLowerCase();
+  const normalized = trimmed.replace(/\s+/g, ' ').toLowerCase();
+  if (ctl === 'button' && UI_SYMBOL_LABEL.test(trimmed)) return true;
+  if (!UI_LABEL_EXEMPTION_CONTROL_TYPES.has(ctl)) return false;
+  if (UI_BUTTON_LABELS.has(normalized) || UI_STANDARD_LABELS.has(normalized)) return true;
+  // Shortcut-suffixed standard labels such as "굵게(Ctrl+B)" or "최소화(S)".
+  const base = normalized.replace(/\([^)]{1,24}\)$/, '').trim();
+  return !!base && base !== normalized && (UI_STANDARD_LABELS.has(base) || UI_BUTTON_LABELS.has(base));
 }
 
 const secretKey = /^(?:.*[_-])?(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|authorization|credential|cookie|device[_-]?token|token)(?:[_-].*)?$/i;
 // GUI structural keys/types/coordinates are preserved as-is (never [SECRET]/[PERSON]); values are
 // still checked against strict patterns so a PII-shaped value under such a key is masked.
-const STRUCTURAL_KEYS=new Set('content text type error code message retryable recovery automaticRetry suggestion truncated count result results status success ok name path files file matches offset length size sha256 expected_sha256 nextRange column exitCode signal durationMs timedOut cancelled commandExecuted platform shell cwd cwdProvided raw outputTruncated completionUnconfirmed maxOutputCharsApplied executionMode commandFailed callId agentQueueMs stdout stderr output id action jobs job steps state progress startedAt finishedAt createdAt updatedAt start end line lineNumber lines tool description value key data frameId windowId screenHash coordSpace width height x y w h controlType errorCode sinceFrameId baseFrameId windowMatched isPassword imageMeta uiaControls controls included encodedBytes capturedAt delivery region screen cursor mode requestedMode driver role focused enabled children tree treeTruncated diff treeDelta added removed changed changedPixels dirtyRects note notes timing observation executed executedCount stoppedEarly escalation history omitted mimeType scanMs total'.split(' '));
+const STRUCTURAL_KEYS=new Set('content text type error code message retryable recovery automaticRetry suggestion truncated count result results status success ok name path files file matches offset length size sha256 expected_sha256 nextRange column exitCode signal durationMs timedOut cancelled commandExecuted platform shell cwd cwdProvided raw outputTruncated completionUnconfirmed maxOutputCharsApplied executionMode commandFailed callId agentQueueMs stdout stderr output id action jobs job steps state progress startedAt finishedAt createdAt updatedAt start end line lineNumber lines tool description value key data frameId windowId screenHash coordSpace width height x y w h controlType errorCode sinceFrameId baseFrameId windowMatched isPassword imageMeta uiaControls controls included encodedBytes capturedAt delivery region screen cursor mode requestedMode driver role focused enabled children tree treeTruncated diff treeDelta added removed changed changedPixels dirtyRects note notes timing observation executed executedCount stoppedEarly escalation history omitted mimeType scanMs total overlay armed visible controlBarVisible cursorVisible barState excludeFromCapture paused explicit triggered available resumeSeq windows windowTitle title isForeground minimized rect bounds matched centerX centerY posted lease active remainingMs result errorText'.split(' '));
+const STRUCTURAL_NUMBER_KEYS=new Set('capturedAt startedAt finishedAt createdAt updatedAt observeMs executeMs preCheckMs helperCaptureMs helperEncodeMs helperTotalMs helperProbeMs executeMs x y width height w h ms scanMs total encodedBytes changedPixels resumeSeq pid exitCode offset length size lineNumber column agentQueueMs durationMs centerX centerY remainingMs'.split(' '));
 const STRUCTURAL_PATTERNS: Record<string,RegExp> = {
   frameId: /^f_[0-9a-f]{8,64}$/,
   sinceFrameId: /^f_[0-9a-f]{8,64}$/,
@@ -111,6 +130,8 @@ export interface PrivacyPolicyOptions {
 export interface RedactionPolicy {
   maskText(text: string): Promise<string>;
   maskControlLabel(text: string, controlType: string): Promise<string>;
+  /** Memoized label classification (analyze + protect share the same cached result). */
+  maskControlLabelCached(text: string, controlType: string): Promise<string>;
   protect(result: ToolResult, gui?: GuiPrivacyFlags): Promise<{ result: ToolResult; incomplete: boolean }>;
 }
 
@@ -130,7 +151,7 @@ export function createRedactionPolicy(model: ModelRedact, options: PrivacyPolicy
   async function maskControlLabel(text: string, controlType: string): Promise<string> {
     if (!text) return text;
     const prepared = deterministic(text);
-    if (controlType.trim().toLowerCase() === 'button' && isBenignButtonLabel(prepared)) return prepared;
+    if (isBenignButtonLabel(prepared, controlType)) return prepared;
     return maskText(prepared);
   }
   async function maskControlLabelCached(text: string, controlType: string): Promise<string> {
@@ -161,6 +182,9 @@ export function createRedactionPolicy(model: ModelRedact, options: PrivacyPolicy
         catch (e) { if (e instanceof UnprocessablePrivacyText) return withhold(); throw e; }
       }
       if (typeof value === 'number' && Number.isSafeInteger(value) && Math.abs(value) >= 100_000_000_000) {
+        // Epoch timestamps and geometry/counter metadata (capturedAt, ...) stay numeric so the
+        // JSON text block matches structuredContent instead of turning into [ID_NUMBER]/[PHONE].
+        if (STRUCTURAL_NUMBER_KEYS.has(key)) return value;
         const text = String(value); const masked = deterministic(text); if (masked !== text) return masked;
       }
       if (value === null || typeof value === 'number' || typeof value === 'boolean') return value;
@@ -226,5 +250,5 @@ export function createRedactionPolicy(model: ModelRedact, options: PrivacyPolicy
     };
     return { result: protectedResult, incomplete };
   }
-  return { maskText, maskControlLabel, protect };
+  return { maskText, maskControlLabel, maskControlLabelCached, protect };
 }

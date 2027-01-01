@@ -244,6 +244,51 @@ export interface GuiUiaListResult {
   scanMs?: number;
 }
 
+/** Visible top-level window reported by the `list_windows` primitive. */
+export interface GuiWindowInfo {
+  windowId: string;
+  title: string;
+  rect: GuiRect;
+  isForeground: boolean;
+  minimized?: boolean;
+}
+
+export interface GuiWindowFocusResult {
+  windowId: string;
+  title?: string;
+  focused: boolean;
+  foregroundWindowId?: string;
+  minimized?: boolean;
+  reason?: string;
+}
+
+export interface GuiWindowCloseResult {
+  windowId: string;
+  title?: string;
+  posted: boolean;
+  reason?: string;
+}
+
+/** Per-call execution options (session lease + sensitive allowance for resolved UIA clicks). */
+export interface GuiExecuteOptions {
+  /** Keep the local interrupt guard + visible overlay armed across calls (gui_act session lease). */
+  keepArmed?: boolean;
+  /** Idle lease duration in ms refreshed on every gui_act / gui_observe while armed. */
+  leaseMs?: number;
+  /** Allows clicking a password-flagged UIA control (owner allowed sensitive actions). */
+  allowSensitive?: boolean;
+}
+
+/** Overlay + interrupt-guard state surfaced in gui_observe / gui_act results. */
+export interface GuiOverlayInfo {
+  armed: boolean;
+  visible: boolean;
+  controlBarVisible?: boolean;
+  cursorVisible?: boolean;
+  barState?: string;
+  paused?: boolean;
+}
+
 export interface GuiObservation {
   frameId: string;
   screenHash: string;
@@ -276,13 +321,15 @@ export interface GuiActionOutcome {
   ok: boolean;
   ms: number;
   error?: string;
+  /** Structured result of a primitive (list_windows windows, focus/close outcome, matched control). */
+  result?: Record<string, unknown>;
 }
 
 export interface GuiBackend {
   readonly id: string;
   capabilities(): Promise<GuiCapabilities>;
   observe(request: GuiObserveRequest): Promise<GuiObservation>;
-  execute(actions: GuiAction[]): Promise<GuiActionOutcome[]>;
+  execute(actions: GuiAction[], options?: GuiExecuteOptions): Promise<GuiActionOutcome[]>;
   /** Release every held key/mouse button. Called on cancel, error, timeout and emergency stop. */
   releaseAllInputs(): Promise<void>;
   /** Optional cheap probe (no screenshot) for stale-window checks and the focused password-field guard. */
@@ -291,7 +338,7 @@ export interface GuiBackend {
    * Optional local emergency interrupt guard (Esc×2 within 1s or physical mouse movement): armed for
    * a whole GUI control session when the driver supports it. Best effort — a driver may skip it.
    */
-  armInterrupt?(): Promise<unknown>;
+  armInterrupt?(leaseMs?: number): Promise<unknown>;
   /** Disarm the local emergency interrupt guard installed by armInterrupt(). */
   disarmInterrupt?(): Promise<void>;
   /**
@@ -305,4 +352,10 @@ export interface GuiBackend {
   uiaFind?(request: GuiUiaQuery): Promise<GuiUiaResult>;
   /** Optional bounded foreground control summary (`uia_list`) for observations and feedback. */
   uiaList?(request?: GuiUiaListQuery): Promise<GuiUiaListResult>;
+  /** Optional visible top-level window listing (`list_windows`). */
+  listWindows?(): Promise<GuiWindowInfo[]>;
+  /** Optional foreground focus primitive (`focus_window`); resolves without blocked shortcuts. */
+  focusWindow?(windowId: string): Promise<GuiWindowFocusResult>;
+  /** Optional graceful close primitive (`close_window`, WM_CLOSE). */
+  closeWindow?(windowId: string): Promise<GuiWindowCloseResult>;
 }

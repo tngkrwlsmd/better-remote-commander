@@ -200,6 +200,11 @@ export function summarizeGuiAction(action: GuiAction): string {
     case 'type': return `type(${action.text.length} chars)`;
     case 'key': return `key(${action.keys})`;
     case 'wait': return `wait(${action.ms}ms)`;
+    case 'list_windows': return 'list_windows()';
+    case 'focus_window': return `focus_window(${action.windowId})`;
+    case 'close_window': return `close_window(${action.windowId})`;
+    case 'click_control': return `click_control("${action.name.slice(0, 60)}"${action.controlType ? `,type=${action.controlType}` : ''})`;
+    case 'disarm': return 'disarm()';
   }
 }
 
@@ -957,7 +962,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
 
               let report: Awaited<ReturnType<GuiRunner['execute']>>;
               try {
-                report = await runner.execute([action], { stopOnError: true });
+                report = await runner.execute([action], { stopOnError: true, allowSensitive: options.allowSensitive });
               } catch (error) {
                 if ((error as { code?: string } | null)?.code === 'GUI_PAUSED') {
                   // Paused from the floating bar: drop the rest of this stream (never replay it).
@@ -1037,7 +1042,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
                 stepTiming.firstActionMs = now() - planStarted;
                 let report: Awaited<ReturnType<GuiRunner['execute']>> | undefined;
                 try {
-                  report = await runner.execute(actions, { stopOnError: true });
+                  report = await runner.execute(actions, { stopOnError: true, allowSensitive: options.allowSensitive });
                 } catch (error) {
                   if ((error as { code?: string } | null)?.code === 'GUI_PAUSED') {
                     // Paused from the floating bar: the remaining batch is dropped, never replayed.

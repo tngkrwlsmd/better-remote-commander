@@ -27,7 +27,7 @@ import { guiRunner } from '../runtime/gui-runner.js';
 import { guiPlanner } from '../runtime/gui-planner.js';
 import { runGuiLoop } from '../runtime/gui-loop.js';
 import {
-  guiBackend, checkPasswordFieldTyping, type GuiActionOutcome, type GuiBackend, type GuiCapabilities, type GuiFrameImage, type GuiImageDelivery, type GuiObservation, type GuiObserveRequest, type GuiRect, type GuiTiming,
+  guiBackend, checkPasswordFieldTyping, type GuiActionOutcome, type GuiBackend, type GuiCapabilities, type GuiFrameImage, type GuiImageDelivery, type GuiObservation, type GuiObserveRequest, type GuiOverlayInfo, type GuiRect, type GuiTiming,
 } from '../runtime/gui-drivers/index.js';
 
 const IntCoord = z.number().int().min(0).max(100_000);
@@ -63,6 +63,7 @@ export const GuiActArgsSchema = z.object({
   expectedFrameId: z.string().min(1).max(120).optional().describe('Stale-state guard: reject the batch if the current frameId differs (from gui_observe).'),
   expectedWindowId: z.string().min(1).max(200).optional().describe('Stale-state guard: reject the batch if the active window differs (needs a driver that reports windowId).'),
   stalePolicy: z.enum(['exact', 'window']).default('exact').describe('How the stale-state guard compares the screen: exact (default) requires the frameId to match exactly; window ignores frameId changes and only verifies the active window (expectedWindowId, or the window recorded for expectedFrameId by gui_observe).'),
+  keepArmed: z.boolean().default(true).describe('Keep the control session armed after the batch (default true): the visible AI control bar/cursor and Esc×2 / mouse-move guard stay on across gui_act and gui_observe calls for a 45 s idle lease refreshed on every call. Set false (or send a structured {type:"disarm"} action) to end the session and hide the overlay.'),
 }).strict();
 
 export function guiError(code: string, message: string, extra: Record<string, unknown> = {}): ToolResult {
@@ -97,6 +98,125 @@ export async function requireGuiBackend(): Promise<Ready | { failure: ToolResult
     return { failure: guiError('GUI_UNSUPPORTED', capabilities.reason ?? 'GUI control is not supported on this device.', { capabilities, userAction: capabilities.userAction }) };
   }
   return { backend, capabilities };
+}
+
+// ---------------------------------------------------------------------------
+// Control-session lease (P0-2): the visible `AI 제어 중` bar, AI cursor and Esc×2/mouse-move
+// guard stay armed between gui_act / gui_observe calls and end on [중단]/Esc×2/mouse-move, an
+// explicit disarm action, keepArmed:false, or 45 s of inactivity.
+// ---------------------------------------------------------------------------
+const DEFAULT_GUI_SESSION_LEASE_MS = 45_000;
+
+interface GuiSessionState {
+  backend: GuiBackend;
+  armed: boolean;
+  expiresAt: number;
+  leaseMs: number;
+  timer?: NodeJS.Timeout;
+}
+
+let guiSession: GuiSessionState | undefined;
+
+export function guiSessionLeaseMs(): number {
+  const raw = Number.parseInt(process.env.BRC_GUI_SESSION_LEASE_MS ?? '', 10);
+  if (Number.isFinite(raw) && raw >= 50) return Math.max(50, Math.min(300_000, raw));
+  return DEFAULT_GUI_SESSION_LEASE_MS;
+}
+
+function clearSessionTimer(session: GuiSessionState): void {
+  if (session.timer) { clearTimeout(session.timer); session.timer = undefined; }
+}
+
+function scheduleSessionExpiry(session: GuiSessionState): void {
+  clearSessionTimer(session);
+  const delay = Math.max(1, session.expiresAt - Date.now());
+  session.timer = setTimeout(() => { void expireGuiSession(session); }, delay);
+  session.timer.unref?.();
+}
+
+async function expireGuiSession(session: GuiSessionState): Promise<void> {
+  if (guiSession !== session) return;
+  if (Date.now() < session.expiresAt) { scheduleSessionExpiry(session); return; }
+  try {
+    if (typeof session.backend.interruptStatus === 'function') {
+      const status = await session.backend.interruptStatus();
+      if (guiSession !== session) return;
+      if (status.triggered === true) { await endGuiSession(session.backend); return; }
+      // A paused bar stays up for [재개] / [중단] until the owner acts.
+      if (status.paused === true) { session.expiresAt = Date.now() + session.leaseMs; scheduleSessionExpiry(session); return; }
+    }
+  } catch { /* fall through: expiry still disarms */ }
+  await endGuiSession(session.backend);
+}
+
+async function endGuiSession(backend: GuiBackend): Promise<void> {
+  const session = guiSession;
+  if (!session || session.backend !== backend) return;
+  clearSessionTimer(session);
+  guiSession = undefined;
+  if (typeof backend.disarmInterrupt === 'function') {
+    try { await backend.disarmInterrupt(); } catch { /* best effort */ }
+  }
+}
+
+function noteGuiSessionDisarmed(backend: GuiBackend): void {
+  const session = guiSession;
+  if (!session || session.backend !== backend) return;
+  clearSessionTimer(session);
+  guiSession = undefined;
+}
+
+async function ensureGuiSession(backend: GuiBackend, leaseMs: number): Promise<GuiSessionState | undefined> {
+  if (guiSession && guiSession.backend !== backend) await endGuiSession(guiSession.backend);
+  if (typeof backend.armInterrupt !== 'function') return undefined;
+  if (guiSession?.backend === backend && guiSession.armed) {
+    refreshGuiSession(backend, leaseMs);
+    return guiSession;
+  }
+  let armed = false;
+  try {
+    const outcome = await backend.armInterrupt(leaseMs) as { armed?: boolean } | undefined;
+    armed = !outcome || outcome.armed !== false;
+  } catch { armed = false; }
+  if (!armed) { noteGuiSessionDisarmed(backend); return undefined; }
+  const session: GuiSessionState = { backend, armed: true, expiresAt: Date.now() + leaseMs, leaseMs };
+  guiSession = session;
+  scheduleSessionExpiry(session);
+  return session;
+}
+
+function refreshGuiSession(backend: GuiBackend, leaseMs = guiSessionLeaseMs()): void {
+  const session = guiSession;
+  if (!session || session.backend !== backend || !session.armed) return;
+  session.expiresAt = Date.now() + leaseMs;
+  scheduleSessionExpiry(session);
+}
+
+/** Test helper: drop any tracked control-session lease without calling the backend. */
+export function resetGuiSessionState(): void {
+  if (guiSession) clearSessionTimer(guiSession);
+  guiSession = undefined;
+}
+
+/** Current overlay/guard state for result reporting (armed + visible). */
+async function collectOverlayInfo(backend: GuiBackend): Promise<GuiOverlayInfo | undefined> {
+  if (typeof backend.interruptStatus !== 'function') return undefined;
+  let status;
+  try { status = await backend.interruptStatus(); } catch { return undefined; }
+  const session = guiSession && guiSession.backend === backend ? guiSession : undefined;
+  const armed = session ? session.armed && status.triggered !== true : status.armed === true;
+  const overlay = status.overlay;
+  const visible = overlay ? overlay.controlBarVisible === true || overlay.cursorVisible === true : armed;
+  return {
+    armed,
+    visible: armed && visible,
+    ...(overlay ? {
+      controlBarVisible: overlay.controlBarVisible === true,
+      cursorVisible: overlay.cursorVisible === true,
+      barState: overlay.barState,
+    } : {}),
+    ...(status.paused ? { paused: true } : {}),
+  };
 }
 
 /** Observation for the model: metadata only in structuredContent; image bytes as an MCP image block. */
@@ -252,7 +372,9 @@ export async function handleGuiObserve(raw: unknown): Promise<ToolResult> {
     const observeStarted = Date.now();
     const observation = await guiRunner(ready.backend).observe(request);
     const observeMs = Date.now() - observeStarted;
-    return withGuiTiming(observationResult(observation, { status: 'ok', driver: ready.capabilities.driver }), { ...(observation.timing ?? {}), observeMs });
+    refreshGuiSession(ready.backend);
+    const overlay = await collectOverlayInfo(ready.backend);
+    return withGuiTiming(observationResult(observation, { status: 'ok', driver: ready.capabilities.driver, ...(overlay ? { overlay } : {}) }), { ...(observation.timing ?? {}), observeMs });
   } catch (error) {
     checkCancelled();
     if (error instanceof AgentError) throw error;
@@ -333,28 +455,42 @@ export async function handleGuiAct(raw: unknown): Promise<ToolResult> {
     }
   }
 
+  // Control-session lease (P0-2): keep the visible control bar/cursor and Esc×2 guard armed
+  // across calls unless the caller ends the session (keepArmed:false or a {type:"disarm"} action).
+  const containsDisarm = actions.some((action) => action.type === 'disarm');
+  const leaseMs = guiSessionLeaseMs();
+  const keepSession = args.keepArmed && !containsDisarm;
+  if (keepSession) await ensureGuiSession(ready.backend, leaseMs);
+  const backendOptions = { keepArmed: keepSession, leaseMs };
+
   const executeStarted = Date.now();
   let report: Awaited<ReturnType<typeof runner.execute>>;
   try {
-    report = await runner.execute(actions, { stopOnError: args.stopOnError });
+    report = await runner.execute(actions, { stopOnError: args.stopOnError, allowSensitive: policy.allowSensitive, backendOptions });
   } catch (error) {
     if (error instanceof AgentError && error.code === 'GUI_USER_INTERRUPTED') {
-      // The local user took over: the runner already released held inputs; do not retry.
+      // The local user took over ([중단]/Esc×2/mouse-move): the control session ends; never retry.
+      noteGuiSessionDisarmed(ready.backend);
+      const overlay = await collectOverlayInfo(ready.backend);
       return withGuiTiming(
-        guiError('GUI_USER_INTERRUPTED', error.message, { status: 'interrupted', interrupted: true }),
+        guiError('GUI_USER_INTERRUPTED', error.message, { status: 'interrupted', interrupted: true, ...(overlay ? { overlay } : {}) }),
         { ...(preCheckMs !== undefined ? { preCheckMs } : {}), executeMs: Date.now() - executeStarted },
       );
     }
     if (error instanceof AgentError && error.code === 'GUI_PAUSED') {
       // Paused from the floating bar: the helper already released held inputs; never replay.
+      refreshGuiSession(ready.backend);
+      const overlay = await collectOverlayInfo(ready.backend);
       return withGuiTiming(
-        guiError('GUI_PAUSED', error.message, { status: 'paused', paused: true }),
+        guiError('GUI_PAUSED', error.message, { status: 'paused', paused: true, ...(overlay ? { overlay } : {}) }),
         { ...(preCheckMs !== undefined ? { preCheckMs } : {}), executeMs: Date.now() - executeStarted },
       );
     }
     throw error;
   }
   const executeMs = Date.now() - executeStarted;
+  if (containsDisarm) noteGuiSessionDisarmed(ready.backend);
+  else if (!keepSession) await endGuiSession(ready.backend);
   const executed = report.outcomes;
   const failed = executed.some((item) => !item.ok);
   const baseExtra: Record<string, unknown> = {
@@ -362,16 +498,20 @@ export async function handleGuiAct(raw: unknown): Promise<ToolResult> {
     ...(report.escalation ? { escalation: report.escalation } : {}),
   };
   if (report.escalation) {
-    return guiError('GUI_REPEAT_LOOP', report.escalation.message, { ...baseExtra, status: 'escalated' });
+    const overlay = await collectOverlayInfo(ready.backend);
+    return guiError('GUI_REPEAT_LOOP', report.escalation.message, { ...baseExtra, status: 'escalated', ...(overlay ? { overlay } : {}) });
   }
   if (!args.observe) {
-    return withGuiTiming(result({ status: failed ? 'partial' : 'ok', ...baseExtra }, failed || report.stoppedEarly), { ...(preCheckMs !== undefined ? { preCheckMs } : {}), executeMs });
+    const overlay = await collectOverlayInfo(ready.backend);
+    return withGuiTiming(result({ status: failed ? 'partial' : 'ok', ...baseExtra, ...(overlay ? { overlay } : {}) }, failed || report.stoppedEarly), { ...(preCheckMs !== undefined ? { preCheckMs } : {}), executeMs });
   }
   try {
     const observeStarted = Date.now();
     const observation = await runner.observe({ mode: 'image', includeImage: true, ...(baseline ? { sinceFrameId: baseline.frameId } : {}) });
     const observeMs = Date.now() - observeStarted;
-    const output = observationResult(observation, { status: failed ? 'partial' : 'ok', ...baseExtra }, failed);
+    refreshGuiSession(ready.backend);
+    const overlay = await collectOverlayInfo(ready.backend);
+    const output = observationResult(observation, { status: failed ? 'partial' : 'ok', ...baseExtra, ...(overlay ? { overlay } : {}) }, failed);
     return withGuiTiming(output, { ...(preCheckMs !== undefined ? { preCheckMs } : {}), executeMs, ...(observation.timing ?? {}), observeMs });
   } catch (error) {
     if (error instanceof AgentError && (error.code === 'GUI_EMERGENCY_STOP' || error.code === 'CANCELLED')) throw error;
@@ -412,6 +552,7 @@ export async function handleGuiRun(raw: unknown): Promise<ToolResult> {
     if (typeof ready.backend.disarmInterrupt === 'function') {
       try { await ready.backend.disarmInterrupt(); } catch { /* best effort */ }
     }
+    noteGuiSessionDisarmed(ready.backend);
   }
   const summary: Record<string, unknown> = {
     status: run.status, steps: run.steps, maxSteps: args.maxSteps, timeoutMs, planner: planner.name,

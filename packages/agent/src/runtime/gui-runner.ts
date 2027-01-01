@@ -15,8 +15,9 @@ import { checkCancelled as contextCheckCancelled } from '../context.js';
 import { AgentError } from './errors.js';
 import { guiActionKey, guiActionOutOfBounds, type GuiAction } from './gui-actions.js';
 import { computeDirtyRects, cropRoiFrame, validateRoi } from './gui-drivers/gui-image.js';
+import { GUI_UIA_SUMMARY_MAX } from './gui-drivers/windows-native-driver.js';
 import type {
-  GuiActionOutcome, GuiBackend, GuiFrameDiff, GuiFrameImage, GuiObservation, GuiObserveRequest, GuiTreeNode,
+  GuiActionOutcome, GuiBackend, GuiExecuteOptions, GuiFrameDiff, GuiFrameImage, GuiObservation, GuiObserveRequest, GuiTreeNode, GuiUiaControl,
 } from './gui-drivers/types.js';
 
 export interface GuiRunnerOptions {
@@ -253,13 +254,27 @@ export class GuiRunner {
     // driver without uiaList (or a failing helper) simply omits it. Password fields are masked.
     if (request.includeUiaControls !== false && typeof this.backend.uiaList === 'function') {
       try {
-        const list = await this.backend.uiaList({ ...(observation.windowId ? { windowId: observation.windowId } : {}) });
+        const list = await this.backend.uiaList({
+          ...(observation.windowId ? { windowId: observation.windowId } : {}),
+          includeBounds: true,
+          maxControls: GUI_UIA_SUMMARY_MAX,
+        });
         if (list && list.windowMatched !== false && Array.isArray(list.controls)) {
-          const controls = list.controls.slice(0, 64).map((control) => {
+          const controls: GuiUiaControl[] = list.controls.slice(0, GUI_UIA_SUMMARY_MAX).map((control) => {
             const isPassword = control?.isPassword === true;
             const raw = typeof control?.name === 'string' ? control.name : '';
             const name = isPassword ? '[password]' : raw.replace(/\s+/g, ' ').trim().slice(0, 80);
-            return { name, controlType: typeof control?.controlType === 'string' && control.controlType ? control.controlType.slice(0, 40) : 'unknown', isPassword };
+            const entry: GuiUiaControl = {
+              name,
+              controlType: typeof control?.controlType === 'string' && control.controlType ? control.controlType.slice(0, 40) : 'unknown',
+              isPassword,
+            };
+            const bounds = control?.bounds;
+            if (bounds && Number.isFinite(bounds.x) && Number.isFinite(bounds.y) && Number.isFinite(bounds.width) && Number.isFinite(bounds.height)
+              && bounds.width > 0 && bounds.height > 0) {
+              entry.bounds = { x: Math.round(bounds.x), y: Math.round(bounds.y), width: Math.round(bounds.width), height: Math.round(bounds.height) };
+            }
+            return entry;
           }).filter((control) => control.name.length > 0);
           observation.uiaControls = {
             controls,
@@ -337,6 +352,76 @@ export class GuiRunner {
     return observation;
   }
 
+  /**
+   * `click_control`: resolve a visible UIA control by name (exact-match-first ranking comes from
+   * the native helper's uia_find) and click its center through the same input path as `click`.
+   */
+  private async resolveAndClickControl(
+    action: Extract<GuiAction, { type: 'click_control' }>,
+    index: number,
+    backendOptions: GuiExecuteOptions,
+    allowSensitive: boolean,
+  ): Promise<GuiActionOutcome> {
+    const started = this.now();
+    const failed = (error: string, result?: Record<string, unknown>): GuiActionOutcome => ({
+      index, action, ok: false, ms: Math.max(0, this.now() - started), error, ...(result ? { result } : {}),
+    });
+    if (typeof this.backend.uiaFind !== 'function') {
+      return failed('GUI_UNSUPPORTED: this GUI driver does not provide UIA control search (click_control).');
+    }
+    // Scope the search to the explicitly pinned window or the last observed active window so a
+    // control in a different window is never clicked.
+    const scopeWindowId = action.windowId ?? (this.lastFrameId ? this.frames.get(this.lastFrameId)?.windowId : undefined);
+    const found = await this.backend.uiaFind({
+      name: action.name,
+      exact: action.exact === true,
+      ...(action.controlType ? { controlType: action.controlType } : {}),
+      ...(scopeWindowId ? { windowId: scopeWindowId } : {}),
+      maxResults: 1,
+    });
+    if (found.windowMatched === false) {
+      return failed(`GUI_WINDOW_CHANGED: the active window changed before click_control "${action.name.slice(0, 60)}" (expected ${action.windowId ?? '?'}, current ${found.windowId ?? '?'}).`, {
+        windowId: found.windowId ?? null, windowTitle: found.windowTitle ?? null,
+      });
+    }
+    const match = found.matches?.[0];
+    if (!match) {
+      return failed(`GUI_UIA_NOT_FOUND: No visible enabled control matches "${action.name.slice(0, 80)}". Observe the screen for the actual control names and retry.`, {
+        ...(found.windowId !== undefined ? { windowId: found.windowId } : {}),
+        ...(found.windowTitle !== undefined ? { windowTitle: found.windowTitle } : {}),
+        matches: [],
+      });
+    }
+    if (match.isPassword && !allowSensitive) {
+      return failed('GUI_CONFIRMATION_REQUIRED: The UIA control is a password field (UIA IsPassword); owner confirmation is required (guiControl.allowSensitive).', {
+        name: match.name, controlType: match.controlType, isPassword: true,
+      });
+    }
+    const cx = Math.round(Number.isFinite(match.centerX) ? match.centerX : match.x + match.width / 2);
+    const cy = Math.round(Number.isFinite(match.centerY) ? match.centerY : match.y + match.height / 2);
+    const width = this.lastScreen?.width; const height = this.lastScreen?.height;
+    if (!Number.isFinite(cx) || !Number.isFinite(cy) || cx < 0 || cy < 0
+      || (width !== undefined && cx >= width) || (height !== undefined && cy >= height)) {
+      return failed('GUI_OUT_OF_BOUNDS: The UIA control center is outside the screen bounds.', {
+        name: match.name, controlType: match.controlType, centerX: cx, centerY: cy,
+      });
+    }
+    const clickAction: GuiAction = { type: 'click', x: cx, y: cy, button: action.button ?? 'left' };
+    const clicked = await this.backend.execute([clickAction], backendOptions);
+    const first = clicked[0] ?? { index: 0, action: clickAction, ok: false, ms: 0, error: 'The driver returned no outcome.' };
+    return {
+      index, action, ok: first.ok, ms: Math.max(0, this.now() - started),
+      ...(first.ok ? {} : { error: first.error ?? 'GUI_ACTION_FAILED' }),
+      result: {
+        name: match.name, controlType: match.controlType,
+        x: match.x, y: match.y, width: match.width, height: match.height, centerX: cx, centerY: cy,
+        isPassword: match.isPassword,
+        ...(found.windowId !== undefined ? { windowId: found.windowId } : {}),
+        ...(found.windowTitle !== undefined ? { windowTitle: found.windowTitle } : {}),
+      },
+    };
+  }
+
   private async waitCancellable(ms: number): Promise<void> {
     const end = this.now() + ms;
     for (;;) {
@@ -352,8 +437,9 @@ export class GuiRunner {
    * Execute actions sequentially with bounds validation, repeat-loop escalation and
    * cancellation cleanup. Throws on cancellation/emergency stop after releasing inputs.
    */
-  async execute(actions: GuiAction[], options: { stopOnError?: boolean } = {}): Promise<GuiExecuteReport> {
+  async execute(actions: GuiAction[], options: { stopOnError?: boolean; allowSensitive?: boolean; backendOptions?: GuiExecuteOptions } = {}): Promise<GuiExecuteReport> {
     const stopOnError = options.stopOnError !== false;
+    const backendOptions = options.backendOptions ?? {};
     const outcomes: GuiActionOutcome[] = [];
     let stoppedEarly = false;
     try {
@@ -374,6 +460,70 @@ export class GuiRunner {
             continue;
           }
         }
+        // Safe window/session primitives: no synthetic input, no repeat-loop penalty.
+        if (action.type === 'disarm') {
+          const started = this.now();
+          let ok = true; let error: string | undefined;
+          if (typeof this.backend.disarmInterrupt === 'function') {
+            try { await this.backend.disarmInterrupt(); } catch (e) { ok = false; error = `GUI_DISARM_FAILED: ${e instanceof Error ? e.message : String(e)}`; }
+          }
+          outcomes.push({ index, action, ok, ms: Math.max(0, this.now() - started), ...(error ? { error } : {}), result: { disarmed: ok } });
+          if (!ok && stopOnError) { stoppedEarly = index < actions.length - 1; break; }
+          continue;
+        }
+        if (action.type === 'list_windows') {
+          const started = this.now();
+          if (typeof this.backend.listWindows !== 'function') {
+            outcomes.push({ index, action, ok: false, ms: 0, error: 'GUI_UNSUPPORTED: this GUI driver does not provide list_windows.' });
+            if (stopOnError) { stoppedEarly = index < actions.length - 1; break; }
+            continue;
+          }
+          const windows = await this.backend.listWindows();
+          const foreground = windows.find((w) => w.isForeground)?.windowId;
+          outcomes.push({
+            index, action, ok: true, ms: Math.max(0, this.now() - started),
+            result: {
+              windows: windows.slice(0, 64).map((w) => ({ windowId: w.windowId, title: w.title, rect: w.rect, isForeground: w.isForeground, ...(w.minimized ? { minimized: true } : {}) })),
+              count: windows.length,
+              ...(foreground ? { foregroundWindowId: foreground } : {}),
+            },
+          });
+          continue;
+        }
+        if (action.type === 'focus_window') {
+          const started = this.now();
+          if (typeof this.backend.focusWindow !== 'function') {
+            outcomes.push({ index, action, ok: false, ms: 0, error: 'GUI_UNSUPPORTED: this GUI driver does not provide focus_window.' });
+            if (stopOnError) { stoppedEarly = index < actions.length - 1; break; }
+            continue;
+          }
+          const res = await this.backend.focusWindow(action.windowId);
+          const ok = res.focused === true;
+          outcomes.push({
+            index, action, ok, ms: Math.max(0, this.now() - started),
+            ...(ok ? {} : { error: `GUI_WINDOW_FOCUS_FAILED: window ${action.windowId} was not brought to the foreground${res.reason ? ` (${res.reason})` : ''}.` }),
+            result: { ...res },
+          });
+          if (!ok && stopOnError) { stoppedEarly = index < actions.length - 1; break; }
+          continue;
+        }
+        if (action.type === 'close_window') {
+          const started = this.now();
+          if (typeof this.backend.closeWindow !== 'function') {
+            outcomes.push({ index, action, ok: false, ms: 0, error: 'GUI_UNSUPPORTED: this GUI driver does not provide close_window.' });
+            if (stopOnError) { stoppedEarly = index < actions.length - 1; break; }
+            continue;
+          }
+          const res = await this.backend.closeWindow(action.windowId);
+          const ok = res.posted === true;
+          outcomes.push({
+            index, action, ok, ms: Math.max(0, this.now() - started),
+            ...(ok ? {} : { error: `GUI_WINDOW_CLOSE_FAILED: close request for window ${action.windowId} was not posted${res.reason ? ` (${res.reason})` : ''}.` }),
+            result: { ...res },
+          });
+          if (!ok && stopOnError) { stoppedEarly = index < actions.length - 1; break; }
+          continue;
+        }
         const key = `${this.lastScreenHash ?? 'no-frame'}|${guiActionKey(action)}`;
         if (key === this.repeatKey) this.repeatCount += 1;
         else { this.repeatKey = key; this.repeatCount = 1; }
@@ -390,8 +540,13 @@ export class GuiRunner {
           };
           return { outcomes, stoppedEarly: true, escalation };
         }
-        const result = await this.backend.execute([action]);
-        const outcome = result[0] ?? { index, action, ok: false, ms: 0, error: 'The driver returned no outcome.' };
+        let outcome: GuiActionOutcome;
+        if (action.type === 'click_control') {
+          outcome = await this.resolveAndClickControl(action, index, backendOptions, options.allowSensitive === true);
+        } else {
+          const result = await this.backend.execute([action], backendOptions);
+          outcome = result[0] ?? { index, action, ok: false, ms: 0, error: 'The driver returned no outcome.' };
+        }
         outcomes.push({ ...outcome, index });
         if (!outcome.ok && stopOnError) { stoppedEarly = index < actions.length - 1; break; }
       }

@@ -44,8 +44,8 @@ pub const DEFAULT_UIA_MAX_RESULTS: usize = 5;
 pub const MAX_UIA_RESULTS_CAP: usize = 20;
 pub const MAX_UIA_NAME_CHARS: usize = 256;
 pub const DEFAULT_UIA_LIST_MAX_CONTROLS: usize = 40;
-pub const MAX_UIA_LIST_CONTROLS_CAP: usize = 64;
-pub const MAX_UIA_LIST_BYTES: usize = 4096;
+pub const MAX_UIA_LIST_CONTROLS_CAP: usize = 512;
+pub const MAX_UIA_LIST_BYTES: usize = 131_072;
 pub const MAX_UIA_SUMMARY_NAME_CHARS: usize = 80;
 pub const MASKED_PASSWORD_NAME: &str = "[password]";
 
@@ -1339,7 +1339,12 @@ mod tests {
             .map(|i| node(&format!("{}{}", "가".repeat(78), i), "button", 0, i * 10, 50, 8))
             .collect();
         let byte_capped = summarize_uia_nodes(&long_nodes, &UiaListQuery { window_id: None, max_controls: 64, include_bounds: false });
-        assert!(byte_capped.controls.len() < 30);
+        assert_eq!(byte_capped.controls.len(), 30);
+        let many_long: Vec<UiaNode> = (0..600)
+            .map(|i| node(&format!("{}{:03}", "가".repeat(76), i), "button", 0, i * 10, 50, 8))
+            .collect();
+        let byte_capped = summarize_uia_nodes(&many_long, &UiaListQuery { window_id: None, max_controls: 512, include_bounds: false });
+        assert!(byte_capped.controls.len() < 600);
         assert!(byte_capped.truncated);
         let estimated: usize = byte_capped.controls.iter().map(|c| c.name.len() + c.control_type.len() + 32).sum();
         assert!(estimated <= MAX_UIA_LIST_BYTES);
@@ -1353,14 +1358,14 @@ mod tests {
         assert_eq!(q.window_id, None);
         assert_eq!(q.max_controls, DEFAULT_UIA_LIST_MAX_CONTROLS);
         assert_eq!(q.include_bounds, false);
-        let full = UiaListQuery::from_json(&serde_json::json!({ "windowId": "123456", "maxControls": 64, "includeBounds": true })).unwrap();
+        let full = UiaListQuery::from_json(&serde_json::json!({ "windowId": "123456", "maxControls": 512, "includeBounds": true })).unwrap();
         assert_eq!(full.window_id.as_deref(), Some("123456"));
-        assert_eq!(full.max_controls, 64);
+        assert_eq!(full.max_controls, 512);
         assert_eq!(full.include_bounds, true);
         for bad in [
             serde_json::json!({ "windowId": "abc" }),
             serde_json::json!({ "maxControls": 0 }),
-            serde_json::json!({ "maxControls": 65 }),
+            serde_json::json!({ "maxControls": 513 }),
             serde_json::json!({ "maxControls": "ten" }),
             serde_json::json!({ "includeBounds": "yes" }),
         ] {

@@ -389,3 +389,287 @@ pub fn ensure_com() {}
 
 #[cfg(not(windows))]
 pub fn set_dpi_awareness() {}
+
+// ---------------------------------------------------------------------------
+// Safe multi-window primitives: list_windows / focus_window / close_window
+// ---------------------------------------------------------------------------
+
+/// One visible top-level window reported by `list_windows` (never includes hidden/own windows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowEntry {
+    pub window_id: String,
+    pub title: String,
+    pub rect: Rect,
+    pub is_foreground: bool,
+    pub minimized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowFocusResult {
+    pub window_id: String,
+    pub title: String,
+    pub focused: bool,
+    pub foreground_window_id: String,
+    pub minimized: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowCloseResult {
+    pub window_id: String,
+    pub title: String,
+    pub posted: bool,
+    pub reason: Option<String>,
+}
+
+/// Shell / desktop-system window classes that are never useful as app windows.
+pub fn is_system_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "ForegroundStaging"
+            | "MultitaskingViewFrame"
+            | "XamlExplorerHostIslandWindow"
+            | "ApplicationFrameWindow_Hidden"
+            | "TaskListThumbnailWnd"
+    )
+}
+
+/// Parse a decimal window handle id (1-20 digits, non-zero). Shared by all window commands.
+pub fn parse_window_id(value: &str) -> Option<usize> {
+    if value.is_empty() || value.len() > 20 || !value.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let id: usize = value.parse().ok()?;
+    if id == 0 {
+        return None;
+    }
+    Some(id)
+}
+
+#[cfg(windows)]
+pub fn list_windows() -> Vec<WindowEntry> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible,
+    };
+
+    struct Collector {
+        items: Vec<WindowEntry>,
+        foreground: HWND,
+        own_pid: u32,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if lparam.0 == 0 {
+            return TRUE;
+        }
+        let collector = &mut *(lparam.0 as *mut Collector);
+        if collector.items.len() >= 64 {
+            return TRUE;
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
+            return TRUE;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == collector.own_pid {
+            return TRUE;
+        }
+        let mut class_buf = [0u16; 256];
+        let class_len = GetClassNameW(hwnd, &mut class_buf).max(0) as usize;
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len.min(255)]);
+        if is_system_window_class(&class_name) {
+            return TRUE;
+        }
+        let (window_id, title) = foreground_window_text(hwnd);
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return TRUE;
+        }
+        let mut rc = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return TRUE;
+        }
+        let width = rc.right - rc.left;
+        let height = rc.bottom - rc.top;
+        if width <= 0 || height <= 0 {
+            return TRUE;
+        }
+        let is_foreground = hwnd.0 == collector.foreground.0;
+        collector.items.push(WindowEntry {
+            window_id,
+            title: trimmed.chars().take(200).collect(),
+            rect: Rect { x: rc.left, y: rc.top, width, height },
+            is_foreground,
+            minimized: IsIconic(hwnd).as_bool(),
+        });
+        TRUE
+    }
+
+    let mut collector = Collector {
+        items: Vec::new(),
+        foreground: unsafe { GetForegroundWindow() },
+        own_pid: unsafe { GetCurrentProcessId() },
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut collector as *mut Collector) as isize));
+    }
+    // Foreground window first, otherwise keep the enumerator's z-order.
+    collector.items.sort_by_key(|item| if item.is_foreground { 0u8 } else { 1u8 });
+    collector.items
+}
+
+#[cfg(not(windows))]
+pub fn list_windows() -> Vec<WindowEntry> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+pub fn focus_window(window_id: &str) -> WindowFocusResult {
+    use windows::Win32::Foundation::{FALSE, TRUE};
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, SetForegroundWindow, ShowWindow, SwitchToThisWindow, SW_RESTORE,
+    };
+
+    let mut out = WindowFocusResult {
+        window_id: window_id.to_string(),
+        title: String::new(),
+        focused: false,
+        foreground_window_id: "0".into(),
+        minimized: false,
+        reason: None,
+    };
+    let Some(id) = parse_window_id(window_id) else {
+        out.reason = Some("invalid_window_id".into());
+        return out;
+    };
+    let hwnd = windows::Win32::Foundation::HWND(id as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            out.reason = Some("window_not_found".into());
+            return out;
+        }
+        out.title = foreground_window_text(hwnd).1;
+        if !IsWindowVisible(hwnd).as_bool() {
+            out.reason = Some("window_not_visible".into());
+            return out;
+        }
+        out.minimized = IsIconic(hwnd).as_bool();
+        if out.minimized {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if GetForegroundWindow().0 != hwnd.0 {
+            let fg = GetForegroundWindow();
+            let fg_thread = GetWindowThreadProcessId(fg, None);
+            let cur_thread = GetCurrentThreadId();
+            let attached = fg_thread != 0 && fg_thread != cur_thread
+                && AttachThreadInput(cur_thread, fg_thread, TRUE).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_thread, fg_thread, FALSE);
+            }
+            if GetForegroundWindow().0 != hwnd.0 {
+                // Last-resort shell switch when the foreground lock refused SetForegroundWindow.
+                SwitchToThisWindow(hwnd, TRUE);
+            }
+        }
+        let fg = GetForegroundWindow();
+        let (fg_id, _) = foreground_window_text(fg);
+        out.foreground_window_id = fg_id;
+        out.focused = fg.0 == hwnd.0;
+        if !out.focused && out.reason.is_none() {
+            out.reason = Some("foreground_not_granted".into());
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn focus_window(window_id: &str) -> WindowFocusResult {
+    WindowFocusResult {
+        window_id: window_id.to_string(),
+        title: String::new(),
+        focused: false,
+        foreground_window_id: "0".into(),
+        minimized: false,
+        reason: Some("windows_only".into()),
+    }
+}
+
+#[cfg(windows)]
+pub fn close_window(window_id: &str) -> WindowCloseResult {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_CLOSE};
+
+    let mut out = WindowCloseResult { window_id: window_id.to_string(), title: String::new(), posted: false, reason: None };
+    let Some(id) = parse_window_id(window_id) else {
+        out.reason = Some("invalid_window_id".into());
+        return out;
+    };
+    let hwnd = HWND(id as *mut core::ffi::c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            out.reason = Some("window_not_found".into());
+            return out;
+        }
+        out.title = foreground_window_text(hwnd).1;
+        // Graceful WM_CLOSE (the window's own close handler runs; no Alt+F4 shortcut injection).
+        match PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) {
+            Ok(()) => out.posted = true,
+            Err(_) => out.reason = Some("post_message_failed".into()),
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn close_window(window_id: &str) -> WindowCloseResult {
+    WindowCloseResult {
+        window_id: window_id.to_string(),
+        title: String::new(),
+        posted: false,
+        reason: Some("windows_only".into()),
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn window_ids_and_system_classes_are_validated() {
+        assert_eq!(parse_window_id("123456"), Some(123456));
+        assert_eq!(parse_window_id("0"), None);
+        assert_eq!(parse_window_id(""), None);
+        assert_eq!(parse_window_id("abc"), None);
+        assert_eq!(parse_window_id("123456789012345678901"), None);
+        assert!(is_system_window_class("Progman"));
+        assert!(is_system_window_class("Shell_TrayWnd"));
+        assert!(!is_system_window_class("Chrome_WidgetWin_1"));
+        assert!(!is_system_window_class("Notepad"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_stubs_report_no_windows_and_refuse_window_actions() {
+        assert!(list_windows().is_empty());
+        let focus = focus_window("123");
+        assert!(!focus.focused);
+        assert_eq!(focus.reason.as_deref(), Some("windows_only"));
+        let close = close_window("123");
+        assert!(!close.posted);
+        assert_eq!(close.reason.as_deref(), Some("windows_only"));
+    }
+}

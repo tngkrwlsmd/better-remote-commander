@@ -97,6 +97,7 @@ export class PrivacyManager {
   private downloadAbort?:AbortController;
   private pending=new Map<number,{resolve:(r:ToolResult)=>void;reject:()=>void;timer:NodeJS.Timeout}>();
   private pendingAnalyze=new Map<number,{resolve:(r:{masked:string;changed:boolean}|null)=>void;timer:NodeJS.Timeout}>();
+  private analyzeMemo=new Map<string,boolean>();
   private seq=0;
   private generation=0;
   private ready?:Promise<void>;
@@ -210,6 +211,9 @@ export class PrivacyManager {
    */
   async analyzeControl(name:string,controlType:string):Promise<boolean|null>{
     if(!this.state.enabled||this.state.error||!this.worker)return null;
+    const key=controlType.trim().toLowerCase()+'\u0000'+name;
+    const memo=this.analyzeMemo.get(key);
+    if(memo!==undefined)return memo;
     try{
       await this.ready;
       if(!this.state.enabled||this.state.error||!this.worker)return null;
@@ -220,7 +224,9 @@ export class PrivacyManager {
         try{w.postMessage({kind:'analyze',id,text:name,controlType});}
         catch{clearTimeout(timer);this.pendingAnalyze.delete(id);resolve(null);}
       });
-      return outcome?outcome.changed:null;
+      if(!outcome)return null;
+      if(name.length<=200){if(this.analyzeMemo.size>=8192)this.analyzeMemo.clear();this.analyzeMemo.set(key,outcome.changed);}
+      return outcome.changed;
     }catch{return null;}
   }
   /** Guard handed to the GUI pipeline for this call while Privacy Mode is enforced. */
@@ -278,6 +284,7 @@ export class PrivacyManager {
         this.cancelRestart();this.persist(false);await this.closeWorker();
         removeAssets(this.directory);removeAssets(path.join(path.dirname(this.directory),'.privacy-model-download'));this.state.installed=false;
       }
+      this.analyzeMemo.clear();
       this.state.error=false;if(!this.state.enabled)this.cancelRestart();
       return true;
     }catch{this.state.error=true;this.state.installed=this.hasFiles();if(!this.state.enabled)this.closeWorker();return false;}

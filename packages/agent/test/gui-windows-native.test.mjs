@@ -538,3 +538,242 @@ test('GUI_USER_INTERRUPTED stops the batch without retry, releases inputs and su
   delete process.env.BRC_GUI_ENABLED;
   setBackend(null);
 });
+
+// ---------------------------------------------------------------------------
+// P0-2: persistent control-session lease (overlay/guard stays armed across calls)
+// ---------------------------------------------------------------------------
+test('P0-2 session lease keeps the overlay armed across gui_act and gui_observe and ends on disarm / keepArmed:false', async () => {
+  process.env.BRC_GUI_ENABLED = '1';
+  const { resetGuiSessionState } = await import('../dist/tools/gui-tools.js');
+  resetGuiSessionState();
+  const { driver, logPath } = makeDriver('normal');
+  try {
+    setBackend(driver);
+    resetRunner();
+    const first = await callTool('gui_act', { actions: [{ type: 'click', x: 10, y: 20 }], observe: true });
+    assert.ok(!first.isError, JSON.stringify(first.content).slice(0, 400));
+    assert.equal(first.structuredContent.overlay.armed, true);
+    assert.equal(first.structuredContent.overlay.visible, true);
+    assert.equal(first.structuredContent.overlay.barState, 'active');
+
+    const obs = await callTool('gui_observe', { mode: 'image', includeImage: false });
+    assert.ok(!obs.isError);
+    assert.equal(obs.structuredContent.overlay.armed, true, 'gui_observe keeps the session armed');
+    assert.equal(obs.structuredContent.overlay.visible, true);
+
+    const second = await callTool('gui_act', { actions: [{ type: 'click', x: 11, y: 21 }], observe: false });
+    assert.ok(!second.isError);
+    assert.equal(second.structuredContent.overlay.armed, true);
+    assert.equal(second.structuredContent.overlay.visible, true);
+
+    let log = readLog(logPath);
+    assert.ok(log.some((r) => r.cmd === 'interrupt_arm' && r.leaseMs > 0), 'session arm carries the lease duration');
+    assert.ok(log.filter((r) => r.cmd === 'action').every((r) => r.keepArmed === true), 'gui_act batches keep the session armed');
+    assert.equal(log.filter((r) => r.cmd === 'interrupt_disarm').length, 0, 'the guard stays armed between calls');
+
+    const disarmed = await callTool('gui_act', { actions: [{ type: 'disarm' }], observe: false });
+    assert.ok(!disarmed.isError, JSON.stringify(disarmed.content).slice(0, 400));
+    assert.equal(disarmed.structuredContent.overlay.armed, false);
+    assert.equal(disarmed.structuredContent.overlay.visible, false);
+    log = readLog(logPath);
+    assert.ok(log.some((r) => r.cmd === 'interrupt_disarm'), 'disarm action unarms the helper');
+
+    const oneShot = await callTool('gui_act', { actions: [{ type: 'click', x: 12, y: 22 }], observe: true, keepArmed: false });
+    assert.ok(!oneShot.isError);
+    assert.equal(oneShot.structuredContent.overlay.armed, false, 'keepArmed:false ends the session');
+    assert.equal(oneShot.structuredContent.overlay.visible, false);
+    log = readLog(logPath);
+    assert.equal(log.filter((r) => r.cmd === 'action').at(-1).keepArmed, false);
+  } finally {
+    resetGuiSessionState();
+    driver.dispose();
+    setBackend(null);
+    resetRunner();
+    delete process.env.BRC_GUI_ENABLED;
+  }
+});
+
+test('P0-2 session lease expires after the idle timeout and hides the overlay (refreshed by gui_observe)', async () => {
+  process.env.BRC_GUI_ENABLED = '1';
+  process.env.BRC_GUI_SESSION_LEASE_MS = '150';
+  const { resetGuiSessionState } = await import('../dist/tools/gui-tools.js');
+  resetGuiSessionState();
+  const { driver, logPath } = makeDriver('normal');
+  try {
+    setBackend(driver);
+    resetRunner();
+    const first = await callTool('gui_act', { actions: [{ type: 'click', x: 5, y: 6 }], observe: false });
+    assert.equal(first.structuredContent.overlay.armed, true);
+    // A gui_observe inside the lease refreshes it, so it is still armed right after.
+    await new Promise((r) => setTimeout(r, 70));
+    const mid = await callTool('gui_observe', { mode: 'image', includeImage: false });
+    assert.equal(mid.structuredContent.overlay.armed, true);
+    await new Promise((r) => setTimeout(r, 90));
+    const still = await callTool('gui_observe', { mode: 'image', includeImage: false });
+    assert.equal(still.structuredContent.overlay.armed, true, 'gui_observe refreshed the idle lease');
+    // Now let the idle lease expire with no further calls.
+    await new Promise((r) => setTimeout(r, 320));
+    const afterIdle = await callTool('gui_observe', { mode: 'image', includeImage: false });
+    assert.equal(afterIdle.structuredContent.overlay.armed, false);
+    assert.equal(afterIdle.structuredContent.overlay.visible, false);
+    assert.ok(readLog(logPath).some((r) => r.cmd === 'interrupt_disarm'), 'idle expiry disarms the helper');
+  } finally {
+    resetGuiSessionState();
+    driver.dispose();
+    setBackend(null);
+    resetRunner();
+    delete process.env.BRC_GUI_SESSION_LEASE_MS;
+    delete process.env.BRC_GUI_ENABLED;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P0-3: safe multi-app window/control primitives (hotkey blocks stay intact)
+// ---------------------------------------------------------------------------
+test('P0-3 gui_act list_windows / focus_window / close_window primitives and uiaControls bounds', async () => {
+  process.env.BRC_GUI_ENABLED = '1';
+  const { resetGuiSessionState } = await import('../dist/tools/gui-tools.js');
+  resetGuiSessionState();
+  const { driver } = makeDriver('normal');
+  try {
+    setBackend(driver);
+    resetRunner();
+    const listed = await callTool('gui_act', { actions: [{ type: 'list_windows' }], observe: false });
+    assert.ok(!listed.isError, JSON.stringify(listed.content).slice(0, 400));
+    const out = listed.structuredContent.executed[0];
+    assert.equal(out.ok, true);
+    assert.equal(out.result.count, 3);
+    assert.equal(out.result.foregroundWindowId, '123456');
+    const notepad = out.result.windows.find((w) => w.windowId === '123456');
+    assert.equal(notepad.title, 'Notepad');
+    assert.equal(notepad.isForeground, true);
+    assert.deepEqual(notepad.rect, { x: 0, y: 0, width: 800, height: 600 });
+    const edge = out.result.windows.find((w) => w.windowId === '222001');
+    assert.equal(edge.title, 'Edge');
+    assert.equal(edge.isForeground, false);
+
+    const focused = await callTool('gui_act', { actions: [{ type: 'focus_window', windowId: '222001' }], observe: false });
+    assert.ok(!focused.isError, JSON.stringify(focused.content).slice(0, 400));
+    assert.equal(focused.structuredContent.executed[0].ok, true);
+    assert.equal(focused.structuredContent.executed[0].result.focused, true);
+    assert.equal(focused.structuredContent.executed[0].result.foregroundWindowId, '222001');
+
+    const listed2 = await callTool('gui_act', { actions: [{ type: 'list_windows' }], observe: false });
+    assert.equal(listed2.structuredContent.executed[0].result.foregroundWindowId, '222001');
+    assert.equal(listed2.structuredContent.executed[0].result.windows[0].windowId, '222001');
+    assert.equal(listed2.structuredContent.executed[0].result.windows[0].isForeground, true);
+
+    const missingFocus = await callTool('gui_act', { actions: [{ type: 'focus_window', windowId: '999999' }], observe: false });
+    assert.equal(missingFocus.isError, true);
+    assert.equal(missingFocus.structuredContent.executed[0].ok, false);
+    assert.match(missingFocus.structuredContent.executed[0].error, /GUI_WINDOW_FOCUS_FAILED/);
+
+    const closed = await callTool('gui_act', { actions: [{ type: 'close_window', windowId: '333002' }], observe: false });
+    assert.ok(!closed.isError);
+    assert.equal(closed.structuredContent.executed[0].ok, true);
+    assert.equal(closed.structuredContent.executed[0].result.posted, true);
+    const listed3 = await callTool('gui_act', { actions: [{ type: 'list_windows' }], observe: false });
+    assert.equal(listed3.structuredContent.executed[0].result.count, 2);
+    assert.ok(!listed3.structuredContent.executed[0].result.windows.some((w) => w.windowId === '333002'));
+
+    const missingClose = await callTool('gui_act', { actions: [{ type: 'close_window', windowId: '333002' }], observe: false });
+    assert.equal(missingClose.isError, true);
+    assert.match(missingClose.structuredContent.executed[0].error, /GUI_WINDOW_CLOSE_FAILED/);
+
+    // Observation summary carries compact bounds for every control (targetable without a screenshot).
+    const obs = await callTool('gui_observe', { mode: 'image', includeImage: false });
+    const controls = obs.structuredContent.observation.uiaControls.controls;
+    assert.ok(controls.length > 0);
+    for (const control of controls) assert.deepEqual(Object.keys(control.bounds).sort(), ['height', 'width', 'x', 'y']);
+  } finally {
+    resetGuiSessionState();
+    driver.dispose();
+    setBackend(null);
+    resetRunner();
+    delete process.env.BRC_GUI_ENABLED;
+  }
+});
+
+test('P0-3 gui_act click_control resolves the UIA control exactly and clicks its center, with sensitive + hotkey guards intact', async () => {
+  process.env.BRC_GUI_ENABLED = '1';
+  const { resetGuiSessionState } = await import('../dist/tools/gui-tools.js');
+  resetGuiSessionState();
+  const { driver, logPath } = makeDriver('normal');
+  try {
+    setBackend(driver);
+    resetRunner();
+    const beforeObs = await callTool('gui_observe', { mode: 'image', includeImage: false });
+    assert.equal(beforeObs.structuredContent.observation.windowId, '123456');
+    const clicked = await callTool('gui_act', { actions: [{ type: 'click_control', name: 'Save' }], observe: false });
+    assert.ok(!clicked.isError, JSON.stringify(clicked.content).slice(0, 400));
+    const outcome = clicked.structuredContent.executed[0];
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.result.name, 'Save');
+    assert.equal(outcome.result.centerX, 140);
+    assert.equal(outcome.result.centerY, 215);
+    const log = readLog(logPath);
+    const findReq = log.find((r) => r.cmd === 'uia_find');
+    assert.equal(findReq.name, 'Save');
+    assert.equal(findReq.windowId, '123456');
+    const clickReq = log.filter((r) => r.cmd === 'action').at(-1);
+    assert.deepEqual(clickReq.actions, [{ type: 'click', x: 140, y: 215, button: 'left' }]);
+
+    // No matching control -> GUI_UIA_NOT_FOUND without clicking.
+    const notFoundLog = tempLog('log-notfound.jsonl');
+    const notFound = new WindowsNativeDriver({
+      platform: 'win32',
+      env: { ...process.env, FAKE_GUI_HELPER_LOG: notFoundLog, FAKE_GUI_HELPER_UIA_MODE: 'notfound' },
+      helperPath: fixture,
+    });
+    driversToDispose.push(notFound);
+    setBackend(notFound);
+    resetRunner();
+    resetGuiSessionState();
+    const missing = await callTool('gui_act', { actions: [{ type: 'click_control', name: 'NoSuchControl' }], observe: false });
+    assert.equal(missing.isError, true);
+    assert.equal(missing.structuredContent.executed[0].ok, false);
+    assert.match(missing.structuredContent.executed[0].error, /GUI_UIA_NOT_FOUND/);
+    assert.equal(readLog(notFoundLog).filter((r) => r.cmd === 'action').length, 0, 'no click is sent when nothing matched');
+    notFound.dispose();
+
+    // Password-flagged control stays blocked unless allowSensitive.
+    const pwLog = tempLog('log-pw.jsonl');
+    const pw = new WindowsNativeDriver({
+      platform: 'win32',
+      env: { ...process.env, FAKE_GUI_HELPER_LOG: pwLog, FAKE_GUI_HELPER_UIA_MODE: 'password' },
+      helperPath: fixture,
+    });
+    driversToDispose.push(pw);
+    setBackend(pw);
+    resetRunner();
+    resetGuiSessionState();
+    const blockedPw = await callTool('gui_act', { actions: [{ type: 'click_control', name: 'secret123' }], observe: false });
+    assert.equal(blockedPw.isError, true);
+    assert.equal(blockedPw.structuredContent.executed[0].ok, false);
+    assert.match(blockedPw.structuredContent.executed[0].error, /GUI_CONFIRMATION_REQUIRED/);
+    pw.dispose();
+
+    // Destructive control label is rejected before any UIA search/click.
+    const before = readLog(logPath).length;
+    const destructive = await callTool('gui_act', { actions: [{ type: 'click_control', name: '삭제' }], observe: false });
+    assert.equal(destructive.isError, true);
+    assert.equal(destructive.structuredContent.error.code, 'GUI_CONFIRMATION_REQUIRED');
+    assert.ok(destructive.structuredContent.reasons.includes('gui_destructive_label'));
+    assert.equal(readLog(logPath).length, before, 'nothing reached the helper');
+
+    // Existing sensitive hotkey blocks stay in force (allowSensitive=false).
+    for (const [keys, reason] of [['meta+e', 'gui_system_window_shortcut'], ['alt+tab', 'gui_system_window_shortcut'], ['alt+f4', 'gui_close_window_shortcut']]) {
+      const blockedKey = await callTool('gui_act', { actions: [{ type: 'key', keys }], observe: false });
+      assert.equal(blockedKey.isError, true, `${keys} must stay blocked`);
+      assert.equal(blockedKey.structuredContent.error.code, 'GUI_CONFIRMATION_REQUIRED');
+      assert.ok(blockedKey.structuredContent.reasons.includes(reason), JSON.stringify(blockedKey.structuredContent));
+    }
+    assert.equal(readLog(logPath).filter((r) => r.cmd === 'action').length, 1, 'blocked hotkeys never reached the helper');
+  } finally {
+    resetGuiSessionState();
+    setBackend(null);
+    resetRunner();
+    delete process.env.BRC_GUI_ENABLED;
+    driver.dispose();
+  }
+});

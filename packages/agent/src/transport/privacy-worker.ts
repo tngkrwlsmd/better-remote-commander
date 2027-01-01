@@ -33,7 +33,7 @@ parentPort!.on('message',(m:{id:number;result?:ToolResult;gui?:GuiPrivacyFlags;k
       try{
         const text=typeof m.text==='string'?m.text:'';
         const controlType=typeof m.controlType==='string'?m.controlType:'';
-        const masked=await policy.maskControlLabel(text,controlType);
+        const masked=await policy.maskControlLabelCached(text,controlType);
         parentPort!.postMessage({kind:'analyze',id:m.id,masked,changed:masked!==text});
       }catch{parentPort!.postMessage({kind:'analyze',id:m.id,error:true});}
     });

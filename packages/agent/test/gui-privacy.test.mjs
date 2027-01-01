@@ -15,12 +15,16 @@ function tempDir(prefix) {
   return dir;
 }
 
+process.env.BRC_HOME = tempDir('brc-gui-privacy-home-');
 const { createRedactionPolicy } = await import('../dist/transport/privacy-policy.js');
 const { PrivacyManager } = await import('../dist/transport/privacy.js');
 const { markGuiRedactedResult, guiRedactionOf, preserveGuiRedaction, setObservationPrivacy, observationPrivacyOf } = await import('../dist/transport/gui-redaction.js');
 const { observationResult, withGuiTiming } = await import('../dist/tools/gui-tools.js');
 const { withCallContext } = await import('../dist/context.js');
 const { WindowsNativeDriver } = await import('../dist/runtime/gui-drivers/windows-native-driver.js');
+const { callTool } = await import('../dist/dispatcher.js');
+const { setGuiBackend: setBackend } = await import('../dist/runtime/gui-drivers/index.js');
+const { resetGuiRunner: resetRunner } = await import('../dist/runtime/gui-runner.js');
 
 const fixtureHelper = fileURLToPath(new URL('./fixtures/fake-gui-helper.mjs', import.meta.url));
 const policyWorkerScript = new URL('./fixtures/privacy-worker-policy.mjs', import.meta.url);
@@ -303,4 +307,153 @@ test('WindowsNativeDriver: helper that did not apply redaction or an unavailable
     assert.equal('redactRects' in capture, false);
     assert.equal('redactPasswords' in capture, false);
   } finally { plain.dispose(); }
+});
+
+// ---------------------------------------------------------------------------
+// P0-1 regressions: standard-label exemptions, metadata numbers, >512 control scan
+// ---------------------------------------------------------------------------
+test('P0-1 policy: standard UI labels stay readable on interactive controls; PII patterns and text controls still mask', async () => {
+  const model = async (text) => text
+    .replaceAll('갤러리', '[PERSON]')
+    .replaceAll('굵게', '[PERSON]')
+    .replaceAll('최소화', '[PERSON]')
+    .replaceAll('최대화', '[PERSON]')
+    .replaceAll('일치', '[PERSON]');
+  const policy = createRedactionPolicy(model);
+  for (const [label, controlType] of [
+    ['갤러리', 'listitem'], ['굵게', 'button'], ['굵게(Ctrl+B)', 'button'], ['최소화', 'button'], ['최대화', 'button'],
+  ]) {
+    assert.equal(await policy.maskControlLabel(label, controlType), label, `${label} on ${controlType} must stay readable`);
+  }
+  // Same words on a non-interactive text control are still classified by the model.
+  assert.equal(await policy.maskControlLabel('갤러리', 'text'), '[PERSON]');
+  assert.equal(await policy.maskControlLabel('굵게', 'text'), '[PERSON]');
+  // Deterministic PII patterns always win, even on exempt control types.
+  assert.equal(await policy.maskControlLabel('fixture@example.org', 'listitem'), '[EMAIL]');
+  assert.equal(await policy.maskControlLabel('010-1234-5678', 'listitem'), '[PHONE]');
+  assert.equal(await policy.maskControlLabel('900101-1234567', 'listitem'), '[ID_NUMBER]');
+  assert.equal(await policy.maskControlLabel('4111-1111-1111-1111', 'listitem'), '[FINANCIAL]');
+  assert.equal(await policy.maskControlLabel('4111111111111111', 'listitem'), '[FINANCIAL]');
+});
+
+test('P0-1 policy: capturedAt and overlay/window metadata stay intact in the text block and structuredContent', async () => {
+  const digitModel = async (text) => text.replace(/\d{10,}/g, '[ID_NUMBER]');
+  const policy = createRedactionPolicy(digitModel);
+  const data = {
+    status: 'ok', driver: 'windows-native',
+    overlay: { armed: true, visible: true, controlBarVisible: true, cursorVisible: true, barState: 'active' },
+    executed: [{ index: 0, action: { type: 'list_windows' }, ok: true, ms: 1, result: { count: 1, foregroundWindowId: '123456', windows: [{ windowId: '123456', title: 'Notepad', rect: { x: 0, y: 0, width: 800, height: 600 }, isForeground: true }] } }],
+    observation: {
+      frameId: FRAME_ID, screenHash: SCREEN_HASH, windowId: '123456',
+      capturedAt: 1700000000000, screen: { width: 1366, height: 768, scale: 1 },
+      imageMeta: { width: 1366, height: 768, encodedBytes: 8, mimeType: 'image/jpeg', delivery: 'full', omitted: 'privacy_unverified' },
+    },
+  };
+  const { result, incomplete } = await policy.protect({
+    content: [{ type: 'text', text: JSON.stringify(data) }],
+    structuredContent: data,
+  }, { trusted: true, imageRedacted: false });
+  assert.equal(incomplete, false);
+  assert.equal(result.isError, undefined);
+  const summary = JSON.parse(result.content[0].text);
+  assert.equal(summary.observation.capturedAt, 1700000000000);
+  assert.equal(summary.observation.frameId, FRAME_ID);
+  assert.equal(summary.observation.screenHash, SCREEN_HASH);
+  assert.deepEqual(JSON.parse(JSON.stringify(summary.overlay)), data.overlay);
+  assert.equal(summary.executed[0].result.count, 1);
+  assert.equal(summary.executed[0].result.windows[0].isForeground, true);
+  assert.equal(result.structuredContent.observation.capturedAt, 1700000000000);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.structuredContent.overlay)), data.overlay);
+});
+
+test('P0-1 WindowsNativeDriver: >512 controls classifies/dedupes labels, boxes all PII, withholds image and returns clean metadata (no PRIVACY_BLOCKED)', async (t) => {
+  const { driver, logPath } = makeDriver({ FAKE_GUI_HELPER_UIA_MODE: 'overflow', FAKE_GUI_HELPER_UIA_COUNT: '520' });
+  const calls = [];
+  const guard = {
+    analyzeControl: async (name) => { calls.push(name); return name === '김민지'; },
+  };
+  try {
+    const obs = await callWithGuard(guard, () => driver.observe({ mode: 'image', includeImage: true }));
+    const log = readLog(logPath);
+    const listReq = log.find((e) => e.cmd === 'uia_list');
+    assert.equal(listReq.includeBounds, true);
+    assert.equal(listReq.maxControls, 512);
+    // 520 controls cycle through 4 distinct labels -> the guard is asked once per distinct label.
+    assert.deepEqual([...calls].sort(), ['김민지', '항목 1', '항목 2', '항목 3'].sort());
+    const capture = log.find((e) => e.cmd === 'capture');
+    const expectedBoxes = Math.floor(512 / 4);
+    assert.equal(capture.redactRects.length, expectedBoxes, 'every scanned sensitive control gets a redaction box');
+    assert.equal(obs.image, undefined, 'unverified full-tree screenshot is withheld');
+    assert.equal(obs.imageMeta?.omitted, 'privacy_unverified');
+    assert.ok((obs.notes ?? []).some((n) => /uia_truncated: 520>512/.test(n)), JSON.stringify(obs.notes));
+    assert.deepEqual(observationPrivacyOf(obs), { trustedGui: true, imageRedacted: false });
+
+    // Through the real PrivacyManager worker the result stays clean metadata (no PRIVACY_BLOCKED, no image block).
+    const m = await startPolicyManager(t);
+    const branded = observationResult(obs, { status: 'ok', driver: 'windows-native' });
+    assert.equal(guiRedactionOf(branded)?.imageRedacted, false);
+    const protectedResult = await m.protect(branded, { guiRedaction: guiRedactionOf(branded) });
+    assert.equal(protectedResult.isError, undefined, JSON.stringify(protectedResult).slice(0, 400));
+    assert.ok(protectedResult.content.every((c) => c.type === 'text'), 'no image block is returned when the scan is truncated');
+    assert.ok(!JSON.stringify(protectedResult).includes(IMG_DATA));
+    const text = JSON.parse(protectedResult.content[0].text);
+    const sc = protectedResult.structuredContent;
+    assert.equal(text.observation.frameId, sc.observation.frameId);
+    assert.equal(text.observation.screenHash, sc.observation.screenHash);
+    assert.equal(text.observation.capturedAt, sc.observation.capturedAt);
+    assert.ok(text.observation.notes.join(' ').includes('uia_truncated: 520>512'));
+  } finally { driver.dispose(); }
+});
+
+test('P0-1 WindowsNativeDriver: one uia_list per capture (summary reuses the privacy scan) and uiaControls carry bounds', async () => {
+  process.env.BRC_GUI_ENABLED = '1';
+  const { driver, logPath } = makeDriver();
+  try {
+    setBackend(driver);
+    resetRunner();
+    const scope = withCallContext({ id: 'p0-1-cache', client: null, remote: true, privacy: guardFor() }, () => callTool('gui_observe', { mode: 'image', includeImage: true }));
+    const out = await scope;
+    assert.ok(!out.isError, JSON.stringify(out.content).slice(0, 400));
+    const log = readLog(logPath);
+    assert.equal(log.filter((e) => e.cmd === 'uia_list').length, 1, 'privacy scan and summary share one helper uia_list call');
+    const controls = out.structuredContent.observation.uiaControls.controls;
+    assert.ok(controls.length >= 4);
+    assert.deepEqual(controls[0].bounds, { x: 100, y: 200, width: 50, height: 30 });
+    assert.match(out.content[0].text, /"bounds":\{"x":100/);
+  } finally {
+    driver.dispose();
+    setBackend(null);
+    resetRunner();
+    delete process.env.BRC_GUI_ENABLED;
+  }
+});
+
+test('P0-1 WindowsNativeDriver: missing password bounds or a failed privacy worker stays hard fail-closed (PRIVACY_BLOCKED)', async (t) => {
+  process.env.BRC_GUI_ENABLED = '1';
+  // Password control without bounds -> hard failure, no attestation, image present but blocked.
+  const { driver: noBounds, logPath } = makeDriver({ FAKE_GUI_HELPER_UIA_MODE: 'password-nobounds' });
+  try {
+    const obs = await callWithGuard(guardFor(new Set(['fixture@example.org', '김민지'])), () => noBounds.observe({ mode: 'image', includeImage: true }));
+    assert.equal(observationPrivacyOf(obs), undefined);
+    assert.ok((obs.notes ?? []).some((n) => /password_bounds_unavailable/.test(n) && /Privacy Mode redaction could not be fully verified/.test(n)));
+    assert.ok(obs.image?.data, 'image stays attached so the transport fails closed');
+    const raw = readLog(logPath).find((e) => e.cmd === 'capture');
+    assert.equal(raw.redactPasswords, true);
+    // Unbranded result through the real PrivacyManager -> PRIVACY_BLOCKED (never leaked).
+    const m = await startPolicyManager(t);
+    const plain = observationResult(obs, { status: 'ok' });
+    assert.equal(guiRedactionOf(plain), undefined);
+    const blocked = await m.protect(plain);
+    assert.equal(blocked.isError, true);
+    assert.equal(blocked.structuredContent.error.code, 'PRIVACY_BLOCKED');
+    assert.ok(!JSON.stringify(blocked).includes(IMG_DATA));
+  } finally { noBounds.dispose(); }
+  // Privacy worker unavailable during the scan -> hard failure with a clear reason.
+  const { driver: down } = makeDriver();
+  try {
+    const obs = await callWithGuard({ analyzeControl: async () => null }, () => down.observe({ mode: 'image', includeImage: true }));
+    assert.equal(observationPrivacyOf(obs), undefined);
+    assert.ok((obs.notes ?? []).some((n) => /privacy_worker_unavailable/.test(n)));
+  } finally { down.dispose(); }
+  delete process.env.BRC_GUI_ENABLED;
 });

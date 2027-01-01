@@ -92,6 +92,12 @@ export function sensitiveKeyReason(combo: string): string | undefined {
   return undefined;
 }
 
+/** Extra label rules for UIA controls a local reflex is about to click (payment / destructive). */
+const REFLEX_LABEL_RULES: Array<[RegExp, string]> = [
+  [/\b(?:delete|remove|erase|destroy|format|uninstall|reset|wipe|purchase|buy|pay|checkout|transfer|send\s+money)\b/i, 'gui_destructive_label'],
+  [/삭제|제거|초기화|포맷|탈퇴|해지|결제|구매|주문|송금|이체|출금|환불|입금|계좌이체/, 'gui_destructive_label'],
+];
+
 const TEXT_RULES: Array<[RegExp, string]> = [
   [/\b(?:password|passwd|passcode|passphrase|secret|api[\s_-]?key|access[\s_-]?token)\b|비밀번호|비번/i, 'gui_secret_input'],
   [/(?:^|[\s;&|"'`])(?:rm|rmdir|unlink|shred)\s+(?:-\S+\s+)*\S+/i, 'gui_delete_command'],
@@ -124,7 +130,7 @@ function classifyCompact(line: string, reasons: Set<string>): void {
   }
 }
 
-const ACTION_TYPES = new Set(['click', 'double_click', 'move', 'drag', 'scroll', 'type', 'key', 'wait']);
+const ACTION_TYPES = new Set(['click', 'double_click', 'move', 'drag', 'scroll', 'type', 'key', 'wait', 'list_windows', 'focus_window', 'close_window', 'click_control', 'disarm']);
 
 function obj(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -145,6 +151,11 @@ export function classifyGuiAction(action: unknown): GuiFinding {
       if (reason) reasons.add(reason);
     } else if (a.type === 'type' && typeof a.text === 'string') {
       classifyText(a.text, reasons);
+    } else if (a.type === 'click_control' && typeof a.name === 'string') {
+      // Destructive/payment control labels keep the same owner-confirmation gate as CLICK_UIA.
+      const label = a.name.slice(0, 512);
+      classifyText(label, reasons);
+      for (const [pattern, reason] of REFLEX_LABEL_RULES) if (pattern.test(label)) reasons.add(reason);
     }
   }
   return { sensitive: reasons.size > 0, reasons: [...reasons].sort() };
@@ -184,12 +195,6 @@ export function scanGuiSensitivity(input: unknown): GuiFinding {
 // ---------------------------------------------------------------------------
 // Local reflex label classifier (CLICK_UIA control names)
 // ---------------------------------------------------------------------------
-
-/** Extra label rules for UIA controls a local reflex is about to click (payment / destructive). */
-const REFLEX_LABEL_RULES: Array<[RegExp, string]> = [
-  [/\b(?:delete|remove|erase|destroy|format|uninstall|reset|wipe|purchase|buy|pay|checkout|transfer|send\s+money)\b/i, 'gui_destructive_label'],
-  [/삭제|제거|초기화|포맷|탈퇴|해지|결제|구매|주문|송금|이체|출금|환불|입금|계좌이체/, 'gui_destructive_label'],
-];
 
 /**
  * Classify a control label (UIA name / button text) that a local reflex would click.

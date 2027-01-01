@@ -15,6 +15,30 @@ const mode = process.env.FAKE_GUI_HELPER_MODE ?? 'normal';
 const logPath = process.env.FAKE_GUI_HELPER_LOG;
 const statePath = process.env.FAKE_GUI_HELPER_STATE;
 
+// Track the control-session guard/lease and top-level windows like the real helper.
+let armed = false;
+let explicitArmed = false;
+let leaseDeadline = 0;
+let leaseMs = 45000;
+const windows = [
+  { windowId: '123456', title: 'Notepad', rect: { x: 0, y: 0, width: 800, height: 600 }, minimized: false },
+  { windowId: '222001', title: 'Edge', rect: { x: 10, y: 10, width: 1000, height: 700 }, minimized: false },
+  { windowId: '333002', title: 'File Explorer', rect: { x: 100, y: 100, width: 900, height: 600 }, minimized: false },
+];
+let foregroundId = '123456';
+let createdWindowSeq = 400000;
+
+function nowMs() { return Date.now(); }
+function leaseActive() { return leaseDeadline > 0 && nowMs() < leaseDeadline; }
+function expireLease() {
+  if (leaseDeadline > 0 && nowMs() >= leaseDeadline && mode !== 'paused') {
+    leaseDeadline = 0;
+    armed = false;
+    explicitArmed = false;
+  }
+}
+function currentWindow() { return windows.find((w) => w.windowId === foregroundId) ?? windows[0] ?? { windowId: '0', title: '', rect: { x: 0, y: 0, width: 0, height: 0 } }; }
+
 const TINY_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
   'base64',
@@ -38,8 +62,9 @@ function send(header, payload) {
 }
 
 function frameHeader(extra = {}) {
+  const fg = currentWindow();
   return {
-    windowId: '123456', windowTitle: 'Notepad', windowRect: { x: 0, y: 0, width: 800, height: 600 },
+    windowId: fg.windowId, windowTitle: fg.title, windowRect: fg.rect,
     pid: 4321, isPassword: mode === 'password', isPasswordKnown: true,
     screen: { width: 1366, height: 768, scale: 1 }, cursor: { x: 100, y: 200 },
     ...extra,
@@ -69,17 +94,21 @@ async function bigFrame() {
 
 function guardOverlay() {
   if (mode === 'paused') return { cursorVisible: false, controlBarVisible: true, barState: 'paused', excludeFromCapture: true };
-  if (mode === 'user_button') return { cursorVisible: false, controlBarVisible: false, barState: 'hidden', excludeFromCapture: false };
+  if (mode === 'user_button' || mode === 'interrupt') return { cursorVisible: false, controlBarVisible: false, barState: 'hidden', excludeFromCapture: false };
+  if (!armed) return { cursorVisible: false, controlBarVisible: false, barState: 'hidden', excludeFromCapture: false };
   return { cursorVisible: true, controlBarVisible: true, barState: 'active', excludeFromCapture: true };
 }
 
 function guardState() {
+  expireLease();
   const paused = mode === 'paused';
   const triggered = mode === 'interrupt' || mode === 'user_button';
+  const active = triggered ? false : (armed || paused);
   return {
-    ok: true, armed: true, explicit: true, triggered,
+    ok: true, armed: active, explicit: explicitArmed, triggered,
     reason: mode === 'user_button' ? 'user_button' : (mode === 'interrupt' ? 'esc_double' : 'none'),
     paused, resumeSeq: paused ? 0 : 1, available: true, escWindowMs: 1000, mouseDeadzonePx: 12, note: null,
+    lease: { active: leaseActive(), remainingMs: leaseActive() ? Math.max(0, leaseDeadline - nowMs()) : 0 },
     overlay: guardOverlay(), ms: 0.2,
   };
 }
@@ -92,16 +121,20 @@ async function handle(req) {
     case 'status':
       return send({
         ok: true, version: '0.1.0', protocol: 1, session, screen: { width: 1366, height: 768, scale: 1 }, cursor: { x: 100, y: 200 },
-        options: { showCursor: true, glideMs: 150, clickRipple: true }, interrupt: guardState(), overlay: guardOverlay(), ms: 0.4,
+        options: { showCursor: true, glideMs: 150, clickRipple: true }, interrupt: guardState(), overlay: guardOverlay(), lease: { active: leaseActive(), remainingMs: leaseActive() ? Math.max(0, leaseDeadline - nowMs()) : 0 }, ms: 0.4,
       });
     case 'probe':
       if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
+      expireLease();
+      if (leaseActive()) leaseDeadline = Date.now() + leaseMs;
       return send({
         ok: true, ...frameHeader(), session, frameId: FRAME_ID, screenHash: SCREEN_HASH,
         changed: true, ms: 1.2,
       });
     case 'capture': {
       if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
+      expireLease();
+      if (leaseActive()) leaseDeadline = Date.now() + leaseMs;
       const includeImage = req.includeImage !== false;
       const requestedRects = Array.isArray(req.redactRects) ? req.redactRects : [];
       const redactionRequested = Array.isArray(req.redactRects) || req.redactPasswords === true;
@@ -145,12 +178,14 @@ async function handle(req) {
       if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
       if (mode === 'hang') return new Promise(() => {});
       if (mode === 'interrupt') {
+        armed = false; explicitArmed = false; leaseDeadline = 0;
         return send({
-          ok: false, interrupted: true, reason: 'esc_double', outcomes: [], totalMs: 0.6, session,
+          ok: false, interrupted: true, reason: 'esc_double', outcomes: [], totalMs: 0.6, session, overlay: guardOverlay(),
           error: { code: 'GUI_USER_INTERRUPTED', message: 'The local user interrupted GUI control (esc_double); the batch was aborted and held inputs were released.' },
         });
       }
       if (mode === 'user_button') {
+        armed = false; explicitArmed = false; leaseDeadline = 0;
         return send({
           ok: false, interrupted: true, reason: 'user_button', outcomes: [], totalMs: 0.6, session, overlay: guardOverlay(),
           error: { code: 'GUI_USER_INTERRUPTED', message: 'The local user interrupted GUI control (user_button); the batch was aborted and held inputs were released.' },
@@ -166,6 +201,15 @@ async function handle(req) {
         writeFileSync(statePath, 'crashed\n');
         process.exit(1);
       }
+      expireLease();
+      const alreadyArmed = armed;
+      const keepArmed = req.keepArmed;
+      if (keepArmed === true) {
+        armed = true; explicitArmed = true;
+        if (typeof req.leaseMs === 'number') { leaseMs = Math.min(Math.max(req.leaseMs, 1000), 300000); leaseDeadline = Date.now() + leaseMs; }
+      } else if (keepArmed === undefined && !alreadyArmed) {
+        armed = true;
+      }
       const actions = Array.isArray(req.actions) ? req.actions : [];
       const outcomes = actions.map((action, index) => {
         if (action && action.type === 'type' && typeof action.text === 'string' && action.text.includes('boom')) {
@@ -173,13 +217,22 @@ async function handle(req) {
         }
         return { index, ok: true, ms: 0.5 };
       });
-      return send({ ok: true, outcomes, interrupted: false, totalMs: 1.5, session });
+      let kept = false;
+      if (keepArmed === true) kept = true;
+      else if (keepArmed === false) { armed = false; explicitArmed = false; leaseDeadline = 0; }
+      else if (!alreadyArmed) armed = false;
+      return send({ ok: true, outcomes, interrupted: false, totalMs: 1.5, session, overlay: guardOverlay(), lease: { active: leaseActive(), remainingMs: leaseActive() ? Math.max(0, leaseDeadline - Date.now()) : 0 }, kept });
     }
     case 'options':
       return send({ ok: true, options: { showCursor: req.showCursor === true, glideMs: 150, clickRipple: req.showCursor === true }, ms: 0.2 });
-    case 'interrupt_arm':
-      return send({ ...guardState(), explicit: true, ms: 0.3 });
+    case 'interrupt_arm': {
+      armed = true; explicitArmed = true;
+      if (typeof req.leaseMs === 'number') { leaseMs = Math.min(Math.max(req.leaseMs, 1000), 300000); leaseDeadline = Date.now() + leaseMs; }
+      const state = guardState();
+      return send({ ...state, explicit: true, ms: 0.3 });
+    }
     case 'interrupt_disarm': {
+      armed = false; explicitArmed = false; leaseDeadline = 0;
       const state = guardState();
       return send({ ...state, armed: false, explicit: false, paused: false, overlay: { cursorVisible: false, controlBarVisible: false, barState: 'hidden', excludeFromCapture: false } });
     }
@@ -213,37 +266,86 @@ async function handle(req) {
           isPassword: uiaMode === 'password',
         }]
         : [];
+      expireLease();
+      if (leaseActive()) leaseDeadline = Date.now() + leaseMs;
+      const fg = windowChanged ? { windowId: '999999', title: 'Other' } : currentWindow();
       return send({
-        ok: true, windowId: windowChanged ? '999999' : '123456', windowTitle: 'Notepad',
+        ok: true, windowId: fg.windowId, windowTitle: fg.title,
         windowMatched: !windowChanged, matches, visited: 12, scanMs: 0.9, session, ms: 2.1,
       });
     }
     case 'uia_list': {
       if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
+      expireLease();
+      if (leaseActive()) leaseDeadline = Date.now() + leaseMs;
       const uiaMode = process.env.FAKE_GUI_HELPER_UIA_MODE ?? (mode === 'password' ? 'password' : 'normal');
       const windowChanged = uiaMode === 'window-changed';
       const includeBounds = req.includeBounds === true;
-      const baseControls = [
-        { name: '7', controlType: 'button', isPassword: false },
-        { name: '더하기', controlType: 'button', isPassword: false },
-        { name: '일치', controlType: 'button', isPassword: false },
-        ...(uiaMode === 'password' || uiaMode === 'pii' ? [{ name: 'secret123', controlType: 'edit', isPassword: true }] : []),
-        ...(uiaMode === 'pii' ? [
-          { name: 'fixture@example.org', controlType: 'button', isPassword: false },
-          { name: '김민지', controlType: 'text', isPassword: false },
-        ] : []),
-      ];
+      let baseControls;
+      if (uiaMode === 'overflow') {
+        const count = Math.max(1, Math.min(700, Number.parseInt(process.env.FAKE_GUI_HELPER_UIA_COUNT ?? '', 10) || 520));
+        const names = ['항목 1', '항목 2', '항목 3', '김민지'];
+        baseControls = Array.from({ length: count }, (_, i) => ({ name: names[i % names.length], controlType: 'button', isPassword: false, _i: i }));
+      } else {
+        baseControls = [
+          { name: '7', controlType: 'button', isPassword: false },
+          { name: '더하기', controlType: 'button', isPassword: false },
+          { name: '일치', controlType: 'button', isPassword: false },
+          ...(uiaMode === 'password' || uiaMode === 'pii' || uiaMode === 'password-nobounds' ? [{ name: 'secret123', controlType: 'edit', isPassword: true }] : []),
+          ...(uiaMode === 'pii' ? [
+            { name: 'fixture@example.org', controlType: 'button', isPassword: false },
+            { name: '김민지', controlType: 'text', isPassword: false },
+          ] : []),
+        ];
+      }
       const controls = (uiaMode === 'notfound' || windowChanged)
         ? []
-        : baseControls.map((c, i) => includeBounds ? { ...c, x: 100 + i * 60, y: 200 + i * 40, width: 50, height: 30 } : c);
+        : baseControls.map((c, i) => {
+          if (!includeBounds) return c;
+          if (uiaMode === 'password-nobounds' && c.isPassword) return c;
+          if (uiaMode === 'overflow') {
+            const idx = c._i ?? i;
+            return { ...c, x: 100 + (idx % 16) * 60, y: 200 + Math.floor(idx / 16) * 40, width: 50, height: 30 };
+          }
+          return { ...c, x: 100 + i * 60, y: 200 + i * 40, width: 50, height: 30 };
+        });
       const maxControls = Number.isInteger(req.maxControls) ? req.maxControls : controls.length;
       const capped = controls.slice(0, Math.max(1, maxControls));
+      const fg = windowChanged ? { windowId: '999999', title: 'Other' } : currentWindow();
       return send({
-        ok: true, windowId: windowChanged ? '999999' : '123456', windowTitle: 'Notepad', windowMatched: !windowChanged,
+        ok: true, windowId: fg.windowId, windowTitle: fg.title, windowMatched: !windowChanged,
         ...(includeBounds ? { includeBounds: true } : {}),
-        controls: capped, count: capped.length, total: controls.length, truncated: capped.length < controls.length,
+        controls: capped.map(({ _i, ...rest }) => rest), count: capped.length, total: controls.length, truncated: capped.length < controls.length,
         visited: 12, scanMs: 0.8, session, ms: 1.7,
       });
+    }
+    case 'list_windows': {
+      if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
+      const sorted = [...windows].sort((a, b) => Number(b.windowId === foregroundId) - Number(a.windowId === foregroundId));
+      return send({
+        ok: true,
+        windows: sorted.map((w) => ({ windowId: w.windowId, title: w.title, rect: w.rect, isForeground: w.windowId === foregroundId, minimized: w.minimized })),
+        count: sorted.length, foregroundWindowId: foregroundId, session, ms: 1.1,
+      });
+    }
+    case 'focus_window': {
+      if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
+      const target = windows.find((w) => w.windowId === String(req.windowId));
+      if (!target) {
+        return send({ ok: true, windowId: String(req.windowId), windowTitle: '', focused: false, foregroundWindowId: foregroundId, minimized: false, reason: 'window_not_found', session, ms: 0.7 });
+      }
+      foregroundId = target.windowId;
+      return send({ ok: true, windowId: target.windowId, windowTitle: target.title, focused: true, foregroundWindowId: foregroundId, minimized: false, reason: null, session, ms: 0.9 });
+    }
+    case 'close_window': {
+      if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
+      const index = windows.findIndex((w) => w.windowId === String(req.windowId));
+      if (index < 0) {
+        return send({ ok: true, windowId: String(req.windowId), windowTitle: '', posted: false, reason: 'window_not_found', session, ms: 0.5 });
+      }
+      const [removed] = windows.splice(index, 1);
+      if (foregroundId === removed.windowId) foregroundId = windows[0]?.windowId ?? '0';
+      return send({ ok: true, windowId: removed.windowId, windowTitle: removed.title, posted: true, reason: null, session, ms: 0.8 });
     }
     default:
       return send({ ok: false, error: { code: 'INVALID_REQUEST', message: `unknown command ${String(req.cmd)}` } });

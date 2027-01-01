@@ -26,7 +26,8 @@ use protocol::{error_header, read_frame, write_response, HelperError, PROTOCOL_V
 use serde_json::{json, Map, Value};
 use std::io::{self, BufReader, BufWriter};
 use std::panic::AssertUnwindSafe;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct HelperState {
     capture: capture::Capture,
@@ -65,6 +66,94 @@ fn env_flag_default_on(name: &str) -> bool {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Lightweight control-session lease (P0-2)
+//
+// gui_act / gui_observe refresh a 45 s idle lease while a control session is armed so the
+// visible `AI 제어 중` bar, AI cursor and Esc×2 / mouse-move guard stay on between calls.
+// [중단] / Esc×2 / mouse-move, an explicit disarm or an idle expiry end the session and hide
+// the overlay. A paused bar stays up for [재개] / [중단] without expiring.
+// ---------------------------------------------------------------------------
+const DEFAULT_SESSION_LEASE_MS: u64 = 45_000;
+const MIN_SESSION_LEASE_MS: u64 = 1_000;
+const MAX_SESSION_LEASE_MS: u64 = 300_000;
+static SESSION_LEASE_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+static SESSION_LEASE_MS: AtomicU64 = AtomicU64::new(DEFAULT_SESSION_LEASE_MS);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn lease_active() -> bool {
+    SESSION_LEASE_DEADLINE_MS.load(Ordering::SeqCst) != 0
+}
+
+fn lease_set(ms: u64) {
+    let ms = ms.clamp(MIN_SESSION_LEASE_MS, MAX_SESSION_LEASE_MS);
+    SESSION_LEASE_MS.store(ms, Ordering::SeqCst);
+    SESSION_LEASE_DEADLINE_MS.store(now_epoch_ms().saturating_add(ms), Ordering::SeqCst);
+}
+
+fn lease_clear() {
+    SESSION_LEASE_DEADLINE_MS.store(0, Ordering::SeqCst);
+}
+
+fn lease_remaining_ms() -> u64 {
+    let deadline = SESSION_LEASE_DEADLINE_MS.load(Ordering::SeqCst);
+    if deadline == 0 {
+        return 0;
+    }
+    deadline.saturating_sub(now_epoch_ms())
+}
+
+/// Extend a held lease (only while the guard is actually armed).
+fn lease_refresh_if_active() {
+    if lease_active() && interrupt::is_armed() {
+        let ms = SESSION_LEASE_MS.load(Ordering::SeqCst);
+        SESSION_LEASE_DEADLINE_MS.store(now_epoch_ms().saturating_add(ms.clamp(MIN_SESSION_LEASE_MS, MAX_SESSION_LEASE_MS)), Ordering::SeqCst);
+    } else if lease_active() && !interrupt::is_armed() {
+        lease_clear();
+    }
+}
+
+/// Expire the lease when due: disarm and hide the overlay (unless the local user paused).
+fn lease_expire_if_due() {
+    if !lease_active() || lease_remaining_ms() > 0 {
+        return;
+    }
+    if interrupt::is_paused() {
+        lease_refresh_if_active();
+        return;
+    }
+    lease_clear();
+    let _ = interrupt::disarm();
+    overlay::hide();
+}
+
+fn lease_json() -> Value {
+    json!({ "active": lease_active(), "remainingMs": lease_remaining_ms() })
+}
+
+fn start_lease_watchdog() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_millis(250));
+        if !lease_active() {
+            continue;
+        }
+        if lease_remaining_ms() > 0 {
+            continue;
+        }
+        if interrupt::is_paused() {
+            lease_refresh_if_active();
+            continue;
+        }
+        lease_clear();
+        let _ = interrupt::disarm();
+        overlay::hide();
+    });
+}
+
 fn options_json(state: &HelperState) -> Value {
     json!({
         "showCursor": state.show_cursor,
@@ -78,6 +167,7 @@ fn guard_value(status: interrupt::GuardStatus) -> Value {
     let mut value = status.to_json();
     if let Some(obj) = value.as_object_mut() {
         obj.insert("overlay".into(), overlay::status_json());
+        obj.insert("lease".into(), lease_json());
     }
     value
 }
@@ -94,6 +184,7 @@ fn paused_response(session: &session::SessionInfo) -> (Value, Option<Vec<u8>>) {
         "interrupted": false,
         "outcomes": [],
         "overlay": overlay::status_json(),
+        "lease": lease_json(),
         "session": session.to_json(),
     });
     error_response(
@@ -138,6 +229,7 @@ fn serve() {
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
     let mut state = HelperState::default();
+    start_lease_watchdog();
     loop {
         let frame = match read_frame(&mut reader) {
             Ok(Some(frame)) => frame,
@@ -160,6 +252,7 @@ fn serve() {
         }
     }
     // Helper exit: never leave the AI cursor or control bar on the desktop.
+    lease_clear();
     overlay::shutdown();
 }
 
@@ -177,6 +270,7 @@ fn session_guard() -> Result<session::SessionInfo, (Value, Option<Vec<u8>>)> {
 
 fn handle_request(request: &Value, state: &mut HelperState) -> (Value, Option<Vec<u8>>) {
     let started = Instant::now();
+    lease_expire_if_due();
     let cmd = request.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
     match cmd {
         "status" => {
@@ -193,6 +287,7 @@ fn handle_request(request: &Value, state: &mut HelperState) -> (Value, Option<Ve
                     "options": options_json(state),
                     "interrupt": guard_value(interrupt::status()),
                     "overlay": overlay::status_json(),
+                    "lease": lease_json(),
                     "ms": ms(started),
                 }),
                 None,
@@ -224,12 +319,20 @@ fn handle_request(request: &Value, state: &mut HelperState) -> (Value, Option<Ve
         }
         "interrupt_arm" => {
             let status = interrupt::arm_explicit();
+            if status.armed {
+                if let Some(ms) = request.get("leaseMs").and_then(|v| v.as_u64()) {
+                    lease_set(ms);
+                }
+            } else {
+                lease_clear();
+            }
             if state.show_cursor && status.armed {
                 overlay_show_at_cursor();
             }
             (with_ok(guard_value(status), started), None)
         }
         "interrupt_disarm" => {
+            lease_clear();
             let status = interrupt::disarm();
             overlay::hide();
             (with_ok(guard_value(status), started), None)
@@ -241,13 +344,91 @@ fn handle_request(request: &Value, state: &mut HelperState) -> (Value, Option<Ve
         "find_color" => handle_find_color(request, state, started),
         "uia_find" => handle_uia_find(request, state, started),
         "uia_list" => handle_uia_list(request, state, started),
+        "list_windows" => {
+            let info = match session_guard() {
+                Ok(info) => info,
+                Err(resp) => return resp,
+            };
+            let windows = uia::list_windows();
+            let items: Vec<Value> = windows
+                .iter()
+                .map(|w| {
+                    json!({
+                        "windowId": w.window_id,
+                        "title": w.title,
+                        "rect": w.rect.to_json(),
+                        "isForeground": w.is_foreground,
+                        "minimized": w.minimized,
+                    })
+                })
+                .collect();
+            let foreground = windows.iter().find(|w| w.is_foreground).map(|w| w.window_id.clone()).unwrap_or_else(|| "0".into());
+            (
+                json!({
+                    "ok": true,
+                    "windows": items,
+                    "count": windows.len(),
+                    "foregroundWindowId": foreground,
+                    "session": info.to_json(),
+                    "ms": ms(started),
+                }),
+                None,
+            )
+        }
+        "focus_window" => {
+            let info = match session_guard() {
+                Ok(info) => info,
+                Err(resp) => return resp,
+            };
+            let Some(window_id) = request.get("windowId").and_then(|v| v.as_str()) else {
+                return error_response(HelperError::new("INVALID_ARGUMENT", "focus_window requires a 'windowId' string"), json!({ "session": info.to_json() }));
+            };
+            let result = uia::focus_window(window_id);
+            (
+                json!({
+                    "ok": true,
+                    "windowId": result.window_id,
+                    "windowTitle": result.title,
+                    "focused": result.focused,
+                    "foregroundWindowId": result.foreground_window_id,
+                    "minimized": result.minimized,
+                    "reason": result.reason,
+                    "session": info.to_json(),
+                    "ms": ms(started),
+                }),
+                None,
+            )
+        }
+        "close_window" => {
+            let info = match session_guard() {
+                Ok(info) => info,
+                Err(resp) => return resp,
+            };
+            let Some(window_id) = request.get("windowId").and_then(|v| v.as_str()) else {
+                return error_response(HelperError::new("INVALID_ARGUMENT", "close_window requires a 'windowId' string"), json!({ "session": info.to_json() }));
+            };
+            let result = uia::close_window(window_id);
+            (
+                json!({
+                    "ok": true,
+                    "windowId": result.window_id,
+                    "windowTitle": result.title,
+                    "posted": result.posted,
+                    "reason": result.reason,
+                    "session": info.to_json(),
+                    "ms": ms(started),
+                }),
+                None,
+            )
+        }
         "release_all" => {
-            // Releasing inputs ends a visual session; while paused the bar stays up for [재개]/[중단].
-            if !interrupt::is_paused() {
+            // Releasing inputs ends a one-shot visual session; a held session lease (or paused
+            // bar) keeps the overlay up so the owner can still see and stop the control session.
+            if !interrupt::is_paused() && !interrupt::is_armed() && !lease_active() {
                 overlay::hide();
             }
             match input::release_all() {
-                Ok(released) => (json!({ "ok": true, "released": released, "ms": ms(started) }), None),
+                Ok(released) => (json!({ "ok": true, "released": released, "overlay": overlay::status_json(), "ms": ms(started) }), None),
                 Err(err) => error_response(err, json!({})),
             }
         }
@@ -264,6 +445,7 @@ fn handle_probe(state: &mut HelperState, started: Instant) -> (Value, Option<Vec
         Ok(info) => info,
         Err(resp) => return resp,
     };
+    lease_refresh_if_active();
     let fg = state.uia.probe();
     let (w, h, scale, cursor) = uia::screen_info();
     let changed = state.capture.pending_change();
@@ -286,6 +468,7 @@ fn handle_capture(request: &Value, state: &mut HelperState, started: Instant) ->
         Ok(info) => info,
         Err(resp) => return resp,
     };
+    lease_refresh_if_active();
     let format = request.get("format").and_then(|v| v.as_str()).unwrap_or("jpeg");
     let quality = request.get("quality").and_then(|v| v.as_u64()).unwrap_or(75).clamp(1, 100) as u8;
     let include_image = request.get("includeImage").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -434,6 +617,7 @@ fn handle_uia_find(request: &Value, state: &mut HelperState, started: Instant) -
         Ok(info) => info,
         Err(resp) => return resp,
     };
+    lease_refresh_if_active();
     let query = match reflex::UiaQuery::from_json(request) {
         Ok(query) => query,
         Err(err) => return error_response(err, json!({ "session": info.to_json() })),
@@ -485,6 +669,7 @@ fn handle_uia_list(request: &Value, state: &mut HelperState, started: Instant) -
         Ok(info) => info,
         Err(resp) => return resp,
     };
+    lease_refresh_if_active();
     let query = match reflex::UiaListQuery::from_json(request) {
         Ok(query) => query,
         Err(err) => return error_response(err, json!({ "session": info.to_json() })),
@@ -558,27 +743,48 @@ fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec
     let click_ripple = request.get("clickRipple").and_then(|v| v.as_bool()).unwrap_or(state.click_ripple);
     let options = input::ExecuteOptions { show_cursor, glide_ms, click_ripple };
 
+    let keep_armed = request.get("keepArmed").and_then(|v| v.as_bool());
+    let lease_ms = request.get("leaseMs").and_then(|v| v.as_u64());
+    let force_release = keep_armed == Some(false);
+
     // Paused from the floating bar: do not touch the desktop until the local user presses [재개].
     if interrupt::is_paused() {
+        lease_refresh_if_active();
         return paused_response(&info);
     }
 
     // Local user emergency interrupt (Esc x2 within 1s / physical mouse move): the hooks are armed
-    // just for this batch unless a session-wide guard is already held (gui_run).
+    // just for this batch unless a session-wide guard is already held (gui_run) or the caller
+    // asked to keep the control session armed across calls (gui_act session lease).
     let already_armed = interrupt::is_armed();
-    if !already_armed {
+    if keep_armed == Some(true) {
+        if !already_armed {
+            interrupt::arm_explicit();
+        }
+        if interrupt::is_armed() && !interrupt::is_triggered() && !interrupt::is_paused() {
+            lease_set(lease_ms.unwrap_or(DEFAULT_SESSION_LEASE_MS));
+        } else if interrupt::is_triggered() {
+            lease_clear();
+        }
+    } else if !already_armed {
         interrupt::arm_auto();
+        if keep_armed.is_none() && lease_active() {
+            lease_refresh_if_active();
+        }
+    } else if keep_armed.is_none() {
+        lease_refresh_if_active();
     }
-    if show_cursor && !overlay::is_active() {
+    if show_cursor && !overlay::is_active() && interrupt::is_armed() {
         overlay_show_at_cursor();
     }
     let outcomes = input::execute_actions_with(&actions, (w, h), &options);
     let triggered = interrupt::is_triggered();
     let reason = interrupt::reason();
     let paused = interrupt::is_paused();
-    // A one-shot (auto-armed) batch that ended normally or was interrupted cleans up; a paused
-    // one-shot batch keeps its paused bar until [재개] / [중단].
-    if !already_armed && !(paused && !triggered) {
+    let session_held = lease_active() && !triggered && !force_release;
+    // A one-shot (auto-armed) batch cleans up after itself; a held session lease keeps the bar,
+    // cursor and Esc×2 guard armed between gui_act / gui_observe calls; a paused bar stays up.
+    if !triggered && !paused && !already_armed && !session_held {
         interrupt::disarm();
         overlay::hide();
     }
@@ -596,9 +802,11 @@ fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec
         })
         .collect();
     if triggered {
-        // The local user took over: release everything held, hide the overlay and stop the batch
-        // without retrying.
+        // The local user took over: release everything held, end the control session and stop the
+        // batch without retrying.
         let _ = input::release_all();
+        lease_clear();
+        let _ = interrupt::disarm();
         overlay::hide();
         let message = format!(
             "The local user interrupted GUI control ({}); the batch was aborted and held inputs were released.",
@@ -612,14 +820,15 @@ fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec
                 "outcomes": json_outcomes,
                 "totalMs": ms(started),
                 "overlay": overlay::status_json(),
+                "lease": lease_json(),
                 "session": info.to_json(),
             }),
         );
     }
     if paused {
-        // Soft pause: a session-wide guard (gui_run) keeps the paused bar for [재개] / [중단];
-        // an auto-armed one-shot batch cleans itself up.
-        if !already_armed {
+        // Soft pause: a held session lease or session-wide guard keeps the paused bar for
+        // [재개] / [중단]; an auto-armed one-shot batch cleans itself up.
+        if !already_armed && !session_held {
             interrupt::disarm();
             overlay::hide();
         }
@@ -634,9 +843,17 @@ fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec
                 "outcomes": json_outcomes,
                 "totalMs": ms(started),
                 "overlay": overlay::status_json(),
+                "lease": lease_json(),
                 "session": info.to_json(),
             }),
         );
+    }
+    if force_release {
+        lease_clear();
+        let _ = interrupt::disarm();
+        overlay::hide();
+    } else if session_held {
+        lease_refresh_if_active();
     }
     (
         json!({
@@ -645,6 +862,7 @@ fn handle_action(request: &Value, state: &mut HelperState) -> (Value, Option<Vec
             "interrupted": false,
             "totalMs": ms(started),
             "overlay": overlay::status_json(),
+            "lease": lease_json(),
             "session": info.to_json(),
         }),
         None,
@@ -737,4 +955,27 @@ fn run_bench(iterations: usize) -> Value {
         "jpegBytes": stats(&mut jpeg_bytes),
         "actionMoveMs": stats(&mut action_ms),
     })
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    #[test]
+    fn session_lease_set_clamps_refreshes_and_clears() {
+        lease_clear();
+        assert!(!lease_active());
+        assert_eq!(lease_remaining_ms(), 0);
+        lease_set(45_000);
+        assert!(lease_active());
+        let remaining = lease_remaining_ms();
+        assert!(remaining <= 45_000 && remaining > 40_000, "remaining={remaining}");
+        lease_set(10);
+        assert!(lease_remaining_ms() <= MIN_SESSION_LEASE_MS);
+        lease_set(10_000_000);
+        assert!(lease_remaining_ms() <= MAX_SESSION_LEASE_MS);
+        lease_clear();
+        assert!(!lease_active());
+        assert_eq!(lease_remaining_ms(), 0);
+    }
 }

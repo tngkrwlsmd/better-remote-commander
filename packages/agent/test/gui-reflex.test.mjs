@@ -1085,16 +1085,16 @@ test('every observation carries a bounded, secret-safe UIA control summary for t
   });
   const result = await runGuiLoop({ goal: 'x', maxSteps: 2, timeoutMs: 10_000, planner, backend });
   assert.equal(result.status, 'done');
-  assert.deepEqual(backendCalls.uiaList[0], { windowId: 'win-1' });
+  assert.deepEqual(backendCalls.uiaList[0], { windowId: 'win-1', includeBounds: true, maxControls: 80 });
   const summary = seenInputs[0].observation.uiaControls;
   assert.equal(summary.windowTitle, 'Notepad');
   assert.equal(summary.windowMatched, true);
-  assert.equal(summary.controls.length, 64, 'client-side count cap');
+  assert.equal(summary.controls.length, 80, 'client-side count cap');
   assert.deepEqual(summary.controls[0], { name: '[password]', controlType: 'edit', isPassword: true });
   assert.ok(!JSON.stringify(summary).includes('secret123'), 'password names/values are never exposed');
   assert.ok(summary.controls.every((control) => control.name.length <= 80));
   assert.ok(!('value' in summary.controls[0]), 'control values are never present');
-  assert.equal(result.observation.uiaControls.controls.length, 64);
+  assert.equal(result.observation.uiaControls.controls.length, 80);
 });
 
 test('CLICK_UIA batching: 4 UIA taps in ONE VLM turn execute in order with 0 extra VLM calls', async () => {

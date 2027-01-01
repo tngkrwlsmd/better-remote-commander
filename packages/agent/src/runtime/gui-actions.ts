@@ -22,6 +22,21 @@ export const GuiActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('type'), text: z.string().min(1).max(GUI_LIMITS.maxTextLength), sensitive: Sensitive }).strict(),
   z.object({ type: z.literal('key'), keys: z.string().min(1).max(120).regex(/^[\x21-\x7E]+$/, 'Use printable key names joined by + (e.g. ctrl+c).'), sensitive: Sensitive }).strict(),
   z.object({ type: z.literal('wait'), ms: z.number().int().min(0).max(30_000), sensitive: Sensitive }).strict(),
+  // Safe multi-app window/control primitives (P0-3): explicit alternatives to blocked system
+  // shortcuts (Win+E / Alt+Tab / Alt+F4 stay rejected) and foreground-only observation.
+  z.object({ type: z.literal('list_windows'), sensitive: Sensitive }).strict(),
+  z.object({ type: z.literal('focus_window'), windowId: z.string().regex(/^\d{1,20}$/, 'Use a decimal windowId from list_windows.'), sensitive: Sensitive }).strict(),
+  z.object({ type: z.literal('close_window'), windowId: z.string().regex(/^\d{1,20}$/, 'Use a decimal windowId from list_windows.'), sensitive: Sensitive }).strict(),
+  z.object({
+    type: z.literal('click_control'),
+    name: z.string().min(1).max(256),
+    controlType: z.string().min(1).max(40).optional(),
+    exact: z.boolean().default(false),
+    windowId: z.string().regex(/^\d{1,20}$/).optional(),
+    button: z.enum(['left', 'right', 'middle']).default('left'),
+    sensitive: Sensitive,
+  }).strict(),
+  z.object({ type: z.literal('disarm'), sensitive: Sensitive }).strict(),
 ]);
 
 export type GuiAction = z.infer<typeof GuiActionSchema>;

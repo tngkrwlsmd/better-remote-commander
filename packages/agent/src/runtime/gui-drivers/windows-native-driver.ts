@@ -22,9 +22,9 @@ import { setObservationPrivacy } from '../../transport/gui-redaction.js';
 import type { GuiAction } from '../gui-actions.js';
 import { fitFrameToBudget, frameBudgetBytes, type FrameOutput } from './gui-image.js';
 import type {
-  GuiActionOutcome, GuiBackend, GuiCapabilities, GuiColorMatch, GuiColorQuery, GuiColorResult, GuiFrameImage, GuiInterruptState,
-  GuiObservation, GuiObservationMode, GuiObserveRequest, GuiOverlayState, GuiProbeResult, GuiRect, GuiUiaControl, GuiUiaListQuery,
-  GuiUiaListResult, GuiUiaMatch, GuiUiaQuery, GuiUiaResult,
+  GuiActionOutcome, GuiBackend, GuiCapabilities, GuiColorMatch, GuiColorQuery, GuiColorResult, GuiExecuteOptions, GuiFrameImage,
+  GuiInterruptState, GuiObservation, GuiObservationMode, GuiObserveRequest, GuiOverlayState, GuiProbeResult, GuiRect, GuiUiaControl,
+  GuiUiaListQuery, GuiUiaListResult, GuiUiaMatch, GuiUiaQuery, GuiUiaResult, GuiWindowCloseResult, GuiWindowFocusResult, GuiWindowInfo,
 } from './types.js';
 
 export const WINDOWS_NATIVE_DRIVER_ID = 'windows-native';
@@ -45,13 +45,42 @@ const DEFAULT_TIMEOUTS: Record<string, number> = {
   find_color: 4000,
   uia_find: 4000,
   uia_list: 4000,
+  list_windows: 4000,
+  focus_window: 5000,
+  close_window: 4000,
 };
 
-/** Hard client-side bounds for the foreground UIA control summary (mirrors the helper caps). */
+/**
+ * Hard client-side bounds for the foreground UIA scan (mirrors the helper caps). The redaction
+ * scan covers a full real browser page (GitHub release pages had 65-71 controls), so the
+ * ceiling is high enough that ordinary pages are fully verified; a page above it still gets
+ * every scanned control boxed and returns frame metadata with a clear `uia_truncated` note
+ * instead of turning into PRIVACY_BLOCKED.
+ */
 export const GUI_UIA_LIST_LIMITS = {
-  maxControls: 64,
+  maxControls: 512,
   maxNameChars: 80,
 } as const;
+
+/** Maximum foreground controls included in the compact `uiaControls` observation summary. */
+export const GUI_UIA_SUMMARY_MAX = 80;
+
+/** How long the privacy scan UIA list is reused for the observation summary (one helper call). */
+const UIA_SCAN_CACHE_MS = 1500;
+
+interface PrivacyScanResult {
+  rects: GuiRect[];
+  /** True only when every control was classified and the full foreground tree was scanned. */
+  complete: boolean;
+  /** Privacy worker unavailable, password bounds missing or the UIA scan itself failed. */
+  hardFailure: boolean;
+  /** The UIA scan hit the control cap (some controls were not seen). */
+  truncated: boolean;
+  total?: number;
+  scanned: number;
+  reasons: string[];
+  list?: GuiUiaListResult;
+}
 
 export interface HelperResponse {
   header: Record<string, unknown>;
@@ -134,6 +163,7 @@ export class WindowsNativeDriver implements GuiBackend {
   private readonly showCursor: boolean;
   private readonly glideMs?: number;
   private lastScreen?: { width: number; height: number };
+  private lastUiaScan?: { at: number; windowId?: string; result: GuiUiaListResult };
 
   private child?: ChildProcessWithoutNullStreams;
   private pending?: { resolve: (value: HelperResponse) => void; reject: (error: Error) => void; timer: NodeJS.Timeout; command: string };
@@ -417,31 +447,60 @@ export class WindowsNativeDriver implements GuiBackend {
    * Privacy Mode (ARC-style box redaction): scan foreground UIA controls with bounds, ask the
    * local PII guard which labels (and every IsPassword control) are sensitive, and return the
    * screen rectangles the helper must paint solid opaque black before encoding.
-   * `complete` is false when any control could not be classified or the scan was truncated — the
-   * caller then fails closed instead of attesting an unredacted frame.
+   *
+   * The scan ceiling is 512 controls so ordinary web pages are verified completely. Above the
+   * cap the scan is `truncated` (not a hard failure): every scanned control is still classified
+   * and boxed, the screenshot is withheld, and metadata is returned with an `uia_truncated`
+   * note. `hardFailure` stays reserved for a privacy worker that cannot classify labels or
+   * password bounds that cannot be applied (those still fail closed as PRIVACY_BLOCKED).
    */
-  private async collectPrivacyRedaction(guard: CallPrivacyGuard): Promise<{ rects: GuiRect[]; complete: boolean }> {
+  private async collectPrivacyRedaction(guard: CallPrivacyGuard): Promise<PrivacyScanResult> {
+    const maxControls = GUI_UIA_LIST_LIMITS.maxControls;
     try {
-      const list = await this.uiaList({ includeBounds: true, maxControls: GUI_UIA_LIST_LIMITS.maxControls });
+      const list = await this.uiaList({ includeBounds: true, maxControls });
+      this.lastUiaScan = { at: this.now(), ...(list.windowId !== undefined ? { windowId: list.windowId } : {}), result: list };
+      if (list.windowMatched === false) {
+        return { rects: [], complete: false, hardFailure: true, truncated: false, scanned: 0, reasons: ['window_mismatch'], list };
+      }
+      const truncated = list.truncated === true;
+      const total = typeof list.total === 'number' ? list.total : undefined;
+      const controls = list.controls ?? [];
+      const reasons: string[] = [];
+      if (truncated) reasons.push(`uia_truncated: ${total ?? controls.length}>${maxControls}`);
       const rects: GuiRect[] = [];
-      let complete = list.windowMatched !== false && list.truncated !== true;
-      for (const control of list.controls ?? []) {
+      let hardFailure = false;
+      const memo = new Map<string, boolean | null>();
+      const fail = (reason: string) => {
+        hardFailure = true;
+        if (!reasons.includes(reason)) reasons.push(reason);
+      };
+      for (const control of controls) {
         const bounds = control.bounds;
         if (control.isPassword) {
           if (bounds) rects.push(bounds);
-          else complete = false;
+          else fail('password_bounds_unavailable');
           continue;
         }
-        const sensitive = await guard.analyzeControl(control.name, control.controlType);
-        if (sensitive === null) { complete = false; continue; }
+        const key = `${control.controlType}\u0000${control.name}`;
+        let sensitive = memo.get(key);
+        if (sensitive === undefined) {
+          sensitive = await guard.analyzeControl(control.name, control.controlType);
+          memo.set(key, sensitive);
+        }
+        if (sensitive === null) { fail('privacy_worker_unavailable'); continue; }
         if (sensitive) {
           if (bounds) rects.push(bounds);
-          else complete = false;
+          else fail('control_bounds_unavailable');
         }
       }
-      return { rects, complete };
-    } catch {
-      return { rects: [], complete: false };
+      const complete = !truncated && !hardFailure;
+      return {
+        rects, complete, hardFailure, truncated,
+        ...(total !== undefined ? { total } : {}),
+        scanned: controls.length, reasons, list,
+      };
+    } catch (error) {
+      return { rects: [], complete: false, hardFailure: true, truncated: false, scanned: 0, reasons: [`uia_scan_failed: ${messageOf(error).slice(0, 120)}`] };
     }
   }
 
@@ -539,12 +598,33 @@ export class WindowsNativeDriver implements GuiBackend {
       const redaction = header.redaction && typeof header.redaction === 'object' ? header.redaction as Record<string, unknown> : undefined;
       const applied = header.redacted === true && redaction?.applied === true
         && this.redactionRectsApplied(privacy.rects, redaction.rects, width, height);
-      if (privacy.complete && applied) {
+      const passwordScanOk = redaction?.passwordScan === undefined || redaction.passwordScan === true;
+      if (privacy.complete && applied && passwordScanOk) {
         // The image (if any) was encoded from a framebuffer with every sensitive box painted black
         // BEFORE hashing/JPEG encoding; the transport may now let this with a trusted attestation.
         setObservationPrivacy(observation, { trustedGui: true, imageRedacted: true });
+      } else if (privacy.truncated && !privacy.hardFailure) {
+        // Over the scan cap: all collected boxes were applied, but the image is withheld because
+        // controls beyond the cap could not be classified. Frame metadata and the verified text
+        // result still return cleanly (trusted text without an image, no PRIVACY_BLOCKED).
+        const reason = privacy.reasons.find((r) => r.startsWith('uia_truncated'))
+          ?? `uia_truncated: ${privacy.total ?? '?'}>${GUI_UIA_LIST_LIMITS.maxControls}`;
+        if (observation.image) {
+          delete observation.image;
+          observation.imageMeta = {
+            width, height, encodedBytes: response.payload?.length ?? 0,
+            mimeType: typeof header.mimeType === 'string' && header.mimeType ? header.mimeType : 'image/jpeg',
+            omitted: 'privacy_unverified', delivery: 'full',
+          };
+        }
+        notes.push(`Privacy Mode: ${reason}; all ${privacy.scanned} scanned controls were classified and ${privacy.rects.length} redaction box(es) applied, but the screenshot is withheld because the full control set could not be verified.`);
+        setObservationPrivacy(observation, { trustedGui: true, imageRedacted: false });
       } else {
-        notes.push('Privacy Mode redaction could not be fully verified for this capture; the image is withheld by privacy protection.');
+        const reasonList = [...privacy.reasons];
+        if (!applied) reasonList.push('redaction_not_applied');
+        if (!passwordScanOk && !reasonList.includes('password_bounds_unavailable')) reasonList.push('password_bounds_unavailable');
+        const detail = reasonList.length ? ` (${reasonList.join('; ')})` : '';
+        notes.push(`Privacy Mode redaction could not be fully verified${detail}; the image is withheld by privacy protection.`);
       }
     }
     this.lastScreen = { width, height };
@@ -552,7 +632,7 @@ export class WindowsNativeDriver implements GuiBackend {
     return observation;
   }
 
-  async execute(actions: GuiAction[]): Promise<GuiActionOutcome[]> {
+  async execute(actions: GuiAction[], options: GuiExecuteOptions = {}): Promise<GuiActionOutcome[]> {
     const outcomes: GuiActionOutcome[] = [];
     let index = 0;
     while (index < actions.length) {
@@ -576,6 +656,8 @@ export class WindowsNativeDriver implements GuiBackend {
           actions: batch.map((item) => item.action),
           showCursor: this.showCursor,
           ...(this.glideMs !== undefined ? { glideMs: this.glideMs } : {}),
+          ...(options.keepArmed !== undefined ? { keepArmed: options.keepArmed } : {}),
+          ...(options.leaseMs !== undefined ? { leaseMs: options.leaseMs } : {}),
         };
         response = await this.request(actionRequest);
       } catch (error) {
@@ -706,18 +788,37 @@ export class WindowsNativeDriver implements GuiBackend {
    */
   async uiaList(request: GuiUiaListQuery = {}): Promise<GuiUiaListResult> {
     const includeBounds = request.includeBounds === true;
+    const requestedMax = request.maxControls !== undefined
+      ? Math.max(1, Math.min(GUI_UIA_LIST_LIMITS.maxControls, Math.trunc(request.maxControls)))
+      : undefined;
+    // Reuse the privacy redaction scan (same foreground window, one helper call) for the compact
+    // observation summary instead of walking the UIA tree twice per capture.
+    const cached = this.lastUiaScan;
+    if (cached && includeBounds && requestedMax !== undefined && requestedMax <= GUI_UIA_SUMMARY_MAX
+      && this.now() - cached.at <= UIA_SCAN_CACHE_MS
+      && (request.windowId === undefined || request.windowId === cached.windowId)) {
+      const controls = cached.result.controls.slice(0, requestedMax);
+      const total = typeof cached.result.total === 'number' ? cached.result.total : cached.result.controls.length;
+      return {
+        ...cached.result,
+        controls,
+        total,
+        truncated: cached.result.truncated === true || controls.length < total,
+      };
+    }
     const response = await this.request({
       cmd: 'uia_list',
       ...(request.windowId !== undefined ? { windowId: request.windowId } : {}),
-      ...(request.maxControls !== undefined ? { maxControls: Math.max(1, Math.min(GUI_UIA_LIST_LIMITS.maxControls, Math.trunc(request.maxControls))) } : {}),
+      ...(requestedMax !== undefined ? { maxControls: requestedMax } : {}),
       ...(includeBounds ? { includeBounds: true } : {}),
     });
     const header = response.header;
     if (header.ok !== true) throw errorFromHeader(header, 'GUI_UIA_LIST_FAILED');
     const rawControls = Array.isArray(header.controls) ? header.controls as Array<Record<string, unknown>> : [];
     const controls: GuiUiaControl[] = [];
+    const limit = requestedMax ?? GUI_UIA_LIST_LIMITS.maxControls;
     for (const raw of rawControls) {
-      if (controls.length >= GUI_UIA_LIST_LIMITS.maxControls) break;
+      if (controls.length >= limit) break;
       const isPassword = raw?.isPassword === true;
       const rawName = typeof raw?.name === 'string' ? raw.name : '';
       const name = isPassword ? '[password]' : rawName.replace(/\s+/g, ' ').trim().slice(0, GUI_UIA_LIST_LIMITS.maxNameChars);
@@ -737,7 +838,7 @@ export class WindowsNativeDriver implements GuiBackend {
       controls.push(entry);
     }
     const total = finiteNumber(header.total);
-    return {
+    const result: GuiUiaListResult = {
       controls,
       ...(header.windowId !== undefined && header.windowId !== null ? { windowId: String(header.windowId) } : {}),
       ...(typeof header.windowTitle === 'string' ? { windowTitle: header.windowTitle } : {}),
@@ -746,6 +847,10 @@ export class WindowsNativeDriver implements GuiBackend {
       ...(typeof header.truncated === 'boolean' ? { truncated: header.truncated } : {}),
       ...(finiteNumber(header.scanMs) !== undefined ? { scanMs: Number(header.scanMs) } : {}),
     };
+    if (includeBounds && requestedMax !== undefined && requestedMax > GUI_UIA_SUMMARY_MAX) {
+      this.lastUiaScan = { at: this.now(), ...(result.windowId !== undefined ? { windowId: result.windowId } : {}), result };
+    }
+    return result;
   }
 
   /**
@@ -753,14 +858,65 @@ export class WindowsNativeDriver implements GuiBackend {
    * physical mouse movement past the deadzone aborts the next/current batch with
    * GUI_USER_INTERRUPTED. The helper reports `armed:false, available:false` when hooks are unavailable.
    */
-  async armInterrupt(): Promise<{ armed: boolean; available: boolean; reason?: string }> {
-    const response = await this.request({ cmd: 'interrupt_arm' });
+  async armInterrupt(leaseMs?: number): Promise<{ armed: boolean; available: boolean; reason?: string }> {
+    const response = await this.request({ cmd: 'interrupt_arm', ...(leaseMs !== undefined ? { leaseMs } : {}) });
     const header = response.header;
     if (header.ok !== true) throw errorFromHeader(header, 'GUI_INTERRUPT_UNAVAILABLE');
     return {
       armed: header.armed === true,
       available: header.available === true,
       ...(typeof header.note === 'string' ? { reason: header.note } : {}),
+    };
+  }
+
+  /** Visible top-level desktop windows (`list_windows`), foreground first. */
+  async listWindows(): Promise<GuiWindowInfo[]> {
+    const response = await this.request({ cmd: 'list_windows' });
+    const header = response.header;
+    if (header.ok !== true) throw errorFromHeader(header, 'GUI_LIST_WINDOWS_FAILED');
+    const rawWindows = Array.isArray(header.windows) ? header.windows as Array<Record<string, unknown>> : [];
+    const windows: GuiWindowInfo[] = [];
+    for (const raw of rawWindows) {
+      if (raw?.windowId === undefined || raw.windowId === null) continue;
+      const rectRaw = raw.rect && typeof raw.rect === 'object' ? raw.rect as Record<string, unknown> : undefined;
+      const x = finiteNumber(rectRaw?.x) ?? 0; const y = finiteNumber(rectRaw?.y) ?? 0;
+      const width = finiteNumber(rectRaw?.width) ?? 0; const height = finiteNumber(rectRaw?.height) ?? 0;
+      windows.push({
+        windowId: String(raw.windowId),
+        title: typeof raw.title === 'string' ? raw.title : '',
+        rect: { x, y, width, height },
+        isForeground: raw.isForeground === true,
+        ...(raw.minimized === true ? { minimized: true } : {}),
+      });
+    }
+    return windows;
+  }
+
+  /** Foreground a visible top-level window without a blocked system shortcut. */
+  async focusWindow(windowId: string): Promise<GuiWindowFocusResult> {
+    const response = await this.request({ cmd: 'focus_window', windowId });
+    const header = response.header;
+    if (header.ok !== true) throw errorFromHeader(header, 'GUI_FOCUS_WINDOW_FAILED');
+    return {
+      windowId: typeof header.windowId === 'string' ? header.windowId : windowId,
+      focused: header.focused === true,
+      ...(typeof header.windowTitle === 'string' ? { title: header.windowTitle } : {}),
+      ...(header.foregroundWindowId !== undefined && header.foregroundWindowId !== null ? { foregroundWindowId: String(header.foregroundWindowId) } : {}),
+      ...(typeof header.minimized === 'boolean' ? { minimized: header.minimized } : {}),
+      ...(typeof header.reason === 'string' && header.reason ? { reason: header.reason } : {}),
+    };
+  }
+
+  /** Gracefully close a top-level window (WM_CLOSE, not an Alt+F4 bypass). */
+  async closeWindow(windowId: string): Promise<GuiWindowCloseResult> {
+    const response = await this.request({ cmd: 'close_window', windowId });
+    const header = response.header;
+    if (header.ok !== true) throw errorFromHeader(header, 'GUI_CLOSE_WINDOW_FAILED');
+    return {
+      windowId: typeof header.windowId === 'string' ? header.windowId : windowId,
+      posted: header.posted === true,
+      ...(typeof header.windowTitle === 'string' ? { title: header.windowTitle } : {}),
+      ...(typeof header.reason === 'string' && header.reason ? { reason: header.reason } : {}),
     };
   }
 
