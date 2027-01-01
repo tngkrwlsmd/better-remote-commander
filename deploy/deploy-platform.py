@@ -118,6 +118,17 @@ def arc_host_port_config(source):
         raise Refused('unexpected additional ARC port; manual review required')
     return source.replace(old, new, 1)
 
+def arc_private_admin_config(source):
+    """Add only the ARC loopback operator port to the known independent deployment."""
+    binding='    ports:\n    - 127.0.0.1:8789:3000\n'
+    port="      ARC_RELAY_PORT: '3000'\n"
+    if (source.count(binding)!=1 or source.count(port)!=1 or 'ARC_PRIVATE_ADMIN_PORT:' in source
+            or 'ARC_BRC_ADMIN_ORIGIN:' not in source or 'ARC_AUTH_DB:' not in source
+            or not re.match(r'^    [A-Za-z_][A-Za-z0-9_-]*:',source.split(binding,1)[1])):
+        raise Refused('unexpected ARC configuration for private admin migration')
+    return source.replace(binding,binding+'    - 127.0.0.1:8791:3001\n',1).replace(
+        port,port+"      ARC_PRIVATE_ADMIN_PORT: '3001'\n",1)
+
 def arc_host_port(state):
     """Validate the actual container's host binding (including restoration of legacy images)."""
     if state.get('HostConfig', {}).get('NetworkMode') == 'host':
@@ -193,6 +204,21 @@ def check_preflight(result, offline_review=''):
     if result['offlineDevices']:
         print(f"Offline devices: {result['offlineDevices']} (local work not observable; relay-only deployment permitted)",flush=True)
 
+def verify_arc_admin(state,public_port):
+    import http.client
+    bindings=state['NetworkSettings']['Ports'].get('3001/tcp')
+    if bindings != [{'HostIp':'127.0.0.1','HostPort':'8791'}]:
+        raise Refused('unexpected private ARC admin binding')
+    for port,expected in [(public_port,403),(8791,302)]:
+        conn=http.client.HTTPConnection('127.0.0.1',port,timeout=3)
+        try:
+            conn.request('GET','/arc/admin')
+            response=conn.getresponse()
+            if response.status!=expected or (port==8791 and not (response.getheader('Location') or '').startswith('/arc/auth/login?')):
+                raise Refused('ARC admin listener verification failed')
+        finally:
+            conn.close()
+
 def ready(service, expected, seconds=65):
     name, _, _, _, port, endpoint = SERVICES[service]
     until = time.monotonic()+seconds
@@ -210,6 +236,8 @@ def ready(service, expected, seconds=65):
                     except urllib.error.HTTPError as e:
                         return e.code
                 if status('/health') == 200 and status('/ready') == 200 and status(endpoint) == 401:
+                    if service=='arc' and 'ARC_PRIVATE_ADMIN_PORT=3001' in state.get('Config',{}).get('Env',[]):
+                        verify_arc_admin(state,port)
                     return
         except (Refused,OSError,ValueError,subprocess.SubprocessError):
             pass
@@ -364,7 +392,9 @@ def safe_stop(name, offline_review, expected=None):
     if stopped['Running'] or stopped['ExitCode']!=0 or stopped['OOMKilled']:
         raise Refused('container did not exit normally')
 
-def apply(service, revision, offline_review, arc_bridge=False, arc_port_8789=False):
+def apply(service, revision, offline_review, arc_bridge=False, arc_port_8789=False, arc_private_admin=False):
+    if arc_private_admin and (service!='arc' or arc_bridge or arc_port_8789):
+        raise Refused('ARC admin migration must be separate')
     if (arc_bridge or arc_port_8789) and service!='arc':
         raise Refused('network migration is ARC only')
     if arc_bridge and arc_port_8789:
@@ -381,10 +411,14 @@ def apply(service, revision, offline_review, arc_bridge=False, arc_port_8789=Fal
                 raise Refused('ARC does not use the expected legacy host port')
             arc_host_port_config(config)
             check_arc_port_free()
+        if arc_private_admin:
+            arc_private_admin_config(config)
+            with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
+                listener.bind(('127.0.0.1',8791))
         BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True)
         directory=Path(tempfile.mkdtemp(prefix=service+'-',dir=BACKUPS))
         original=path.read_bytes()
-        migrated=arc_bridge_config(config) if arc_bridge else arc_host_port_config(config) if arc_port_8789 else config
+        migrated=arc_bridge_config(config) if arc_bridge else arc_host_port_config(config) if arc_port_8789 else arc_private_admin_config(config) if arc_private_admin else config
         new_config=replace_image(migrated,tag)
         (directory/'compose.original').write_bytes(original)
         (directory/'images.json').write_text(json.dumps({'old':old['Image'],'new':new_id,'offlineReview':offline_review}))
@@ -463,6 +497,7 @@ def main():
     p.add_argument('revision')
     p.add_argument('--apply',action='store_true')
     p.add_argument('--project-root',type=Path,help='repository path when using a committed script copy')
+    p.add_argument('--arc-private-admin',action='store_true',help='add independent ARC admin listener on loopback 8791')
     p.add_argument('--arc-bridge',action='store_true',help='migrate the known ARC host network to loopback-published bridge with guarded rollback')
     p.add_argument('--arc-port-8789',action='store_true',help='move the known ARC loopback bridge from 8889 to 8789; requires coordinated ingress maintenance')
     p.add_argument('--offline-reviewed',default='',help='optional operator note about offline devices (audit only)')
@@ -475,12 +510,16 @@ def main():
             raise Refused('network migration is ARC only')
         if args.arc_bridge and args.arc_port_8789:
             raise Refused('migrate legacy host networking separately before moving the port')
+        if args.arc_private_admin and (args.service!='arc' or args.arc_bridge or args.arc_port_8789):
+            raise Refused('ARC admin migration must be separate')
         if args.apply:
-            apply(args.service,args.revision,args.offline_reviewed,args.arc_bridge,args.arc_port_8789)
+            apply(args.service,args.revision,args.offline_reviewed,args.arc_bridge,args.arc_port_8789,args.arc_private_admin)
             request_storage_maintenance()
         else:
             verify_release_inputs(args.service)
             tag,_,old,config,problems=assess(args.service,args.revision)
+            if args.arc_private_admin:
+                arc_private_admin_config(config)
             if args.arc_bridge:
                 if args.service!='arc':raise Refused('bridge migration is ARC only')
                 arc_bridge_config(config)

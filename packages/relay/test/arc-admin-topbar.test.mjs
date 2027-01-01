@@ -6,7 +6,7 @@ import {workspace} from '../dist/pages/workspace.js';
 
 const listen=s=>new Promise((resolve,reject)=>{s.once('error',reject);s.listen(0,'127.0.0.1',()=>resolve('http://127.0.0.1:'+s.address().port));});
 
-test('BRC topbar links the admin BRC button to the dashboard and ARC switch to the public ARC origin when isolated',async()=>{
+test('BRC topbar links the admin BRC button to the dashboard and ARC switch to the private ARC origin when isolated',async()=>{
  const previous=process.env.BRC_ARC_ISOLATED;process.env.BRC_ARC_ISOLATED='1';
  let relay;
  try{
@@ -20,10 +20,10 @@ test('BRC topbar links the admin BRC button to the dashboard and ARC switch to t
   assert.match(userHtml,/<a class="btn secondary" href="\/brc">BRC<\/a><a class="btn secondary" href="https:\/\/relay\.example\.test\/arc\/manage">ARC<\/a>/);
   assert.doesNotMatch(userHtml,/href="\/arc\/manage"/);
   const adminHtml=await (await fetch(priv+'/admin',{headers:{cookie}})).text();
-  assert.match(adminHtml,/<a class="btn secondary" href="\/admin">BRC<\/a><a class="btn secondary" href="https:\/\/relay\.example\.test\/arc\/admin">ARC<\/a>/);
+  assert.match(adminHtml,/<a class="btn secondary" href="\/admin">BRC<\/a><a class="btn secondary" href="https:\/\/relay\.example\.test:8443\/arc\/admin">ARC<\/a>/);
   assert.doesNotMatch(adminHtml,/href="\/admin\/arc"|href="\/admin\/brc">BRC</);
   const brcDeviceHtml=await (await fetch(priv+'/admin/brc',{headers:{cookie}})).text();
-  assert.match(brcDeviceHtml,/<a class="btn secondary" href="\/admin">BRC<\/a><a class="btn secondary" href="https:\/\/relay\.example\.test\/arc\/admin">ARC<\/a>/);
+  assert.match(brcDeviceHtml,/<a class="btn secondary" href="\/admin">BRC<\/a><a class="btn secondary" href="https:\/\/relay\.example\.test:8443\/arc\/admin">ARC<\/a>/);
   // Isolated BRC dashboard uses the same structure as the ARC dashboard.
   assert.match(adminHtml,/<div class="crumb">관리자 콘솔 \/ <strong>대시보드<\/strong><\/div>/);
   assert.match(adminHtml,/<h1>대시보드<\/h1>/);
