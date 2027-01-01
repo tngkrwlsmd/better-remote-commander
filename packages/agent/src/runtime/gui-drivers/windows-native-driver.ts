@@ -21,7 +21,8 @@ import type { GuiAction } from '../gui-actions.js';
 import { fitFrameToBudget, frameBudgetBytes, type FrameOutput } from './gui-image.js';
 import type {
   GuiActionOutcome, GuiBackend, GuiCapabilities, GuiColorMatch, GuiColorQuery, GuiColorResult, GuiFrameImage, GuiInterruptState,
-  GuiObservation, GuiObservationMode, GuiObserveRequest, GuiOverlayState, GuiProbeResult, GuiRect, GuiUiaMatch, GuiUiaQuery, GuiUiaResult,
+  GuiObservation, GuiObservationMode, GuiObserveRequest, GuiOverlayState, GuiProbeResult, GuiRect, GuiUiaControl, GuiUiaListQuery,
+  GuiUiaListResult, GuiUiaMatch, GuiUiaQuery, GuiUiaResult,
 } from './types.js';
 
 export const WINDOWS_NATIVE_DRIVER_ID = 'windows-native';
@@ -41,7 +42,14 @@ const DEFAULT_TIMEOUTS: Record<string, number> = {
   interrupt_status: 3000,
   find_color: 4000,
   uia_find: 4000,
+  uia_list: 4000,
 };
+
+/** Hard client-side bounds for the foreground UIA control summary (mirrors the helper caps). */
+export const GUI_UIA_LIST_LIMITS = {
+  maxControls: 64,
+  maxNameChars: 80,
+} as const;
 
 export interface HelperResponse {
   header: Record<string, unknown>;
@@ -615,6 +623,45 @@ export class WindowsNativeDriver implements GuiBackend {
       ...(finiteNumber(header.scanMs) !== undefined ? { scanMs: Number(header.scanMs) } : {}),
     };
   }
+  /**
+   * Bounded, secret-safe foreground control summary (`uia_list`): visible, enabled interactive
+   * controls with control type + name only. Password fields are masked as `[password]` both by
+   * the helper and again here (defense in depth); a control Value is never requested or returned.
+   */
+  async uiaList(request: GuiUiaListQuery = {}): Promise<GuiUiaListResult> {
+    const response = await this.request({
+      cmd: 'uia_list',
+      ...(request.windowId !== undefined ? { windowId: request.windowId } : {}),
+      ...(request.maxControls !== undefined ? { maxControls: Math.max(1, Math.min(GUI_UIA_LIST_LIMITS.maxControls, Math.trunc(request.maxControls))) } : {}),
+    });
+    const header = response.header;
+    if (header.ok !== true) throw errorFromHeader(header, 'GUI_UIA_LIST_FAILED');
+    const rawControls = Array.isArray(header.controls) ? header.controls as Array<Record<string, unknown>> : [];
+    const controls: GuiUiaControl[] = [];
+    for (const raw of rawControls) {
+      if (controls.length >= GUI_UIA_LIST_LIMITS.maxControls) break;
+      const isPassword = raw?.isPassword === true;
+      const rawName = typeof raw?.name === 'string' ? raw.name : '';
+      const name = isPassword ? '[password]' : rawName.replace(/\s+/g, ' ').trim().slice(0, GUI_UIA_LIST_LIMITS.maxNameChars);
+      if (!name) continue;
+      controls.push({
+        name,
+        controlType: typeof raw?.controlType === 'string' && raw.controlType ? raw.controlType.slice(0, 40) : 'unknown',
+        isPassword,
+      });
+    }
+    const total = finiteNumber(header.total);
+    return {
+      controls,
+      ...(header.windowId !== undefined && header.windowId !== null ? { windowId: String(header.windowId) } : {}),
+      ...(typeof header.windowTitle === 'string' ? { windowTitle: header.windowTitle } : {}),
+      ...(typeof header.windowMatched === 'boolean' ? { windowMatched: header.windowMatched } : {}),
+      ...(total !== undefined ? { total: Math.max(0, Math.trunc(total)) } : {}),
+      ...(typeof header.truncated === 'boolean' ? { truncated: header.truncated } : {}),
+      ...(finiteNumber(header.scanMs) !== undefined ? { scanMs: Number(header.scanMs) } : {}),
+    };
+  }
+
   /**
    * Arm the helper's local emergency interrupt guard for a whole session: double Esc within 1s or
    * physical mouse movement past the deadzone aborts the next/current batch with

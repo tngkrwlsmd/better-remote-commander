@@ -58,6 +58,20 @@
  *     GUI_STALE_STATE), and fixed-coordinate actions keep the strict frame + window check.
  *   - Telemetry: vlmCalls, reflexActions, reflexHits, reflexMisses, reflexMedianMs,
  *     reflexTotalMs in `timing` / `_meta.guiTiming` and step history.
+ *   - CLICK_UIA `[not_found]` feedback: the failure note carries a compact, bounded list of the
+ *     foreground window's actual interactive control names (control type + name; password fields
+ *     skipped; sensitive labels left out unless allowSensitive) so the planner stops guessing
+ *     localized labels.
+ *   - UIA-first observations: when the driver exposes `uiaList`, every observation includes a
+ *     bounded, secret-safe `uiaControls` summary of the foreground window's interactive controls
+ *     (password fields masked `[password]`) so the planner knows exact localized names on turn 1.
+ *   - Multi-step batching: one streamed VLM reply may carry several deterministic UIA/input lines
+ *     (e.g. CLICK_UIA "7", CLICK_UIA "더하기", CLICK_UIA "8", CLICK_UIA "일치") that execute
+ *     in order without extra VLM round trips, stopping immediately on the first [not_found],
+ *     windowId change, GUI_USER_INTERRUPTED, GUI_PAUSED or sensitive-action block.
+ *   - False-DONE guard: a DONE emitted right after an unrecovered [not_found] / failed action is
+ *     rejected once (GUI_FALSE_DONE_GUARD) so a fresh observation + re-plan must confirm the goal;
+ *     a successful action clears the pending confirmation and a hard per-run cap prevents loops.
  */
 import { GUI_LIMITS, scanGuiReflexLabel, scanGuiSensitivity } from 'brc-shared';
 import { AgentError } from './errors.js';
@@ -124,6 +138,56 @@ export interface GuiRunResult {
   observation?: GuiObservation;
   executedActions: number;
   timing?: GuiRunTiming;
+}
+
+/** False-DONE guard bounds: reject a DONE right after an unrecovered failure so the planner has
+ * to confirm it with one fresh observation + re-plan, with a hard run-level cap. */
+export const GUI_FALSE_DONE_GUARD = {
+  /** Rejections allowed for one unrecovered failure episode before DONE is accepted. */
+  maxRejectionsPerFailure: 1,
+  /** Hard cap on rejected DONEs per run so a fail->DONE loop can never stall the run. */
+  maxRejectionsPerRun: 2,
+} as const;
+
+/**
+ * Build the compact, bounded feedback string attached to a CLICK_UIA `[not_found]` result: the
+ * foreground window's actual interactive control names (control type + name), so the planner can
+ * pick a real localized name instead of guessing again. Password fields are skipped and, unless
+ * `allowSensitive` is set, labels classified as sensitive are left out too.
+ */
+export function buildUiaNotFoundFeedback(
+  targetName: string,
+  controls: Array<{ name: string; controlType: string; isPassword?: boolean }> | undefined,
+  options: { allowSensitive?: boolean; maxNames?: number; maxChars?: number; total?: number } = {},
+): string {
+  const maxNames = options.maxNames ?? 24;
+  const maxChars = options.maxChars ?? 340;
+  const head = `No visible enabled control matches "${targetName.slice(0, 80)}"`;
+  if (!controls || !controls.length) {
+    return `${head}; no interactive controls were listed for the foreground window. Control returns to the planner.`;
+  }
+  const seen = new Set<string>();
+  const labels: string[] = [];
+  let used = 0;
+  for (const control of controls) {
+    if (!control || typeof control.name !== 'string') continue;
+    const name = control.name.replace(/\s+/g, ' ').trim();
+    if (!name || control.isPassword === true) continue;
+    if (!options.allowSensitive && scanGuiReflexLabel(name).sensitive) continue;
+    const label = `[${String(control.controlType ?? 'unknown').slice(0, 24)}] "${name.slice(0, 40)}"`;
+    if (seen.has(label)) continue;
+    if (labels.length >= maxNames) break;
+    const next = used + (labels.length ? 2 : 0) + label.length;
+    if (next > maxChars) break;
+    seen.add(label);
+    labels.push(label);
+    used = next;
+  }
+  if (!labels.length) {
+    return `${head}; the foreground window lists no clickable non-sensitive controls. Control returns to the planner.`;
+  }
+  const omitted = Math.max(0, (options.total ?? controls.length) - labels.length);
+  return `${head}. Foreground controls: ${labels.join(', ')}${omitted > 0 ? ` (+${omitted} more)` : ''}. Use one of these exact names in CLICK_UIA; control returns to the planner.`;
 }
 
 export function summarizeGuiAction(action: GuiAction): string {
@@ -440,6 +504,10 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
     vlmCalls: 0, reflexActions: 0, reflexHits: 0, reflexMisses: 0, reflexTotalMs: 0,
   };
   const reflexLatencies: number[] = [];
+  // Unrecovered failure ([not_found] / failed action): a following DONE must survive one fresh
+  // observation + re-plan (false-DONE guard) before the run is accepted as done.
+  let unrecoveredFailure: { step: number; detail: string; rejected: number } | undefined;
+  let doneRejections = 0;
 
   const finish = (result: Omit<GuiRunResult, 'history' | 'observation' | 'executedActions' | 'timing'>): GuiRunResult => ({
     ...result, history, observation: lastObservation, executedActions, timing: runTiming,
@@ -472,6 +540,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
         let stepExecuted = 0;
         let stepFailed = false;
         let stepFailureError: string | undefined;
+        let stepUnrecoveredFailure: string | undefined;
         let stepNote: string | undefined;
         let stepDone = false;
         let stepEscalated: { code: string; reason: string; executedBeforeRejection?: number } | undefined;
@@ -641,7 +710,25 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
             }
             const match = found.matches?.[0];
             if (!match) {
-              return { status: 'done', stop: 'not_found', hits: 0, misses: 1, latencies, detail: `No visible enabled control matches "${target.name.slice(0, 80)}"; control returns to the planner.` };
+              // Feedback: attach the foreground window's actual interactive control names so the
+              // VLM can pick a real localized name instead of guessing again.
+              let detail = `No visible enabled control matches "${target.name.slice(0, 80)}"; control returns to the planner.`;
+              if (typeof backend.uiaList === 'function') {
+                try {
+                  const listed = await backend.uiaList({ ...(current.windowId ? { windowId: current.windowId } : {}), maxControls: 48 });
+                  if (listed && listed.windowMatched === false) {
+                    return {
+                      status: 'done', stop: 'window_changed', hits: 0, misses: 1, latencies,
+                      detail: `The active window changed before the UIA reflex (expected ${current.windowId ?? '?'}, current ${listed.windowId ?? '?'}); control returns to the planner.`,
+                    };
+                  }
+                  detail = buildUiaNotFoundFeedback(target.name, listed?.controls, {
+                    allowSensitive: options.allowSensitive === true,
+                    ...(typeof listed?.total === 'number' ? { total: listed.total } : {}),
+                  });
+                } catch { /* keep the base feedback when the control list is unavailable */ }
+              }
+              return { status: 'done', stop: 'not_found', hits: 0, misses: 1, latencies, detail };
             }
             if (!options.allowSensitive) {
               if (match.isPassword) {
@@ -796,6 +883,9 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
                   throw new AgentError('GUI_USER_INTERRUPTED', outcome.reason ?? 'The local user interrupted GUI control; held inputs were released.');
                 }
                 if (outcome.status === 'failed') { stepFailed = true; stepFailureError = (outcome.error ?? 'GUI_ACTION_FAILED').slice(0, 200); break; }
+                if (outcome.status === 'done' && outcome.stop === 'not_found' && outcome.hits === 0) {
+                  stepUnrecoveredFailure = outcome.detail ?? 'The colour reflex found no matching target.';
+                }
                 // done (not_found / window_changed / sensitive / max) or unsupported: the colour reflex
                 // hands control back to the VLM — close this stream, the next step re-observes and re-plans.
                 break;
@@ -832,6 +922,9 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
                 }
                 if (outcome.status === 'failed') { stepFailed = true; stepFailureError = (outcome.error ?? 'GUI_ACTION_FAILED').slice(0, 200); break; }
                 if (outcome.status === 'done' && outcome.stop === 'clicked') continue; // keep reading this plan (DONE may follow)
+                if (outcome.status === 'done' && outcome.stop === 'not_found') {
+                  stepUnrecoveredFailure = outcome.detail ?? `No visible enabled control matches "${target.name.slice(0, 80)}"; control returns to the planner.`;
+                }
                 if (outcome.detail) stepNote = outcome.detail.slice(0, 500);
                 // not_found / window_changed / unsupported: hand control back to the VLM.
                 break;
@@ -1014,6 +1107,40 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
           continue; // re-plan once with the fresh frame
         }
 
+        // False-DONE guard: a DONE emitted while the last action is an unrecovered failure
+        // ([not_found] / failed action) is not accepted on the spot. The loop re-observes and
+        // re-plans once so the goal is confirmed by a fresh observation; a hard run-level cap
+        // (GUI_FALSE_DONE_GUARD.maxRejectionsPerRun) keeps a stuck planner from looping.
+        const failedThisStep = stepFailed || !!stepUnrecoveredFailure;
+        const failureDetail = stepUnrecoveredFailure ?? (stepFailed ? (stepFailureError ?? 'The previous GUI action failed.') : undefined);
+        // Any successful action after the failure recovers it (no confirmation needed then).
+        if (!failedThisStep && stepExecuted > 0) unrecoveredFailure = undefined;
+        let rejectedDone: string | undefined;
+        if (stepDone) {
+          if (failedThisStep && failureDetail && doneRejections < GUI_FALSE_DONE_GUARD.maxRejectionsPerRun) {
+            // DONE in the same step as a failure (buffered plan): never accept it directly.
+            rejectedDone = failureDetail;
+            doneRejections += 1;
+            stepDone = false;
+          } else if (unrecoveredFailure && !failedThisStep
+            && unrecoveredFailure.rejected < GUI_FALSE_DONE_GUARD.maxRejectionsPerFailure
+            && doneRejections < GUI_FALSE_DONE_GUARD.maxRejectionsPerRun) {
+            rejectedDone = unrecoveredFailure.detail;
+            unrecoveredFailure.rejected += 1;
+            doneRejections += 1;
+            stepDone = false;
+          } else {
+            unrecoveredFailure = undefined;
+          }
+        }
+        if (failedThisStep && failureDetail) {
+          unrecoveredFailure = { step, detail: failureDetail.slice(0, 400), rejected: rejectedDone ? 1 : 0 };
+        }
+        if (rejectedDone) {
+          const claimed = stepNote ? ` Planner said DONE: "${stepNote.slice(0, 160)}"` : ' Planner said DONE.';
+          stepNote = `DONE was not accepted because the previous action did not succeed (${rejectedDone.slice(0, 200)}). Observe the fresh screen and confirm the goal is achieved or retry.${claimed}`;
+        }
+
         const stepEntry: GuiPlanHistoryEntry = {
           step,
           actions: stepActions,
@@ -1022,6 +1149,7 @@ export async function runGuiLoop(options: GuiRunOptions): Promise<GuiRunResult> 
           changed: observation.changed,
           ...(stepNote ? { note: stepNote.slice(0, 500) } : {}),
           ...(staleRetryUsed ? { staleRetry: true } : {}),
+          ...(rejectedDone ? { doneRejected: true } : {}),
           timing: {
             ...stepTiming,
             actionsExecuted: stepExecuted,

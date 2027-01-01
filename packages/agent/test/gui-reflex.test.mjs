@@ -28,7 +28,7 @@ const { callTool } = await import('../dist/dispatcher.js');
 const { configManager } = await import('../dist/core/config-manager.js');
 const { setGuiBackend } = await import('../dist/runtime/gui-drivers/index.js');
 const { WindowsNativeDriver } = await import('../dist/runtime/gui-drivers/windows-native-driver.js');
-const { runGuiLoop, medianMs, guiReflexSettleConfig, isSameReflexFrame, isSameReflexPoint, isStaleReflexScan } = await import('../dist/runtime/gui-loop.js');
+const { runGuiLoop, medianMs, guiReflexSettleConfig, isSameReflexFrame, isSameReflexPoint, isStaleReflexScan, GUI_FALSE_DONE_GUARD, buildUiaNotFoundFeedback } = await import('../dist/runtime/gui-loop.js');
 const { resetGuiRunner } = await import('../dist/runtime/gui-runner.js');
 const { setGuiPlanner, OpenAiCompatibleGuiPlanner, createGuiPlannerFromEnv } = await import('../dist/runtime/gui-planner.js');
 const { GuiLineStreamParser, parseGuiLineProtocol, parseClickColorLine, parseClickUiaLine, GUI_REFLEX_LIMITS } = await import('../dist/runtime/gui-line-parser.js');
@@ -74,7 +74,7 @@ function scriptedPlanner(scripts, calls) {
 }
 
 function makeBackend(spec = {}) {
-  const calls = { observe: [], execute: [], executeAt: [], release: 0, findColor: [], uiaFind: [], interrupt: [], probe: [] };
+  const calls = { observe: [], execute: [], executeAt: [], release: 0, findColor: [], uiaFind: [], uiaList: [], interrupt: [], probe: [] };
   let obsCount = 0;
   let findIndex = 0;
   let clickCount = 0;
@@ -131,6 +131,12 @@ function makeBackend(spec = {}) {
       calls.uiaFind.push(request);
       if (spec.uiaFind) return spec.uiaFind(request, { calls, state });
       return { matches: [] };
+    };
+  }
+  if (spec.uiaList) {
+    backend.uiaList = async (request = {}) => {
+      calls.uiaList.push(request);
+      return spec.uiaList(request, { calls, state });
     };
   }
   if (spec.probe) {
@@ -406,6 +412,26 @@ test('scanGuiReflexLabel classifies Korean/English payment and destructive label
   }
 });
 
+test('buildUiaNotFoundFeedback bounds names and respects allowSensitive/password masking', () => {
+  const controls = [
+    { name: '7', controlType: 'button', isPassword: false },
+    { name: '결제하기', controlType: 'button', isPassword: false },
+    { name: 'secret', controlType: 'edit', isPassword: true },
+    ...Array.from({ length: 60 }, (_, i) => ({ name: `버튼${i}`, controlType: 'button', isPassword: false })),
+  ];
+  const normal = buildUiaNotFoundFeedback('equals', controls, { total: controls.length });
+  assert.match(normal, /"7"/);
+  assert.ok(!normal.includes('결제하기'));
+  assert.ok(!normal.includes('secret'));
+  assert.ok(normal.length < 500);
+  assert.match(normal, /\(\+\d+ more\)/);
+  const allowed = buildUiaNotFoundFeedback('equals', controls, { allowSensitive: true, total: controls.length });
+  assert.match(allowed, /"결제하기"/);
+  assert.ok(!allowed.includes('secret'));
+  assert.match(buildUiaNotFoundFeedback('x', []), /no interactive controls/);
+  assert.match(buildUiaNotFoundFeedback('x', [{ name: '결제하기', controlType: 'button' }]), /no clickable non-sensitive controls/);
+});
+
 // ---------------------------------------------------------------------------
 // 3) hybrid loop: local reflex clicks, hand-back to VLM, guards, telemetry
 // ---------------------------------------------------------------------------
@@ -478,21 +504,25 @@ test('CLICK_UIA resolves a control and clicks it locally with 0 extra VLM calls'
   assert.equal(result.history[0].timing.reflexHits, 1);
 });
 
-test('CLICK_UIA hands control back to the VLM when no control matches', async () => {
+test('CLICK_UIA hands control back to the VLM when no control matches (one confirming DONE re-plan)', async () => {
   const calls = { plannerCalls: [] };
   const planner = scriptedPlanner([
     ['CLICK_UIA "Missing"', 'DONE must not be read after a miss'],
     ['DONE replanned'],
   ], calls);
   const { backend, calls: backendCalls } = makeBackend({ uiaFind: () => ({ matches: [], windowId: 'win-1', windowMatched: true }) });
-  const result = await runGuiLoop({ goal: 'click missing', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  const result = await runGuiLoop({ goal: 'click missing', maxSteps: 5, timeoutMs: 10_000, planner, backend });
   assert.equal(result.status, 'done');
-  assert.equal(calls.plannerCalls.length, 2);
+  // One VLM plan + the fresh re-plan that confirmed DONE (the immediate DONE was rejected once).
+  assert.equal(calls.plannerCalls.length, 3);
+  assert.equal(backendCalls.observe.length, 3);
   assert.equal(backendCalls.execute.length, 0);
   assert.equal(result.timing.reflexMisses, 1);
   assert.equal(result.timing.reflexHits, 0);
   assert.match(result.history[0].actions[0], /click_uia\("Missing"\) \[not_found\]/);
   assert.match(result.history[0].note, /No visible enabled control/);
+  assert.equal(result.history[1].doneRejected, true);
+  assert.match(result.history[1].note, /DONE was not accepted/);
   assert.equal(result.reason, 'replanned');
 });
 
@@ -934,6 +964,325 @@ test('medianMs computes the median for odd and even samples', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 3c) [not_found] feedback, false-DONE guard, UIA control summary and UIA batching
+// ---------------------------------------------------------------------------
+
+test('CLICK_UIA [not_found] feedback lists bounded, masked, non-sensitive foreground control names', async () => {
+  const calls = { plannerCalls: [] };
+  const seenInputs = [];
+  const planner = scriptedPlanner([
+    (input) => { seenInputs.push(input); return ['CLICK_UIA "equals"']; },
+    (input) => { seenInputs.push(input); return ['DONE done']; },
+    (input) => { seenInputs.push(input); return ['DONE done']; },
+  ], calls);
+  const controls = [
+    { name: '7', controlType: 'button', isPassword: false },
+    { name: '더하기', controlType: 'button', isPassword: false },
+    { name: '일치', controlType: 'button', isPassword: false },
+    { name: 'secret123', controlType: 'edit', isPassword: true },
+    { name: '결제하기', controlType: 'button', isPassword: false },
+    ...Array.from({ length: 40 }, (_, i) => ({ name: `항목 ${i}`, controlType: 'button', isPassword: false })),
+  ];
+  const { backend, calls: backendCalls } = makeBackend({
+    uiaFind: () => ({ matches: [], windowId: 'win-1', windowMatched: true }),
+    uiaList: () => ({ controls, windowId: 'win-1', windowTitle: 'Calculator', windowMatched: true, total: controls.length, truncated: false }),
+  });
+  const result = await runGuiLoop({ goal: 'solve', maxSteps: 5, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  const note = result.history[0].note;
+  assert.match(note, /No visible enabled control matches "equals"/);
+  assert.match(note, /Foreground controls:/);
+  assert.match(note, /\[button\] "7"/);
+  assert.match(note, /\[button\] "더하기"/);
+  assert.match(note, /\[button\] "일치"/);
+  assert.ok(!note.includes('secret123'), 'password fields are never listed in the feedback');
+  assert.ok(!note.includes('결제하기'), 'sensitive labels are filtered out of the feedback');
+  assert.ok(!note.includes('항목 39'), 'the name list is bounded');
+  assert.match(note, /\(\+\d+ more\)/);
+  assert.ok(note.length <= 500, `feedback stays within the history note budget (${note.length})`);
+  // The next VLM turn sees the feedback in history AND the fresh observation's uiaControls.
+  assert.ok(seenInputs[1].history[0].note.includes('[button] "일치"'));
+  assert.equal(seenInputs[1].observation.uiaControls.controls[2].name, '일치');
+  assert.ok(backendCalls.uiaList.some((request) => request.windowId === 'win-1' && request.maxControls === 48), 'the not_found feedback requested the bounded control list');
+  // The immediate DONE was rejected once and confirmed after the fresh observation.
+  assert.equal(calls.plannerCalls.length, 3);
+  assert.equal(result.history[1].doneRejected, true);
+  assert.match(result.history[1].note, /DONE was not accepted/);
+});
+
+test('false-DONE guard: a successful action after [not_found] clears the pending confirmation', async () => {
+  const calls = { plannerCalls: [] };
+  let find = 0;
+  const planner = scriptedPlanner([
+    ['CLICK_UIA "equals"'],
+    ['CLICK_UIA "일치"', 'DONE solved'],
+  ], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    uiaFind: () => (find++ === 0
+      ? { matches: [], windowId: 'win-1', windowMatched: true }
+      : { matches: [uiaMatch('일치')], windowId: 'win-1', windowMatched: true }),
+    uiaList: () => ({ controls: [{ name: '일치', controlType: 'button', isPassword: false }], windowId: 'win-1', windowMatched: true }),
+  });
+  const result = await runGuiLoop({ goal: 'solve', maxSteps: 5, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(calls.plannerCalls.length, 2);
+  assert.equal(backendCalls.execute.length, 1);
+  assert.deepEqual([backendCalls.execute[0].x, backendCalls.execute[0].y], [140, 215]);
+  assert.equal(result.history.length, 2);
+  assert.equal(result.history[1].doneRejected, undefined);
+});
+
+test('false-DONE guard rejects at most GUI_FALSE_DONE_GUARD.maxRejectionsPerRun times (never loops forever)', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_UIA "Missing"'],
+    ['DONE claimed'],
+    ['CLICK_UIA "Missing"'],
+    ['DONE claimed'],
+    ['DONE claimed'],
+    ['DONE claimed'],
+  ], calls);
+  const { backend } = makeBackend({ uiaFind: () => ({ matches: [], windowId: 'win-1', windowMatched: true }) });
+  const result = await runGuiLoop({ goal: 'x', maxSteps: 8, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(calls.plannerCalls.length, 5);
+  assert.equal(result.history.filter((entry) => entry.doneRejected).length, 2);
+  assert.equal(GUI_FALSE_DONE_GUARD.maxRejectionsPerRun, 2);
+});
+
+test('a buffered DONE in the same plan as a failed action is rejected once', async () => {
+  // Buffered planner with a failing action + done:true in the same plan.
+  const plans = [
+    { actions: ['C 10 10'], done: true, note: 'claimed done' },
+    { actions: [], done: true, note: 'confirmed done' },
+  ];
+  let call = 0;
+  const planner = { name: 'buffered', plan: async () => plans[Math.min(call++, plans.length - 1)] };
+  const { backend, calls: backendCalls } = makeBackend({
+    onExecute: (actions) => actions.map((action, i) => ({ i, action, ok: false, ms: 1, error: 'action failed' })),
+  });
+  const result = await runGuiLoop({ goal: 'x', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(call, 2, 'the same-plan DONE was rejected and confirmed by a fresh re-plan');
+  assert.equal(backendCalls.observe.length, 2);
+  assert.equal(result.history[0].doneRejected, true);
+  assert.match(result.history[0].note, /DONE was not accepted/);
+  assert.equal(result.reason, 'confirmed done');
+});
+
+test('every observation carries a bounded, secret-safe UIA control summary for turn-1 localized names', async () => {
+  const calls = { plannerCalls: [] };
+  const seenInputs = [];
+  const planner = scriptedPlanner([
+    (input) => { seenInputs.push(input); return ['DONE ok']; },
+  ], calls);
+  const many = Array.from({ length: 80 }, (_, i) => ({ name: `버튼 ${i}`, controlType: 'button', isPassword: false }));
+  const { backend, calls: backendCalls } = makeBackend({
+    uiaList: () => ({
+      controls: [{ name: 'secret123', controlType: 'edit', isPassword: true }, ...many],
+      windowId: 'win-1', windowTitle: 'Notepad', windowMatched: true, total: 81,
+    }),
+  });
+  const result = await runGuiLoop({ goal: 'x', maxSteps: 2, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.deepEqual(backendCalls.uiaList[0], { windowId: 'win-1' });
+  const summary = seenInputs[0].observation.uiaControls;
+  assert.equal(summary.windowTitle, 'Notepad');
+  assert.equal(summary.windowMatched, true);
+  assert.equal(summary.controls.length, 64, 'client-side count cap');
+  assert.deepEqual(summary.controls[0], { name: '[password]', controlType: 'edit', isPassword: true });
+  assert.ok(!JSON.stringify(summary).includes('secret123'), 'password names/values are never exposed');
+  assert.ok(summary.controls.every((control) => control.name.length <= 80));
+  assert.ok(!('value' in summary.controls[0]), 'control values are never present');
+  assert.equal(result.observation.uiaControls.controls.length, 64);
+});
+
+test('CLICK_UIA batching: 4 UIA taps in ONE VLM turn execute in order with 0 extra VLM calls', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_UIA "7"', 'CLICK_UIA "더하기"', 'CLICK_UIA "8"', 'CLICK_UIA "일치"', 'DONE solved'],
+  ], calls);
+  const centers = { '7': [100, 300], '더하기': [200, 300], '8': [120, 300], '일치': [300, 400] };
+  const { backend, calls: backendCalls } = makeBackend({
+    uiaFind: (request) => {
+      const point = centers[request.name];
+      return point
+        ? { matches: [uiaMatch(request.name, { centerX: point[0], centerY: point[1] })], windowId: 'win-1', windowMatched: true }
+        : { matches: [], windowId: 'win-1', windowMatched: true };
+    },
+  });
+  const result = await runGuiLoop({ goal: 'compute 7+8', maxSteps: 3, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(calls.plannerCalls.length, 1, 'all four taps came from one streamed VLM reply');
+  assert.equal(result.timing.vlmCalls, 1);
+  assert.deepEqual(backendCalls.uiaFind.map((r) => r.name), ['7', '더하기', '8', '일치']);
+  assert.deepEqual(backendCalls.execute.map((a) => [a.x, a.y]), [[100, 300], [200, 300], [120, 300], [300, 400]]);
+  assert.ok(backendCalls.execute.every((a) => a.type === 'click' && a.button === 'left'));
+  assert.equal(result.timing.reflexHits, 4);
+  assert.equal(result.timing.reflexMisses, 0);
+  assert.equal(result.history.length, 1);
+  assert.equal(result.history[0].actions.length, 4);
+  assert.ok(result.history[0].actions.every((summary) => /\[clicked\]/.test(summary)));
+});
+
+test('a single VLM turn can mix CLICK_UIA and input lines in order', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_UIA "7"', 'T "3"', 'K enter', 'DONE typed'],
+  ], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    uiaFind: () => ({ matches: [uiaMatch('7')], windowId: 'win-1', windowMatched: true }),
+  });
+  const result = await runGuiLoop({ goal: 'type', maxSteps: 3, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(calls.plannerCalls.length, 1);
+  assert.deepEqual(backendCalls.execute.map((a) => a.type), ['click', 'type', 'key']);
+  assert.equal(backendCalls.execute[0].x, 140);
+  assert.equal(backendCalls.execute[1].text, '3');
+  assert.equal(backendCalls.execute[2].keys, 'enter');
+});
+
+test('CLICK_UIA batch stops at the first [not_found]: later lines are never executed', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_UIA "7"', 'CLICK_UIA "equals"', 'CLICK_UIA "8"', 'DONE solved'],
+    ['CLICK_UIA "일치"', 'DONE solved'],
+  ], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    uiaFind: (request) => {
+      if (request.name === '7') return { matches: [uiaMatch('7', { centerX: 10, centerY: 20 })], windowId: 'win-1', windowMatched: true };
+      if (request.name === '일치') return { matches: [uiaMatch('일치', { centerX: 30, centerY: 40 })], windowId: 'win-1', windowMatched: true };
+      return { matches: [], windowId: 'win-1', windowMatched: true };
+    },
+    uiaList: () => ({ controls: [{ name: '일치', controlType: 'button', isPassword: false }], windowId: 'win-1', windowMatched: true }),
+  });
+  const result = await runGuiLoop({ goal: 'solve', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(calls.plannerCalls.length, 2);
+  assert.deepEqual(backendCalls.uiaFind.map((r) => r.name), ['7', 'equals', '일치'], '"8" was never attempted after the miss');
+  assert.deepEqual(backendCalls.execute.map((a) => [a.x, a.y]), [[10, 20], [30, 40]]);
+  assert.equal(result.history[0].actions.length, 2);
+  assert.match(result.history[0].actions[0], /\[clicked\]/);
+  assert.match(result.history[0].actions[1], /\[not_found\]/);
+  assert.match(result.history[0].note, /Foreground controls:.*"일치"/);
+  assert.equal(result.timing.reflexHits, 2);
+  assert.equal(result.timing.reflexMisses, 1);
+});
+
+test('CLICK_UIA batch stops immediately when the foreground window changes mid-batch', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_UIA "7"', 'CLICK_UIA "더하기"', 'CLICK_UIA "8"', 'DONE solved'],
+    ['DONE replanned'],
+  ], calls);
+  let callsSeen = 0;
+  const { backend, calls: backendCalls } = makeBackend({
+    uiaFind: () => {
+      callsSeen += 1;
+      if (callsSeen === 1) return { matches: [uiaMatch('7', { centerX: 10, centerY: 20 })], windowId: 'win-1', windowMatched: true };
+      return { matches: [], windowId: 'win-2', windowMatched: false };
+    },
+  });
+  const result = await runGuiLoop({ goal: 'solve', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(calls.plannerCalls.length, 2);
+  assert.equal(backendCalls.uiaFind.length, 2, '"8" was never attempted after the window changed');
+  assert.equal(backendCalls.execute.length, 1);
+  assert.match(result.history[0].actions[1], /\[window_changed\]/);
+  assert.equal(result.reason, 'replanned');
+});
+
+test('a CLICK_UIA batch drops its remaining lines on [일시정지] and resumes with a fresh plan', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([
+    ['CLICK_UIA "7"', 'CLICK_UIA "더하기"', 'CLICK_UIA "8"', 'DONE solved'],
+    ['DONE resumed'],
+  ], calls);
+  const pauseState = { paused: false, resumeSeq: 0 };
+  let pollsAfterPause = 0;
+  const { backend, calls: backendCalls } = makeBackend({
+    uiaFind: (request) => ({ matches: [uiaMatch(request.name, { centerX: 10, centerY: 20 })], windowId: 'win-1', windowMatched: true }),
+    onExecute: (_actions, { clickCount }) => {
+      if (clickCount >= 1) pauseState.paused = true;
+      return undefined;
+    },
+    onInterrupt: () => {
+      if (!pauseState.paused) return undefined;
+      pollsAfterPause += 1;
+      if (pollsAfterPause >= 2) { pauseState.paused = false; pauseState.resumeSeq += 1; }
+      return { armed: true, explicit: true, triggered: false, paused: pauseState.paused, resumeSeq: pauseState.resumeSeq, available: true };
+    },
+  });
+  const result = await runGuiLoop({ goal: 'solve', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'done');
+  assert.equal(backendCalls.execute.length, 1, 'the pending lines of the batch were dropped on pause');
+  assert.equal(result.timing.pauses, 1);
+  assert.equal(calls.plannerCalls.length, 2, 'resume re-observes and re-plans');
+  assert.equal(backendCalls.observe.length, 2);
+  assert.equal(result.reason, 'resumed');
+});
+
+test('a CLICK_UIA batch halts on GUI_USER_INTERRUPTED, releases inputs and never retries', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([['CLICK_UIA "7"', 'CLICK_UIA "8"', 'DONE solved'], ['DONE must not be called']], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    uiaFind: (request) => ({ matches: [uiaMatch(request.name)], windowId: 'win-1', windowMatched: true }),
+    onExecute: () => { throw new AgentError('GUI_USER_INTERRUPTED', 'The local user interrupted GUI control (esc_double); the batch was aborted and held inputs were released.'); },
+  });
+  const result = await runGuiLoop({ goal: 'solve', maxSteps: 4, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'interrupted');
+  assert.equal(result.escalationCode, 'GUI_USER_INTERRUPTED');
+  assert.equal(calls.plannerCalls.length, 1, 'no retry after a local takeover');
+  assert.equal(backendCalls.uiaFind.length, 1);
+  assert.ok(backendCalls.release >= 1);
+});
+
+test('a sensitive CLICK_UIA line in a batch blocks the remaining lines and escalates', async () => {
+  const calls = { plannerCalls: [] };
+  const planner = scriptedPlanner([['CLICK_UIA "7"', 'CLICK_UIA "결제하기"', 'CLICK_UIA "8"', 'DONE paid']], calls);
+  const { backend, calls: backendCalls } = makeBackend({
+    uiaFind: (request) => ({ matches: [uiaMatch(request.name)], windowId: 'win-1', windowMatched: true }),
+  });
+  const result = await runGuiLoop({ goal: 'solve', maxSteps: 3, timeoutMs: 10_000, planner, backend });
+  assert.equal(result.status, 'escalated');
+  assert.equal(result.escalationCode, 'GUI_CONFIRMATION_REQUIRED');
+  assert.equal(backendCalls.execute.length, 1);
+  assert.equal(backendCalls.uiaFind.length, 1, 'the sensitive line was rejected before uiaFind');
+  assert.equal(result.history[0].executedBeforeRejection, 1);
+});
+
+test('line parser yields every CLICK_UIA line of a batch as its own reflex event', () => {
+  const events = parseGuiLineProtocol('CLICK_UIA "7"\nCLICK_UIA "더하기"\nCLICK_UIA "8"\nCLICK_UIA "일치"\nDONE solved\n', { maxActions: 20 });
+  assert.deepEqual(events.map((event) => event.type), ['reflex_uia', 'reflex_uia', 'reflex_uia', 'reflex_uia', 'done']);
+  assert.deepEqual(events.slice(0, 4).map((event) => event.target.name), ['7', '더하기', '8', '일치']);
+  const many = Array.from({ length: 12 }, (_, i) => `CLICK_UIA "${i}"`).join('\n') + '\nDONE ok\n';
+  const batch = parseGuiLineProtocol(many, { maxActions: 20 });
+  assert.equal(batch.filter((event) => event.type === 'reflex_uia').length, 12);
+});
+
+test('SSE planner streams a 12-line CLICK_UIA batch from ONE reply (default action cap covers it)', async () => {
+  const names = Array.from({ length: 12 }, (_, i) => String(i + 1));
+  const server = await startSseServer(() => [...names.map((name) => `CLICK_UIA "${name}"`), 'DONE solved']);
+  try {
+    const planner = new OpenAiCompatibleGuiPlanner({
+      baseUrl: server.url.replace(/\/chat\/completions$/, ''), model: 'local-vlm', apiKey: 'test-key',
+    });
+    const { backend, calls: backendCalls } = makeBackend({
+      screen: { width: 1366, height: 768 },
+      uiaFind: (request) => ({ matches: [uiaMatch(request.name, { centerX: 50, centerY: 60 })], windowId: 'win-1', windowMatched: true }),
+    });
+    const result = await runGuiLoop({ goal: 'batch', maxSteps: 3, timeoutMs: 10_000, planner, backend });
+    assert.equal(result.status, 'done');
+    assert.equal(server.state.requests.length, 1, 'one VLM request carried the whole 12-line batch');
+    assert.deepEqual(backendCalls.uiaFind.map((r) => r.name), names);
+    assert.equal(backendCalls.execute.length, 12);
+    assert.equal(result.timing.vlmCalls, 1);
+  } finally {
+    await server.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 4) gui_run via dispatcher: telemetry in _meta.guiTiming + policy coordSpace
 // ---------------------------------------------------------------------------
 
@@ -1041,4 +1390,27 @@ test('WindowsNativeDriver.uiaFind maps the uia_find request and response', async
   assert.equal(changed.windowId, '999999');
   const secret = await makeDriver({ FAKE_GUI_HELPER_UIA_MODE: 'password' }).driver.uiaFind({ name: 'Save' });
   assert.equal(secret.matches[0].isPassword, true);
+});
+
+
+test('WindowsNativeDriver.uiaList maps uia_list and masks password controls defensively', async () => {
+  const { driver, logPath } = makeDriver();
+  const listed = await driver.uiaList({ windowId: '123456', maxControls: 10 });
+  assert.equal(listed.windowId, '123456');
+  assert.equal(listed.windowMatched, true);
+  assert.ok(listed.controls.some((control) => control.name === '더하기' && control.controlType === 'button' && control.isPassword === false));
+  const request = readLog(logPath).find((entry) => entry.cmd === 'uia_list');
+  assert.deepEqual(request, { cmd: 'uia_list', windowId: '123456', maxControls: 10 });
+
+  const { driver: passwordDriver } = makeDriver({ FAKE_GUI_HELPER_UIA_MODE: 'password' });
+  const masked = await passwordDriver.uiaList({});
+  const secret = masked.controls.find((control) => control.isPassword === true);
+  assert.deepEqual(secret, { name: '[password]', controlType: 'edit', isPassword: true });
+  assert.ok(!JSON.stringify(masked).includes('secret123'), 'the driver masks password names even if a helper leaks them');
+
+  const missing = await makeDriver({ FAKE_GUI_HELPER_UIA_MODE: 'notfound' }).driver.uiaList({});
+  assert.deepEqual(missing.controls, []);
+  const changed = await makeDriver({ FAKE_GUI_HELPER_UIA_MODE: 'window-changed' }).driver.uiaList({});
+  assert.equal(changed.windowMatched, false);
+  assert.equal(changed.windowId, '999999');
 });

@@ -73,6 +73,8 @@ export interface GuiObserveRequest {
   maxElements?: number;
   imageDelivery?: GuiImageDelivery;
   roi?: GuiRect;
+  /** Attach the bounded foreground UIA control summary when the driver supports `uiaList` (default true). */
+  includeUiaControls?: boolean;
 }
 
 /** Optional lightweight probe (no screenshot): active window, screen, cursor and focused-element state. */
@@ -214,6 +216,30 @@ export interface GuiUiaResult {
   scanMs?: number;
 }
 
+/** Compact foreground control summary request (`uia_list`): bounded interactive control names. */
+export interface GuiUiaListQuery {
+  windowId?: string;
+  maxControls?: number;
+}
+
+/** One entry of the secret-safe control summary: control type + name only, never a value. */
+export interface GuiUiaControl {
+  name: string;
+  controlType: string;
+  isPassword: boolean;
+}
+
+export interface GuiUiaListResult {
+  controls: GuiUiaControl[];
+  windowId?: string;
+  windowTitle?: string;
+  windowMatched?: boolean;
+  /** Distinct interactive controls seen before the count/byte caps. */
+  total?: number;
+  truncated?: boolean;
+  scanMs?: number;
+}
+
 export interface GuiObservation {
   frameId: string;
   screenHash: string;
@@ -228,6 +254,8 @@ export interface GuiObservation {
   cursor?: { x: number; y: number };
   tree?: GuiTreeNode[];
   treeTruncated?: boolean;
+  /** Bounded, secret-safe foreground UIA control summary (control type + name; passwords masked). */
+  uiaControls?: GuiUiaListResult;
   image?: GuiFrameImage;
   imageMeta?: { width?: number; height?: number; encodedBytes?: number; mimeType?: string; omitted?: string; delivery?: GuiImageDelivery; region?: GuiRect };
   changed?: boolean;
@@ -271,4 +299,6 @@ export interface GuiBackend {
   findColor?(request: GuiColorQuery): Promise<GuiColorResult>;
   /** Optional local UIA reflex search (`uia_find`): visible controls by name / control type. */
   uiaFind?(request: GuiUiaQuery): Promise<GuiUiaResult>;
+  /** Optional bounded foreground control summary (`uia_list`) for observations and feedback. */
+  uiaList?(request?: GuiUiaListQuery): Promise<GuiUiaListResult>;
 }

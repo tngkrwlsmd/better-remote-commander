@@ -39,6 +39,8 @@ export interface GuiPlanHistoryEntry {
   error?: string;
   /** True when this step was re-observed and re-planned once after a stale-state probe. */
   staleRetry?: boolean;
+  /** True when the planner claimed DONE right after an unrecovered failure and it was rejected. */
+  doneRejected?: boolean;
   /** Actions already executed in this step when a later streamed line was rejected. */
   executedBeforeRejection?: number;
   /** Per-step streaming timing (ms). */
@@ -115,7 +117,7 @@ export interface GuiPlanner {
 
 const PIXEL_COORD_NOTE = 'Coordinates are pixels in the returned screenshot image space.';
 const NORMALIZED_COORD_NOTE = 'Coordinates are integers from 0 to 1000 normalized to the screenshot: x=0 is the left edge and x=1000 the right edge, y=0 the top edge and y=1000 the bottom edge (the agent converts them to screen pixels).';
-const REFLEX_LINE_HELP = 'Local reflex lines (executed inside the agent without another VLM call; after a reflex returns control, read the next screenshot): CLICK_COLOR r,g,b [tol=T] [roi=x,y,w,h] [min=N] [max=K] repeats a local find_color + click on the largest matching colour cluster until the colour disappears or max clicks (<=50) are done; CLICK_UIA "Button Name" [type=Button] finds and clicks one visible control by name. Use them for repetitive same-colour targets or standard buttons; never combine a reflex with actions that assume the screen did not change.';
+const REFLEX_LINE_HELP = 'Local reflex lines (executed inside the agent without another VLM call; after a reflex returns control, read the next screenshot): CLICK_COLOR r,g,b [tol=T] [roi=x,y,w,h] [min=N] [max=K] repeats a local find_color + click on the largest matching colour cluster until the colour disappears or max clicks (<=50) are done; CLICK_UIA "Button Name" [type=Button] [exact=1] finds and clicks one visible control by name (exact name matches are ranked before prefix and substring matches). The observation may include a bounded `uiaControls` list of the foreground window\'s visible interactive controls (controlType + name; password fields are masked as [password]) — use those exact localized names with CLICK_UIA instead of guessing labels. Several lines in ONE reply are executed in order as they complete, so a whole sequence such as CLICK_UIA "7", CLICK_UIA "더하기", CLICK_UIA "8", CLICK_UIA "일치" can be sent in a single reply; execution stops immediately at the first line that cannot be resolved ([not_found]), when the active window changes, or when the local user pauses or stops the run. When CLICK_UIA returns [not_found] the feedback lists the foreground window\'s actual control names — pick one of those instead of guessing again. If an action or CLICK_UIA line failed or returned [not_found], do not claim DONE without a fresh observation confirming the goal; retry with a listed control name or ESCALATE.';
 
 export const GUI_PLANNER_SYSTEM_PROMPT = [
   'You are the GUI planning component of a remote-control agent. You see one desktop screenshot',
@@ -126,9 +128,9 @@ export const GUI_PLANNER_SYSTEM_PROMPT = [
   'M x y move, D x1 y1 x2 y2 drag, S dy vertical scroll (or S up|down|left|right [amount]), SX dx horizontal scroll,',
   'T "text" type text, K ctrl+c key combination, W ms wait.',
   PIXEL_COORD_NOTE,
-  'Prefer UI-tree elements when provided.',
+  'Prefer UI-tree elements when provided. A bounded `uiaControls` list of interactive foreground controls (type + name, passwords masked) may be included in the observation; use those exact names.',
   'Set done=true when the goal is achieved. Set escalate=true when you need the user, are unsure, or the screen',
-  'does not change after an action; do not repeat an identical action on an unchanged screen.',
+  'does not change after an action; do not repeat an identical action on an unchanged screen. Do not set done=true right after a failed action unless a fresh observation confirmed the goal.',
   'Never type passwords or run destructive system commands unless the task explicitly requires an owner-approved action.',
 ].join(' ');
 
@@ -309,7 +311,7 @@ export class OpenAiCompatibleGuiPlanner implements GuiPlanner {
   constructor(private readonly config: OpenAiPlannerConfig) {
     if (!config.baseUrl || !config.model || !config.apiKey) throw new Error('OpenAiCompatibleGuiPlanner needs baseUrl, model and apiKey.');
     this.timeoutMs = Math.max(1000, config.timeoutMs ?? 30_000);
-    this.maxActionsPerStep = Math.max(1, Math.min(20, config.maxActionsPerStep ?? 10));
+    this.maxActionsPerStep = Math.max(1, Math.min(20, config.maxActionsPerStep ?? 20));
     this.maxTokens = Math.max(16, Math.min(4096, config.maxTokens ?? 256));
     this.extraBody = config.extraBody && typeof config.extraBody === 'object' && !Array.isArray(config.extraBody) ? config.extraBody : {};
     this.fetchImpl = config.fetchImpl ?? fetch;

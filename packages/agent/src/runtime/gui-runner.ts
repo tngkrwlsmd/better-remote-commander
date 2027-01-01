@@ -248,6 +248,32 @@ export class GuiRunner {
       if (bounded.truncated) observation.treeTruncated = true;
     }
 
+    // Bounded, secret-safe foreground UIA control summary: the planner gets the exact localized
+    // control names on the first observation without trial-and-error VLM turns. Best effort — a
+    // driver without uiaList (or a failing helper) simply omits it. Password fields are masked.
+    if (request.includeUiaControls !== false && typeof this.backend.uiaList === 'function') {
+      try {
+        const list = await this.backend.uiaList({ ...(observation.windowId ? { windowId: observation.windowId } : {}) });
+        if (list && list.windowMatched !== false && Array.isArray(list.controls)) {
+          const controls = list.controls.slice(0, 64).map((control) => {
+            const isPassword = control?.isPassword === true;
+            const raw = typeof control?.name === 'string' ? control.name : '';
+            const name = isPassword ? '[password]' : raw.replace(/\s+/g, ' ').trim().slice(0, 80);
+            return { name, controlType: typeof control?.controlType === 'string' && control.controlType ? control.controlType.slice(0, 40) : 'unknown', isPassword };
+          }).filter((control) => control.name.length > 0);
+          observation.uiaControls = {
+            controls,
+            ...(list.windowId !== undefined ? { windowId: String(list.windowId) } : {}),
+            ...(typeof list.windowTitle === 'string' ? { windowTitle: list.windowTitle } : {}),
+            ...(typeof list.windowMatched === 'boolean' ? { windowMatched: list.windowMatched } : {}),
+            ...(typeof list.total === 'number' ? { total: list.total } : {}),
+            ...(typeof list.truncated === 'boolean' ? { truncated: list.truncated } : {}),
+            ...(typeof list.scanMs === 'number' ? { scanMs: list.scanMs } : {}),
+          };
+        }
+      } catch { /* the summary is an enhancement; observation still succeeds without it */ }
+    }
+
     const delivery = request.imageDelivery ?? 'full';
     const currentImage: GuiFrameImage | undefined = observation.image ? { ...observation.image } : undefined;
     const explicitBaseline = request.sinceFrameId !== undefined;

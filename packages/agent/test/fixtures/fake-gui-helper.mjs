@@ -6,7 +6,7 @@
 // Env switches:
 //   FAKE_GUI_HELPER_MODE   normal | session0 | password | crash-once | hang | big-frame | interrupt | paused | user_button
 //   FAKE_GUI_HELPER_FIND_MODE  normal | notfound | window-changed | password  (find_color)
-//   FAKE_GUI_HELPER_UIA_MODE   normal | notfound | window-changed | password  (uia_find)
+//   FAKE_GUI_HELPER_UIA_MODE   normal | notfound | window-changed | password  (uia_find, uia_list)
 //   FAKE_GUI_HELPER_LOG    append every received request as one JSON line
 //   FAKE_GUI_HELPER_STATE  marker file for crash-once
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
@@ -196,6 +196,26 @@ async function handle(req) {
       return send({
         ok: true, windowId: windowChanged ? '999999' : '123456', windowTitle: 'Notepad',
         windowMatched: !windowChanged, matches, visited: 12, scanMs: 0.9, session, ms: 2.1,
+      });
+    }
+    case 'uia_list': {
+      if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
+      const uiaMode = process.env.FAKE_GUI_HELPER_UIA_MODE ?? (mode === 'password' ? 'password' : 'normal');
+      const windowChanged = uiaMode === 'window-changed';
+      const controls = uiaMode === 'notfound' || windowChanged
+        ? []
+        : [
+          { name: '7', controlType: 'button', isPassword: false },
+          { name: '더하기', controlType: 'button', isPassword: false },
+          { name: '일치', controlType: 'button', isPassword: false },
+          ...(uiaMode === 'password' ? [{ name: 'secret123', controlType: 'edit', isPassword: true }] : []),
+        ];
+      const maxControls = Number.isInteger(req.maxControls) ? req.maxControls : controls.length;
+      const capped = controls.slice(0, Math.max(1, maxControls));
+      return send({
+        ok: true, windowId: windowChanged ? '999999' : '123456', windowTitle: 'Notepad', windowMatched: !windowChanged,
+        controls: capped, count: capped.length, total: controls.length, truncated: capped.length < controls.length,
+        visited: 12, scanMs: 0.8, session, ms: 1.7,
       });
     }
     default:
