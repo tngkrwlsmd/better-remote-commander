@@ -67,7 +67,7 @@ export async function verifyToken(dbPath,audience,auth,now=Date.now(),query,used
 
 }
 
-export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={},audit,query,navigationEnabled,unregisterEnabled=false,web}){
+export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketServer,reverseHub,clock=Date.now,maxConnections=128,mcpOptions={},audit,query,navigationEnabled,unregisterEnabled=false,web,privateWeb}){
  const base=new URL(publicBase).origin;
  const issuer=arcOAuthIssuer(publicBase,oauthIssuer);
  const hostNavigate=query&&navigationEnabled?async(b,name,args,authorization,invokeNative)=>{
@@ -118,6 +118,16 @@ export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketS
    return json(res,result.status,result.body);
   }catch(e){if(!res.headersSent)return json(res,e instanceof SyntaxError?400:503,{error:e instanceof SyntaxError?'invalid_request':'unregister_unavailable'});}
  }
+ function serveWeb(handler,req,res){
+  webPending++;let finished=false;
+  const done=()=>{if(!finished){finished=true;webPending--;}};
+  res.once('finish',done);res.once('close',done);
+  try{handler(req,res);}catch{if(!res.headersSent)json(res,503,{error:'request_unavailable'});else res.destroy();}
+ }
+ const privateServer=privateWeb?http.createServer({maxHeaderSize:16384},(req,res)=>{
+  if(draining)return json(res,503,{error:'relay_draining'});
+  serveWeb(privateWeb,req,res);
+ }):undefined;
  const server=http.createServer({maxHeaderSize:16384},(req,res)=>{
   let path;
   try{path=new URL(req.url??'/','http://127.0.0.1').pathname;}catch{return json(res,400,{error:'invalid_request'});}
@@ -143,30 +153,28 @@ export function createArcRelay({dbPath,publicBase,oauthIssuer,catalog,WebSocketS
    return;
   }
   if(web&&path!=='/arc/mcp'&&(path.startsWith('/arc/')||path==='/.well-known/oauth-authorization-server/arc')){
-   webPending++;let finished=false;
-   const done=()=>{if(!finished){finished=true;webPending--;}};
-   res.once('finish',done);res.once('close',done);
-   try{web(req,res);}catch{if(!res.headersSent)json(res,503,{error:'request_unavailable'});else res.destroy();}
-   return;
+   return serveWeb(web,req,res);
   }
   if(path!=='/arc/mcp')return json(res,404,{error:'not_found'});
   void mcp(req,res,route).catch(()=>{if(!res.headersSent)json(res,500,{error:'relay_error'});else res.destroy();});
  });
- server.headersTimeout=15000;
- server.requestTimeout=120000;
- server.maxConnections=maxConnections;
- server.on('clientError',(_err,socket)=>socket.destroy());
- const sockets=trackServerSockets(server);
+ const listeners=[server,privateServer].filter(Boolean).map(listener=>{
+  listener.headersTimeout=15000;
+  listener.requestTimeout=120000;
+  listener.maxConnections=maxConnections;
+  listener.on('clientError',(_err,socket)=>socket.destroy());
+  return [listener,trackServerSockets(listener)];
+ });
  hub.attach(server);
  const pendingCount=()=> (hub.pendingCount?.()??0)+unregisterPending+webPending;
- return {server,hub,
+ return {server,privateServer,hub,
   async prepareDeploy(){if(closing)return {ready:false,pending:pendingCount(),activeJobs:0,unknownDevices:0};draining=true;hub.beginDrain?.();try{const offlineDevices=await hub.offlineCount?.()??0;const pending=pendingCount();return {ready:pending===0,pending,activeJobs:0,unknownDevices:0,offlineDevices};}catch{return {ready:false,pending:pendingCount(),activeJobs:0,unknownDevices:1,offlineDevices:0};}},
   resume(){if(!closing){draining=false;hub.resume?.();}},
   close(){
    if(closing)return closing;
    draining=true;hub.beginDrain?.();
    closing=(async()=>{
-    const done=closeTrackedServer(server,sockets);
+    const done=Promise.all(listeners.map(([listener,sockets])=>closeTrackedServer(listener,sockets)));
     await waitForIdle(pendingCount,1500);
     hub.close?.();
     await done;
@@ -183,10 +191,13 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
  process.umask(0o077);
  const socket=process.env.ARC_AUTH_SOCKET,dbPath=process.env.ARC_AUTH_DB,navigationSocket=process.env.ARC_NAVIGATION_SOCKET;
  if(Boolean(socket)===Boolean(dbPath))throw Error('Configure exactly one ARC authority');
- let query,web,authorityStore,receiptTimer,stopUserSync=()=>{};
+ const privatePort=Number(process.env.ARC_PRIVATE_ADMIN_PORT);
+ let query,web,privateWeb,authorityStore,receiptTimer,stopUserSync=()=>{};
  const navIds=new Set((process.env.ARC_NAVIGATION_DEVICE_IDS??'').split(',').filter(Boolean));
  if(navigationSocket&&(!dbPath||!navIds.size||navIds.size>16||[...navIds].some(id=>!(/^[A-Za-z0-9_-]{1,80}$/.test(id)))))throw Error('Explicit ARC navigation device IDs required');
  if(dbPath){
+  const privateOrigin=process.env.ARC_PRIVATE_ADMIN_ORIGIN??process.env.ARC_BRC_ADMIN_ORIGIN;
+  if(!privateOrigin||!Number.isInteger(privatePort)||privatePort<1||privatePort>65535||privatePort===port)throw Error('Independent ARC requires a separate private admin listener');
   const secretPath=process.env.ARC_SESSION_SECRET_FILE;
   if(!secretPath||!lstatSync(secretPath).isFile()||(lstatSync(secretPath).mode&0o077)!==0)throw Error('Private ARC session secret file required');
   if(!lstatSync(dbPath).isFile()||(lstatSync(dbPath).mode&0o077)!==0)throw Error('Private prepared ARC database required');
@@ -209,7 +220,7 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
   const {pruneRemovalReceipts}=await import('brc-shared/device-unregister');
   pruneRemovalReceipts(authorityStore.db);
   receiptTimer=setInterval(()=>{try{pruneRemovalReceipts(authorityStore.db);}catch{console.error('ARC receipt housekeeping failed');}reconcileAccounts();},600000);receiptTimer.unref();
-  web=createArcWebAuthority(authorityStore,publicBase,readFileSync(secretPath,'utf8').trim()).app;
+  ({app:web,privateApp:privateWeb}=createArcWebAuthority(authorityStore,publicBase,readFileSync(secretPath,'utf8').trim(),privateOrigin));
   const bridge=navigationSocket?arcAuthClient(navigationSocket):undefined;
   const navigate=bridge?createArcNavigation(authorityStore.db,publicBase+'/arc/mcp',(owner,device,action)=>bridge('boundNavigate',owner,device,action)):undefined;
   const authority=createArcAuthority(authorityStore.db,publicBase+'/arc/mcp',navigate,reconcileAccounts);
@@ -225,7 +236,7 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
  const {WebSocketServer}=createRequire(import.meta.url)('ws');
  process.umask(0o077);
  const audit=createArcAudit(process.env.ARC_AUDIT_DB??'/run/arc-status/arc-audit.sqlite');
- const relay=createArcRelay({publicBase,oauthIssuer:dbPath?publicBase+'/arc':process.env.ARC_OAUTH_ISSUER,unregisterEnabled:!!dbPath||process.env.ARC_UNREGISTER_ROUTE==='1',catalog,WebSocketServer,audit,query,web,navigationEnabled:socket?()=>existsSync(join(dirname(socket),"mumu-navigation.json")):navigationSocket?id=>navIds.has(id):undefined});
+ const relay=createArcRelay({publicBase,oauthIssuer:dbPath?publicBase+'/arc':process.env.ARC_OAUTH_ISSUER,unregisterEnabled:!!dbPath||process.env.ARC_UNREGISTER_ROUTE==='1',catalog,WebSocketServer,audit,query,web,privateWeb,navigationEnabled:socket?()=>existsSync(join(dirname(socket),"mumu-navigation.json")):navigationSocket?id=>navIds.has(id):undefined});
  const {server,hub}=relay;
  const stopStatus=publishArcStatus(undefined,hub);
  server.once('close',stopStatus);
@@ -241,5 +252,6 @@ if(process.argv[1]&&existsSync(process.argv[1])&&import.meta.url===pathToFileURL
  }
  process.on('SIGTERM',stop);process.on('SIGINT',stop);
  const bind=arcBindAddress();
+ relay.privateServer?.listen(privatePort,bind,()=>console.log('ARC private operator listener ready'));
  server.listen(port,bind,()=>console.log('ARC Relay listening on '+bind+':'+port));
 }

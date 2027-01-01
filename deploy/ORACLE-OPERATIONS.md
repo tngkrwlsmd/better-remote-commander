@@ -17,7 +17,14 @@ flowchart LR
     H["Android ARC 앱"] -->|외부 방향 WSS| A
 ```
 
-BRC는 `/mcp`와 `/ws`, ARC는 `/arc/mcp`와 `/arc/connect`를 사용합니다. 관리자 경로는 공개 MCP 경로와 분리합니다. 실제 주소와 포트 매핑은 운영자가 관리합니다. 신규 예제에서 BRC 호스트 포트는 8788이고 ARC 호스트 포트는 8789(컨테이너 내부 8889)입니다. 배포 검증은 ARC의 실제 루프백 포트 매핑을 확인하며 기존 호스트 포트 8889도 지원합니다. BRC 관리 예제는 로컬 8790을 내부 3001로 연결합니다. 이 값들은 예제이며 현재 서버의 설정을 의미하지 않습니다.
+BRC는 `/mcp`와 `/ws`, ARC는 `/arc/mcp`와 `/arc/connect`를 사용합니다. 관리자 경로는 공개 MCP 경로와 분리합니다. 실제 주소와 포트 매핑은 운영자가 관리합니다. 신규 예제에서 BRC 호스트 포트는 8788이고 ARC 호스트 포트는 8789(컨테이너 내부 3000)입니다. 배포 검증은 ARC의 실제 루프백 포트 매핑을 확인하며 기존 호스트 포트 8889도 지원합니다. BRC 관리 예제는 로컬 8790을 내부 3001로 연결합니다. 이 값들은 예제이며 현재 서버의 설정을 의미하지 않습니다.
+
+### 독립 ARC 관리 포트
+
+- 공개 443의 `/arc`는 127.0.0.1:8789(컨테이너 3000)로 유지합니다. `/arc/admin`과 하위 경로는 로그인 여부와 관계없이 403을 반환합니다.
+- Tailnet 전용 8443의 기본 경로는 BRC 127.0.0.1:8790에 둡니다. `/arc`만 `http://127.0.0.1:8791/arc`에 연결합니다. 관리 리스너는 관리 경로, 로그인·로그아웃, UI 스크립트만 처리합니다.
+- 독립 ARC는 `ARC_PRIVATE_ADMIN_PORT=3001`과 HTTPS 관리 주소가 필요합니다. 관리 주소는 `ARC_PRIVATE_ADMIN_ORIGIN`을 우선하며 기본값은 `ARC_BRC_ADMIN_ORIGIN`입니다. 두 콘솔은 같은 8443 주소를 사용합니다.
+- 기존 8789 단일 포트 운영 설정은 `deploy-platform.py arc REVISION --arc-private-admin`으로 사전 검사합니다. 승인된 전환 시에만 `--apply`를 추가합니다. Tailscale 경로는 별도로 설정하고 양쪽 포트의 로그인 및 접근 제한을 확인합니다.
 
 ## 공개 소스와 실제 운영 설정 분리
 
@@ -159,4 +166,4 @@ flowchart LR
 - 새 OAuth 클라이언트의 접근 허용은 운영자가 ARC DB에서 `grant-client TARGET ARC_OWNER_ID CLIENT_ID ARC_RESOURCE read|full [DEVICE_ID...]`로 명시한 기기에만 부여합니다. 빈 기기 목록은 접근 금지입니다. 운영자의 명시적 승인 없이 전체 기기 권한을 부여하지 않습니다.
 - 새 MFA 로그인, 기기 재연결, 각 서비스의 토큰 상호 거부, 실사용 MuMu 탐색, 기존 BRC 연결, 공개 경로, Watchdog 및 복구 가능성을 확인합니다. 장애 발생 시 신규 쓰기를 차단한 후 두 서비스와 Funnel 설정을 함께 복구합니다. 전환 후 새 데이터가 발생했다면 기존 DB를 일방적으로 덮어쓰지 않습니다.
 - BRC 초대 회원가입으로 생성된 계정은 BRC DB의 `arc_user_sync_outbox`에 가입 트랜잭션과 함께 기록되고, ARC가 기존 비공개 Unix 권한 소켓의 `arcUsersPending`·`arcUserAck` 요청으로 가져와 자체 `users` 테이블에 같은 ID·사용자 이름·비밀번호 검증값·생성 시각으로 추가합니다. ARC가 중지되어 있으면 BRC 가입은 정상 완료되고 복구 후 따라잡으며, 같은 사용자 이름이나 ID가 ARC에 이미 있으면 덮어쓰지 않고 충돌로 기록합니다. 브라우저 세션, MFA, OAuth 클라이언트·토큰, 기기는 복사하거나 공유하지 않습니다.
-- ARC 관리자 콘솔은 `/arc/admin` 이하에 있으며 ARC 관리자 계정(`ARC_ADMIN_USER`, 기본 `admin`)으로 로그인한 경우에만 열립니다. 대시보드·사용자 계정·전체 ARC 기기·OAuth 클라이언트·전체 ARC API 키·서버 보안·클라이언트 접근 정책을 관리합니다. 관리자 콘솔 상단의 BRC 이동 링크는 `ARC_BRC_ADMIN_ORIGIN`(예: `https://relay.example.invalid:8443`)으로 지정하며, 비어 있으면 공개 주소를 사용합니다. 격리된 BRC의 상단 ARC 이동 링크는 공개 주소의 `/arc/manage`·`/arc/admin`을 가리킵니다.
+- ARC 관리자 콘솔은 `/arc/admin` 이하에 있으며 ARC 관리자 계정(`ARC_ADMIN_USER`, 기본 `admin`)으로 로그인한 경우에만 열립니다. 대시보드·사용자 계정·전체 ARC 기기·OAuth 클라이언트·전체 ARC API 키·서버 보안·클라이언트 접근 정책을 관리합니다. 관리자 콘솔 상단의 BRC 이동 링크는 `ARC_BRC_ADMIN_ORIGIN`(예: `https://relay.example.invalid:8443`)으로 지정하며, 비어 있으면 공개 주소를 사용합니다. 격리된 BRC의 상단 ARC 이동 링크는 사용자 화면에서는 공개 `/arc/manage`, 관리자 화면에서는 비공개 `:8443/arc/admin`을 가리킵니다.

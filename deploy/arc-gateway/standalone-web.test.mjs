@@ -420,3 +420,43 @@ test('ARC user connection access management uses the shared UI, stays within the
  } finally { server.closeAllConnections?.(); await new Promise((resolve) => server.close(resolve)); arc.close(); }
 });
 
+
+test('ARC private listener isolates management, keeps operator checks and validates the submitting origin',async()=>{
+ const store=new SqliteStore(':memory:');
+ const privateOrigin=publicBase+':8443';
+ const web=createArcWebAuthority(store,publicBase,randomBytes(32).toString('hex'),privateOrigin);
+ const pass=randomBytes(18).toString('hex');
+ store.createUser('admin',pass);
+ store.createUser('member',pass);
+ const relay=createArcRelay({publicBase,oauthIssuer:publicBase+'/arc',catalog,WebSocketServer,web:web.app,privateWeb:web.privateApp,query:async()=>true});
+ const listen=async server=>{server.listen(0,'127.0.0.1');await once(server,'listening');return 'http://127.0.0.1:'+server.address().port;};
+ try{
+  const pub=await listen(relay.server),priv=await listen(relay.privateServer);
+  const request=(url,path,cookie='',body,origin=privateOrigin)=>fetch(url+path,{redirect:'manual',method:body?'POST':'GET',headers:{cookie,origin,...(body?{'content-type':'application/x-www-form-urlencoded'}:{})},body:body?new URLSearchParams(body):undefined});
+  const login=async (username)=>{
+   const r=await request(priv,'/arc/auth/login','',{username,password:pass,returnTo:'/arc/admin'});
+   assert.equal(r.status,302);assert.equal(r.headers.get('location'),'/arc/admin');
+   return r.headers.get('set-cookie').split(';')[0];
+  };
+  assert.equal((await request(priv,'/arc/admin')).status,302);
+  assert.equal((await request(priv,'/arc/assets/ui.js')).status,200);
+  for(const path of ['/arc/mcp','/arc/enroll','/arc/connect','/arc/token'])assert.equal((await request(priv,path)).status,404);
+  const member=await login('member'),admin=await login('admin');
+  assert.equal((await request(priv,'/arc/admin',member)).status,403);
+  for(const path of ['/arc/admin','/arc/admin/','/arc/admin/accounts','/arc/admin/security/access','/arc/admin/clients','/arc/admin/devices','/arc/admin/apikeys']){
+   assert.equal((await request(pub,path,admin)).status,403);
+   assert.equal((await request(pub,path,'')).status,403);
+   assert.equal((await request(priv,path,admin)).status,200);
+  }
+  const page=await (await request(priv,'/arc/admin/security/access',admin)).text();
+  assert.ok(page.includes('href="'+publicBase+'/arc/manage"'));
+  assert.ok((await (await request(pub,'/arc/manage',admin)).text()).includes('href="'+privateOrigin+'/arc/admin"'));
+  const logout=await (await request(priv,'/arc/auth/logout',admin)).text();
+  const csrf=logout.match(/name="csrf" value="([^"]+)"/)?.[1];assert.ok(csrf);
+  assert.equal((await request(pub,'/arc/admin/clients/status',admin,{csrf},publicBase)).status,403);
+  assert.equal((await request(priv,'/arc/admin/clients/status',admin,{csrf},publicBase)).status,403);
+  assert.equal((await request(priv,'/arc/admin/clients/status',admin,{})).status,403);
+  assert.equal((await request(priv,'/arc/auth/logout',admin,{csrf})).status,302);
+  assert.equal((await request(priv,'/arc/admin',admin)).status,302);
+ }finally{await relay.close();store.close();}
+});

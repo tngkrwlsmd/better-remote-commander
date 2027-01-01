@@ -41,7 +41,7 @@ const UI_JS=`(() => {
 
 /** Independent ARC browser and OAuth authority. Only ARC paths are registered.
  * Store must be prepared offline, never point at the BRC runtime database. */
-export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secret:string){
+export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secret:string,privateOrigin?:string){
  if(secret.length<32)throw Error('ARC session secret requires at least 32 characters');
  const db=store.db;
  // ARC's users table has no role column: the operator is the configured ARC admin account (default "admin").
@@ -49,9 +49,24 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
  let brcAdminOrigin=publicOrigin;
  const configuredBrcAdmin=process.env.ARC_BRC_ADMIN_ORIGIN?.trim();
  if(configuredBrcAdmin){try{const u=new URL(configuredBrcAdmin);if(u.protocol==='https:'||u.protocol==='http:')brcAdminOrigin=u.origin;}catch{/* invalid override is ignored */}}
+ if(privateOrigin){
+  const u=new URL(privateOrigin);
+  if(u.protocol!=='https:'||u.origin!==privateOrigin||u.origin===new URL(publicOrigin).origin)throw Error('Invalid ARC private admin origin');
+ }
  const security=new SecurityState(db,secret);
  const sessions=new Sessions(secret,true,id=>security.epoch(id),db,{name:'arc_session',path:'/arc'});
  const app=express();app.disable('x-powered-by');app.set('trust proxy',false);
+ // Only the separate listener can mark a request. Neither Host nor proxy headers grant access.
+ const privateRequests=new WeakSet<Request>();
+ const privateApp=privateOrigin?express():undefined;
+ privateApp?.disable('x-powered-by');
+ privateApp?.use((req:Request,res:Response,next:NextFunction)=>{
+  if(!/^\/arc\/admin(?:\/|$)/i.test(req.path)&&![LOGIN,LOGOUT,'/arc/assets/ui.js'].includes(req.path))return res.sendStatus(404);
+  privateRequests.add(req);
+  next();
+ });
+ privateApp?.use(app);
+ app.use(ADMIN,(req,res,next)=>privateOrigin&&!privateRequests.has(req)?res.sendStatus(403):next());
  app.use(cookieParser());
  app.use((_req,res,next)=>{
   res.set({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'",'Referrer-Policy':'same-origin','Strict-Transport-Security':'max-age=31536000','Permissions-Policy':'camera=(), microphone=(), geolocation=()'});next();
@@ -61,14 +76,15 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
  app.use((req,_res,next)=>{
   const id=currentUser(req);if(!id)return next();
   const user=store.getUser(id);if(!user)return next();
-  arcWorkspace.run({username:user.username,path:req.path,operator:user.username===adminUsername,publicOrigin,brcAdminOrigin},next);
+  arcWorkspace.run({username:user.username,path:req.path,operator:user.username===adminUsername,publicOrigin,brcAdminOrigin,privateOrigin},next);
  });
- const sameOrigin=(req:Request)=>req.get('sec-fetch-site')!=='cross-site'&&req.get('sec-fetch-site')!=='same-site'&&(req.get('origin')===publicOrigin||(!req.get('origin')&&req.get('sec-fetch-site')==='same-origin'));
+ const sameOrigin=(req:Request)=>req.get('sec-fetch-site')!=='cross-site'&&req.get('sec-fetch-site')!=='same-site'&&(req.get('origin')===(privateRequests.has(req)?privateOrigin:publicOrigin)||(!req.get('origin')&&req.get('sec-fetch-site')==='same-origin'));
  const crossSite=(req:Request)=>!sameOrigin(req);
  const safeReturn=(v:unknown)=>{
   if(typeof v!=='string'||v.length>2048||!v.startsWith('/arc/')||v.includes('\\')||/[\x00-\x1f\x7f]/.test(v))return MANAGE;
   try{const u=new URL(v,publicOrigin);const adminPath=u.pathname===ADMIN||u.pathname.startsWith(ADMIN+'/');return u.origin===publicOrigin&&(adminPath||[MANAGE,CONSENT,KEYS,KEYS_DELETE,CONNECTIONS,PERSONAL,SESSIONS,LOGOUT].includes(u.pathname))?u.pathname+u.search:MANAGE;}catch{return MANAGE;}
  };
+ const loginReturn=(req:Request,v:unknown)=>{const path=safeReturn(v);const admin=/^\/arc\/admin(?:[/?]|$)/i.test(path);return privateRequests.has(req)?(admin?path:ADMIN):(privateOrigin&&admin?MANAGE:path);};
  const loginUrl=(ret:unknown)=>LOGIN+'?returnTo='+encodeURIComponent(safeReturn(ret));
  const requireLogin:RequestHandler=(req,res,next)=>currentUser(req)?next():res.redirect(loginUrl(req.originalUrl));
  const requireCsrf:RequestHandler=(req,res,next)=>!crossSite(req)&&sessions.verifyCsrf(req,req.body?.csrf)?next():res.sendStatus(403);
@@ -91,10 +107,10 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
  app.use(PAGE_PATHS,addFields);
  app.use(PAGE_PATHS,(req,res,next)=>{if(currentUser(req)&&(req.method==='GET'||(!crossSite(req)&&sessions.verifyCsrf(req,req.body?.csrf))))sessions.touch(req,req.method==='GET'?res:undefined);next();});
  app.get('/arc/assets/ui.js',(_req,res)=>res.type('application/javascript').send(UI_JS));
- app.get(LOGIN,(req,res)=>login(res,safeReturn(req.query.returnTo)));
+ app.get(LOGIN,(req,res)=>login(res,loginReturn(req,req.query.returnTo)));
  const accountFailures=new LoginLimiter(),ipFailures=new LoginLimiter(10);
  app.post(LOGIN,limit(20,240),(req,res)=>{
-  const ret=safeReturn(req.body?.returnTo);
+  const ret=loginReturn(req,req.body?.returnTo);
   if(crossSite(req))return login(res,ret,403,'요청 출처를 확인할 수 없습니다.');
   const username=typeof req.body?.username==='string'?req.body.username.slice(0,128):'',password=typeof req.body?.password==='string'?req.body.password:'',ip=req.socket.remoteAddress??'unknown';
   const key=ip+'|'+username.toLowerCase();
@@ -307,10 +323,11 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
 
  /* ---------- ARC admin console (operator only) ---------- */
  const operatorOnly:RequestHandler=(req,res,next)=>{
+  if(privateOrigin&&!privateRequests.has(req))return res.sendStatus(403);
   const id=currentUser(req);
   if(!id)return res.redirect(loginUrl(req.originalUrl));
   const user=store.getUser(id);
-  if(!user||user.username!==adminUsername)return res.status(403).type('html').send(arcMessagePage('접근 거부','관리자 로그인이 필요합니다.',MANAGE));
+  if(!user||user.username!==adminUsername)return res.status(403).type('html').send(arcMessagePage('접근 거부','관리자 로그인이 필요합니다.',privateOrigin?publicOrigin+MANAGE:MANAGE));
   return next();
  };
  const adminId=()=>String((db.prepare('SELECT id FROM users WHERE username=?').get(adminUsername) as {id:string}|undefined)?.id??'');
@@ -530,5 +547,5 @@ export function createArcWebAuthority(store:SqliteStore,publicOrigin:string,secr
  registerArcOwnerRoutes({app,db,currentUser,requireLogin,requireCsrf,rateLimit:limit(30,120),crossSite,publicUrl:publicOrigin,independent:true,renderLayout:(title,body,kind,lang)=>arcLayout(title,body,kind,lang)});
  app.use((_req,res)=>res.status(404).json({error:'not_found'}));
  app.use((err:unknown,_req:Request,res:Response,_next:NextFunction)=>{if(res.headersSent)return;const status=(err as {status?:number})?.status;res.status(status===413?413:status===400?400:503).json({error:'request_unavailable'});});
- return {app,security,sessions};
+ return {app,privateApp,security,sessions};
 }

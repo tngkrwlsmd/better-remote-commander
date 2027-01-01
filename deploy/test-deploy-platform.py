@@ -115,6 +115,15 @@ class Deployment(unittest.TestCase):
                          'services:\n  relay:\n    image: new\n    stop_grace_period: 60s\n')
         with self.assertRaises(d.Refused):d.replace_image('services:\n','new')
 
+    def test_private_arc_listener(self):
+        source=("    ports:\n    - 127.0.0.1:8789:3000\n    environment:\n"
+                "      ARC_RELAY_PORT: '3000'\n      ARC_AUTH_DB: /run/db\n      ARC_BRC_ADMIN_ORIGIN: https://example.test:8443\n")
+        updated=d.arc_private_admin_config(source)
+        self.assertEqual(updated.replace('    - 127.0.0.1:8791:3001\n','').replace("      ARC_PRIVATE_ADMIN_PORT: '3001'\n",''),source)
+        for invalid in [updated,source.replace('127.0.0.1','0.0.0.0'),source.replace('ARC_AUTH_DB','OTHER')]:
+            with self.assertRaises(d.Refused):d.arc_private_admin_config(invalid)
+        with self.assertRaises(d.Refused):d.verify_arc_admin({'NetworkSettings':{'Ports':{}}},8789)
+
     def test_arc_bridge_config_preserves_other_settings(self):
         old='services:\n  phone:\n    image: old\n    network_mode: host\n    environment:\n      ARC_AUTH_SOCKET: /run/arc-auth/auth.sock\n'
         new=d.arc_bridge_config(old)
