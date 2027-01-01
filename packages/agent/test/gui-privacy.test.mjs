@@ -17,7 +17,7 @@ function tempDir(prefix) {
 
 const { createRedactionPolicy } = await import('../dist/transport/privacy-policy.js');
 const { PrivacyManager } = await import('../dist/transport/privacy.js');
-const { markGuiRedactedResult, guiRedactionOf, setObservationPrivacy, observationPrivacyOf } = await import('../dist/transport/gui-redaction.js');
+const { markGuiRedactedResult, guiRedactionOf, preserveGuiRedaction, setObservationPrivacy, observationPrivacyOf } = await import('../dist/transport/gui-redaction.js');
 const { observationResult, withGuiTiming } = await import('../dist/tools/gui-tools.js');
 const { withCallContext } = await import('../dist/context.js');
 const { WindowsNativeDriver } = await import('../dist/runtime/gui-drivers/windows-native-driver.js');
@@ -241,6 +241,10 @@ test('gui-tools: observation privacy attestation survives observationResult + wi
   // Unredacted observation (imageRedacted:false) still brands as trusted but without image passthrough.
   const noImage = observationResult(setObservationPrivacy({ ...baseObservation }, { trustedGui: true, imageRedacted: false }));
   assert.equal(guiRedactionOf(noImage)?.imageRedacted, false);
+  // Spread copies (dispatcher callTool adds _meta) must preserve the attestation.
+  const dispatched = preserveGuiRedaction(marked, { ...marked, _meta: { ...(marked._meta ?? {}), callId: 'call-1', durationMs: 5 } });
+  assert.equal(guiRedactionOf(dispatched)?.imageRedacted, true);
+  assert.equal(dispatched._meta.callId, 'call-1');
 });
 
 function makeDriver(extraEnv = {}, extraOptions = {}) {

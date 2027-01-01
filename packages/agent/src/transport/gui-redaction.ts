@@ -29,6 +29,13 @@ export function guiRedactionOf(value: unknown): GuiRedactionAttestation | undefi
   return value && typeof value === 'object' ? resultAttestations.get(value as object) : undefined;
 }
 
+/** Re-attach the source result's attestation to a derived copy (spread copies drop WeakMap identity). */
+export function preserveGuiRedaction<T extends object>(source: unknown, copy: T): T {
+  const attestation = guiRedactionOf(source);
+  if (attestation) resultAttestations.set(copy, attestation);
+  return copy;
+}
+
 /** True only for attestations minted by `markGuiRedactedResult` in this process. */
 export function isTrustedGuiRedaction(value: unknown): value is GuiRedactionAttestation {
   return !!value && typeof value === 'object' && issuedAttestations.has(value as object);

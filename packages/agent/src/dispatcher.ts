@@ -9,6 +9,7 @@ import { recordToolFailure } from './runtime/failure-log.js';
 import { invalidateNavCaches } from './runtime/nav-cache.js';
 import { codingTools } from './tools/coding.js';
 import { setJobToolExecutor } from './tools/jobs.js';
+import { preserveGuiRedaction } from './transport/gui-redaction.js';
 
 type Args = Record<string, unknown>;
 const tools = new Map(codingTools.map(tool => [tool.definition.name, tool]));
@@ -47,7 +48,8 @@ export async function callTool(name: string, args: Args = {}): Promise<ToolResul
     void usageTracker.trackSuccess(activityName);
   }
   activity.tool(output.isError ? 'ERROR' : 'OK', activityName, context.id, durationMs, code);
-  return { ...output, _meta: { ...output._meta, callId: context.id, durationMs } };
+  // Keep the trusted GUI redaction attestation attached: the spread copy below drops WeakMap identity.
+  return preserveGuiRedaction(output, { ...output, _meta: { ...output._meta, callId: context.id, durationMs } });
 }
 
 setJobToolExecutor(async (name, args) => (await callTool(name, args)) as ServerResult);
