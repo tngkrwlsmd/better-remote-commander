@@ -493,6 +493,21 @@ async function ensureInstalledAgentRunning(installDir: string): Promise<boolean>
  * 임시 폴더에서 검증한 패키지를 설치 폴더 옆 스테이징으로 복사한 뒤 원자적으로 교체한다.
  * 검증 실패 시 기존 설치본을 백업에서 되돌린다.
  */
+/** Windows에서는 프로세스 종료 직후나 백신 검사 중 폴더 이름 바꾸기가 잠시 EPERM/EBUSY를 낼 수 있어 잠깐씩 다시 시도한다. */
+async function renameWithRetry(from: string, to: string): Promise<void> {
+  const attempts = process.platform === 'win32' ? 12 : 1;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (attempt >= attempts || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '')) throw error;
+      await sleep(250);
+    }
+  }
+}
+
 async function deployPreparedDirectory(preparedRoot: string, installDir: string, expectedVersion: string): Promise<{ backupPath: string | null; commit: () => Promise<void>; rollback: () => Promise<void> }> {
   const target = path.resolve(installDir).replace(/[\\/]+$/, '');
   const parent = path.dirname(target);
@@ -520,14 +535,14 @@ async function deployPreparedDirectory(preparedRoot: string, installDir: string,
       movedNew = false;
     }
     if (movedOld && !existsSync(target)) {
-      await rename(backup, target).catch(() => {});
+      await renameWithRetry(backup, target).catch(() => {});
       movedOld = false;
     }
   };
   try {
     await rm(backup, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
-    if (existsSync(target)) { await rename(target, backup); movedOld = true; }
-    await rename(staging, target);
+    if (existsSync(target)) { await renameWithRetry(target, backup); movedOld = true; }
+    await renameWithRetry(staging, target);
     movedNew = true;
     await retargetWindowsLinks(target, staging);
   } catch (error) {

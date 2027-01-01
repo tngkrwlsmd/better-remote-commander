@@ -186,7 +186,10 @@ export function stopAgentProcess(options: StopAgentOptions = {}): number[] {
         env: { ...process.env, BRC_STOP_EXCLUDE_PID: String(exclude), BRC_STOP_INSTALL_DIR: installDir ?? '' },
         encoding: 'utf8', timeout: 30000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
       }).trim();
-      return output ? output.split(',').map((s) => Number(s)).filter((n) => Number.isInteger(n) && n > 0) : [];
+      const pids = output ? output.split(',').map((s) => Number(s)).filter((n) => Number.isInteger(n) && n > 0) : [];
+      // Stop-Process는 종료가 끝나기 전에 반환할 수 있다. 폴더 교체 전에 종료를 잠시 기다린다.
+      waitForProcessExit(pids, 5000);
+      return pids;
     } catch {
       return [];
     }
@@ -361,6 +364,14 @@ export function runningAgentPids(options: StopAgentOptions = {}): number[] {
     }
   }
   return [];
+}
+
+function waitForProcessExit(pids: number[], timeoutMs: number): void {
+  if (pids.length === 0) return;
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const sleep = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && pids.some(alive)) Atomics.wait(sleep, 0, 0, 50);
 }
 
 function signalAndWait(pids: number[]): number[] {
