@@ -88,7 +88,7 @@ export function loadConfig(): RelayConfig {
     sessionSecret: env.BRC_SESSION_SECRET ?? '',
     adminUser: env.BRC_ADMIN_USER ?? 'admin',
     adminPassword: env.BRC_ADMIN_PASSWORD ?? '',
-    relayVersion: '2.0.21',
+    relayVersion: '2.0.22',
     privateAdminPort: env.BRC_PRIVATE_ADMIN_PORT ? Number(env.BRC_PRIVATE_ADMIN_PORT) : undefined,
     privateAdminOrigin: env.BRC_PRIVATE_ADMIN_ORIGIN,
   };
