@@ -17,6 +17,7 @@ import { isMutatingTool, runExclusiveMutation } from '../runtime/mutations.js';
 import { PrivacyManager } from './privacy.js';
 import { PluginAdmin } from './plugin-admin.js';
 import { boundedAgentFrame } from './result-budget.js';
+import { guiRedactionOf, type GuiRedactionAttestation } from './gui-redaction.js';
 
 export interface WsClientOptions {
   relayUrl: string;          // https://host or wss://host
@@ -204,8 +205,8 @@ export class WsClient {
     let started: number | undefined;
     const relayTimeoutMs = Math.min(Number(msg.timeoutMs) > 0 ? Number(msg.timeoutMs) : DEFAULTS.callTimeoutMs, 600_000);
     const privacyStamp=this.privacy.stamp(), privacyEnabled=this.privacy.isEnabled();
-    const reply = async (result: ToolResult) => {
-      if(this.privacy.needsProtection(privacyStamp,privacyEnabled)) result=await this.privacy.protect(result);
+    const reply = async (result: ToolResult, guiRedaction?: GuiRedactionAttestation) => {
+      if(this.privacy.needsProtection(privacyStamp,privacyEnabled)) result=await this.privacy.protect(result, guiRedaction ? { guiRedaction } : {});
       if (process.env.BRC_DEBUG === '1') {
         const detail = result.structuredContent;
         const durationMs = result._meta?.durationMs;
@@ -243,7 +244,10 @@ export class WsClient {
       const deadline = Date.now() + timeout;
       const run = (signal: AbortSignal) => {
         started = performance.now();
-        return withCallContext({ id: msg.id, client: msg.client ?? null, remote: true, signal, deadline }, async () => {
+        // While Protection Mode applies to this call, GUI capture may request per-region box
+        // redaction from the local PII worker through this guard (fail-closed when it is down).
+        const privacy = this.privacy.needsProtection(privacyStamp, privacyEnabled) ? this.privacy.guard() : undefined;
+        return withCallContext({ id: msg.id, client: msg.client ?? null, remote: true, signal, deadline, ...(privacy ? { privacy } : {}) }, async () => {
           return this.opts.callTool(msg.tool, msg.args ?? {});
         });
       };
@@ -253,8 +257,10 @@ export class WsClient {
       let result = (msg.tool === 'jobs' && msg.args?.action === 'cancel')
         ? await run(controller.signal)
         : await this.scheduler.run(msg.id, msg.tool, timeout, execute);
+      // Read the trusted redaction attestation before the spread copy below drops WeakMap identity.
+      const guiRedaction = guiRedactionOf(result);
       if (result && typeof result === 'object') result = { ...(result as object), _meta: { ...((result as { _meta?: object })._meta), agentQueueMs: Math.max(0, Math.round((started ?? received) - received)) } };
-      await reply(result as ToolResult);
+      await reply(result as ToolResult, guiRedaction);
     } catch (err) {
       await reply(failure(err, msg.id));
     } finally { this.inflight.delete(msg.id); this.callsInFlight--; }

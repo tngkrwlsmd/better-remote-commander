@@ -773,6 +773,9 @@ pub fn match_uia_nodes(nodes: &[UiaNode], query: &UiaQuery) -> Vec<UiaMatch> {
 pub struct UiaListQuery {
     pub window_id: Option<String>,
     pub max_controls: usize,
+    /// Include screen-pixel bounds (`x`,`y`,`width`,`height`) per control and keep same-named
+    /// controls distinct. Used by the agent's privacy redaction pass to know which regions to box.
+    pub include_bounds: bool,
 }
 
 impl UiaListQuery {
@@ -792,7 +795,12 @@ impl UiaListQuery {
             Some(n) if (1..=MAX_UIA_LIST_CONTROLS_CAP as i64).contains(&n) => n as usize,
             Some(_) => return Err(invalid(format!("'maxControls' must be an integer 1-{}", MAX_UIA_LIST_CONTROLS_CAP))),
         };
-        Ok(Self { window_id, max_controls })
+        let include_bounds = match req.get("includeBounds") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(invalid("'includeBounds' must be a boolean")),
+        };
+        Ok(Self { window_id, max_controls, include_bounds })
     }
 }
 
@@ -802,6 +810,10 @@ pub struct UiaSummaryItem {
     pub name: String,
     pub control_type: String,
     pub is_password: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -819,7 +831,7 @@ pub struct UiaSummary {
 #[cfg_attr(all(not(windows), not(test)), allow(dead_code))]
 pub fn summarize_uia_nodes(nodes: &[UiaNode], query: &UiaListQuery) -> UiaSummary {
     let mut candidates: Vec<(i32, i32, UiaSummaryItem)> = Vec::new();
-    let mut seen: std::collections::HashSet<(String, String, bool)> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<(String, String, bool, i32, i32, i32, i32)> = std::collections::HashSet::new();
     for node in nodes {
         if !node.enabled || node.offscreen || node.width <= 0 || node.height <= 0 {
             continue;
@@ -842,8 +854,19 @@ pub fn summarize_uia_nodes(nodes: &[UiaNode], query: &UiaListQuery) -> UiaSummar
             name: name.clone(),
             control_type: node.control_type.clone(),
             is_password: node.is_password,
+            x: node.x,
+            y: node.y,
+            width: node.width,
+            height: node.height,
         };
-        if !seen.insert((name, node.control_type.clone(), node.is_password)) {
+        // With bounds requested, same-named controls at different places stay distinct so every
+        // PII-labelled region gets its own redaction rectangle (the plain summary dedupes by name).
+        let key = if query.include_bounds {
+            (name, node.control_type.clone(), node.is_password, node.x, node.y, node.width, node.height)
+        } else {
+            (name, node.control_type.clone(), node.is_password, 0, 0, 0, 0)
+        };
+        if !seen.insert(key) {
             continue;
         }
         candidates.push((node.y, node.x, item));
@@ -1296,7 +1319,7 @@ mod tests {
             hidden,
             disabled,
         ];
-        let summary = summarize_uia_nodes(&nodes, &UiaListQuery { window_id: None, max_controls: 40 });
+        let summary = summarize_uia_nodes(&nodes, &UiaListQuery { window_id: None, max_controls: 40, include_bounds: false });
         let names: Vec<&str> = summary.controls.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["[password]", "더하기", "7", "일치"]);
         assert_eq!(summary.total, 4);
@@ -1306,7 +1329,7 @@ mod tests {
         assert!(!names.iter().any(|name| name.contains("비밀번호")), "password field names are masked");
 
         // Count cap.
-        let capped = summarize_uia_nodes(&nodes, &UiaListQuery { window_id: None, max_controls: 2 });
+        let capped = summarize_uia_nodes(&nodes, &UiaListQuery { window_id: None, max_controls: 2, include_bounds: false });
         assert_eq!(capped.controls.len(), 2);
         assert_eq!(capped.total, 4);
         assert!(capped.truncated);
@@ -1315,7 +1338,7 @@ mod tests {
         let long_nodes: Vec<UiaNode> = (0..30)
             .map(|i| node(&format!("{}{}", "가".repeat(78), i), "button", 0, i * 10, 50, 8))
             .collect();
-        let byte_capped = summarize_uia_nodes(&long_nodes, &UiaListQuery { window_id: None, max_controls: 64 });
+        let byte_capped = summarize_uia_nodes(&long_nodes, &UiaListQuery { window_id: None, max_controls: 64, include_bounds: false });
         assert!(byte_capped.controls.len() < 30);
         assert!(byte_capped.truncated);
         let estimated: usize = byte_capped.controls.iter().map(|c| c.name.len() + c.control_type.len() + 32).sum();
@@ -1329,14 +1352,17 @@ mod tests {
         let q = UiaListQuery::from_json(&serde_json::json!({})).unwrap();
         assert_eq!(q.window_id, None);
         assert_eq!(q.max_controls, DEFAULT_UIA_LIST_MAX_CONTROLS);
-        let full = UiaListQuery::from_json(&serde_json::json!({ "windowId": "123456", "maxControls": 64 })).unwrap();
+        assert_eq!(q.include_bounds, false);
+        let full = UiaListQuery::from_json(&serde_json::json!({ "windowId": "123456", "maxControls": 64, "includeBounds": true })).unwrap();
         assert_eq!(full.window_id.as_deref(), Some("123456"));
         assert_eq!(full.max_controls, 64);
+        assert_eq!(full.include_bounds, true);
         for bad in [
             serde_json::json!({ "windowId": "abc" }),
             serde_json::json!({ "maxControls": 0 }),
             serde_json::json!({ "maxControls": 65 }),
             serde_json::json!({ "maxControls": "ten" }),
+            serde_json::json!({ "includeBounds": "yes" }),
         ] {
             let err = UiaListQuery::from_json(&bad).unwrap_err();
             assert_eq!(err.code, "INVALID_ARGUMENT", "{:?}", bad);

@@ -4,7 +4,7 @@ use std::time::Instant;
 use crate::encode::{bgra_to_bgr24, encode_bgr24};
 use crate::hash::{frame_id, sha256_hex};
 use crate::protocol::HelperError;
-use crate::rect::{normalize_dirty_rects, Rect};
+use crate::rect::{normalize_dirty_rects, normalize_redact_rects, paint_redaction_rects, Rect};
 
 const MAX_DIRTY_RECTS: usize = 64;
 
@@ -89,6 +89,9 @@ struct EncodedCache {
 struct FrameCache {
     width: u32,
     height: u32,
+    /// SHA-256 of the raw (unredacted) desktop pixels, used only to detect desktop changes.
+    raw_hash: String,
+    /// SHA-256 of the frame returned by the most recent capture (redacted when privacy boxes apply).
     screen_hash: String,
     frame_id: String,
     pixels: Vec<u8>,
@@ -114,6 +117,33 @@ pub struct CaptureResult {
     pub capture_ms: f64,
     pub encode_ms: f64,
     pub total_ms: f64,
+    /// True when the capture was made under a privacy redaction request (even with zero boxes).
+    pub redaction_applied: bool,
+    /// Normalized opaque-box rectangles painted into the frame before hashing/encoding.
+    pub redaction_rects: Vec<Rect>,
+    pub redaction_fingerprint: String,
+}
+
+/// Stable fingerprint of the applied redaction rectangles: two captures with the same boxes share
+/// the encoded cache entry, and an unredacted capture can never reuse a redacted JPEG (or the
+/// reverse). Order-independent so UIA scan order does not defeat the cache.
+#[cfg_attr(all(not(windows), not(test)), allow(dead_code))]
+fn redaction_fingerprint(rects: &[Rect]) -> String {
+    if rects.is_empty() {
+        return "privacy-empty".to_string();
+    }
+    let mut lines: Vec<String> = rects
+        .iter()
+        .map(|r| format!("{}x{}@{},{}", r.width, r.height, r.x, r.y))
+        .collect();
+    lines.sort();
+    lines.dedup();
+    format!("privacy:{}", sha256_hex(lines.join(";").as_bytes()))
+}
+
+#[cfg_attr(all(not(windows), not(test)), allow(dead_code))]
+fn encode_cache_key(format: &str, quality: u8, redaction_fp: &str) -> String {
+    format!("{}:{}:r:{}", format, quality, redaction_fp)
 }
 
 pub struct Capture {
@@ -169,10 +199,22 @@ impl Capture {
     }
 
     /// Capture the primary screen. `format` is `jpeg` (default) or `png`; `quality` is 1-100.
-    pub fn capture(&mut self, format: &str, quality: u8, include_image: bool) -> Result<CaptureResult, HelperError> {
+    ///
+    /// `redaction`: `None` for an ordinary capture, or `Some(raw_rects)` for a privacy-protected
+    /// capture (`raw_rects` are screen-pixel `(left, top, right, bottom)` boxes, clamped to the
+    /// frame; an empty slice still marks the capture as privacy-protected). Solid opaque black
+    /// rectangles are painted over the boxes in the BGRA framebuffer BEFORE hashing and WIC JPEG
+    /// encoding, so neither the encoded image nor `screenHash`/`frameId` reveals masked pixels.
+    pub fn capture(
+        &mut self,
+        format: &str,
+        quality: u8,
+        include_image: bool,
+        redaction: Option<&[(i32, i32, i32, i32)]>,
+    ) -> Result<CaptureResult, HelperError> {
         #[cfg(not(windows))]
         {
-            let _ = (format, quality, include_image);
+            let _ = (format, quality, include_image, redaction);
             return Err(HelperError::new("GUI_UNSUPPORTED", "screen capture requires the Windows helper"));
         }
         #[cfg(windows)]
@@ -223,30 +265,72 @@ impl Capture {
                 }
             }
 
-            let (width, height, screen_hash, changed, dirty) = if let Some((w, h, pixels, dirty_raw)) = new_frame {
-                let screen_hash = sha256_hex(&pixels);
-                let changed = self.last.as_ref().map(|l| l.screen_hash != screen_hash).unwrap_or(true);
-                let dirty = if !changed {
+            let prev_returned = self.last.as_ref().map(|l| l.screen_hash.clone()).unwrap_or_default();
+            let (width, height, raw_hash, raw_changed, dxgi_dirty) = if let Some((w, h, pixels, dirty_raw)) = new_frame {
+                let raw_hash = sha256_hex(&pixels);
+                let raw_changed = self.last.as_ref().map(|l| l.raw_hash != raw_hash).unwrap_or(true);
+                let dirty = if !raw_changed {
                     Vec::new()
                 } else if dirty_raw.is_empty() {
                     vec![Rect { x: 0, y: 0, width: w as i32, height: h as i32 }]
                 } else {
                     normalize_dirty_rects(&dirty_raw, w as i32, h as i32, MAX_DIRTY_RECTS)
                 };
-                let frame_id = frame_id(&screen_hash);
                 self.last = Some(FrameCache {
                     width: w,
                     height: h,
-                    screen_hash: screen_hash.clone(),
-                    frame_id: frame_id.clone(),
+                    raw_hash: raw_hash.clone(),
+                    screen_hash: String::new(),
+                    frame_id: String::new(),
                     pixels,
                     encoded: None,
                 });
-                (w, h, screen_hash, changed, dirty)
+                (w, h, raw_hash, raw_changed, dirty)
             } else {
                 let last = self.last.as_ref().ok_or_else(|| HelperError::new("GUI_CAPTURE_FAILED", "no frame available"))?;
-                (last.width, last.height, last.screen_hash.clone(), false, Vec::new())
+                (last.width, last.height, last.raw_hash.clone(), false, Vec::new())
             };
+
+            // Privacy redaction: normalize boxes against this frame, then paint them into a copy
+            // of the raw pixels so the cached raw frame stays reusable for unredacted captures.
+            let redaction_applied = redaction.is_some();
+            let redact_rects: Vec<Rect> = match redaction {
+                Some(raw) if !raw.is_empty() => normalize_redact_rects(raw, width as i32, height as i32),
+                _ => Vec::new(),
+            };
+            let redaction_fp = redaction_fingerprint(&redact_rects);
+            let redacted_pixels: Option<Vec<u8>> = if redact_rects.is_empty() {
+                None
+            } else {
+                let last = self.last.as_ref().ok_or_else(|| HelperError::new("GUI_CAPTURE_FAILED", "no frame available"))?;
+                let mut copy = last.pixels.clone();
+                paint_redaction_rects(&mut copy, width, height, &redact_rects);
+                Some(copy)
+            };
+            // The returned hash covers what the caller will actually see (redacted pixels when a
+            // privacy box applies), and `changed` compares against the previous returned frame.
+            let screen_hash = match &redacted_pixels {
+                Some(redacted) => sha256_hex(redacted),
+                None => raw_hash,
+            };
+            let frame_id = frame_id(&screen_hash);
+            let changed = prev_returned != screen_hash;
+            let dirty = if changed {
+                if !dxgi_dirty.is_empty() {
+                    dxgi_dirty
+                } else if raw_changed {
+                    vec![Rect { x: 0, y: 0, width: width as i32, height: height as i32 }]
+                } else {
+                    // Only the privacy boxes changed; the redacted regions are the change.
+                    redact_rects.clone()
+                }
+            } else {
+                Vec::new()
+            };
+            if let Some(last) = self.last.as_mut() {
+                last.screen_hash = screen_hash.clone();
+                last.frame_id = frame_id.clone();
+            }
 
             let encode_start = Instant::now();
             let mut encode_ms = 0.0;
@@ -254,7 +338,8 @@ impl Capture {
             let mut has_payload = false;
             let mut payload: Option<Vec<u8>> = None;
             let mut payload_bytes = 0usize;
-            let key = format!("{}:{}", format, quality);
+            // Redacted and unredacted frames never share an encoded cache entry.
+            let key = encode_cache_key(format, quality, &redaction_fp);
             if include_image {
                 let cached_bytes = self.last.as_ref().and_then(|l| {
                     if let Some(enc) = l.encoded.as_ref() {
@@ -271,7 +356,8 @@ impl Capture {
                     payload = Some(bytes);
                 } else {
                     let last = self.last.as_ref().ok_or_else(|| HelperError::new("GUI_CAPTURE_FAILED", "no frame available"))?;
-                    let bgr = bgra_to_bgr24(&last.pixels, width, height);
+                    let pixels_for_encode: &[u8] = redacted_pixels.as_deref().unwrap_or(&last.pixels);
+                    let bgr = bgra_to_bgr24(pixels_for_encode, width, height);
                     let bytes = encode_bgr24(&bgr, width, height, format, quality)?;
                     encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
                     payload_bytes = bytes.len();
@@ -282,7 +368,6 @@ impl Capture {
                     payload = Some(bytes);
                 }
             }
-            let frame_id = self.last.as_ref().map(|l| l.frame_id.clone()).unwrap_or_default();
             let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
             Ok(CaptureResult {
                 width,
@@ -303,6 +388,9 @@ impl Capture {
                 capture_ms,
                 encode_ms,
                 total_ms,
+                redaction_applied,
+                redaction_rects: redact_rects,
+                redaction_fingerprint: redaction_fp,
             })
         }
     }
@@ -557,7 +645,32 @@ mod gdi {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_black_frame, ConsumedFrames};
+    use super::{encode_cache_key, is_black_frame, redaction_fingerprint, ConsumedFrames};
+    use crate::rect::Rect;
+
+    #[test]
+    fn redaction_fingerprint_is_stable_order_independent_and_separate_from_unredacted() {
+        let a = Rect { x: 1, y: 2, width: 3, height: 4 };
+        let b = Rect { x: 10, y: 20, width: 30, height: 40 };
+        let fp_ab = redaction_fingerprint(&[a, b]);
+        let fp_ba = redaction_fingerprint(&[b, a]);
+        assert_eq!(fp_ab, fp_ba);
+        assert_ne!(fp_ab, redaction_fingerprint(&[a]));
+        assert_eq!(redaction_fingerprint(&[]), "privacy-empty");
+        assert_ne!(redaction_fingerprint(&[]), fp_ab);
+    }
+
+    #[test]
+    fn encoded_cache_key_never_mixes_redacted_and_unredacted_frames() {
+        let plain = encode_cache_key("jpeg", 75, "none");
+        let privacy_empty = encode_cache_key("jpeg", 75, &redaction_fingerprint(&[]));
+        let boxed = encode_cache_key("jpeg", 75, &redaction_fingerprint(&[Rect { x: 0, y: 0, width: 5, height: 5 }]));
+        assert_ne!(plain, privacy_empty);
+        assert_ne!(plain, boxed);
+        assert_ne!(privacy_empty, boxed);
+        assert_ne!(plain, encode_cache_key("png", 75, "none"));
+        assert_ne!(plain, encode_cache_key("jpeg", 80, "none"));
+    }
 
     #[test]
     fn probe_frame_is_kept_for_the_next_capture() {

@@ -254,6 +254,50 @@ impl UiaProbe {
         }
     }
 
+    /// Bounding rectangles of every `IsPassword=true` control in the foreground window, for
+    /// privacy-protected captures. Only the UIA IsPassword flag and the bounding rectangle are
+    /// read: a control Value is never requested. Returns `(rects, scanned)` where `scanned` is
+    /// false when UIA or the foreground window was unavailable.
+    pub fn password_rects(&mut self) -> (Vec<Rect>, bool) {
+        use windows::Win32::UI::Accessibility::TreeScope_Descendants;
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_invalid() {
+            return (Vec::new(), false);
+        }
+        let Some(automation) = self.automation() else {
+            return (Vec::new(), false);
+        };
+        unsafe {
+            let Ok(root) = automation.ElementFromHandle(hwnd) else {
+                return (Vec::new(), false);
+            };
+            let Ok(condition) = automation.CreateTrueCondition() else {
+                return (Vec::new(), false);
+            };
+            let Ok(found) = root.FindAll(TreeScope_Descendants, &condition) else {
+                return (Vec::new(), false);
+            };
+            let count = found.Length().unwrap_or(0).max(0) as usize;
+            let limit = count.min(UIA_FIND_MAX_ELEMENTS);
+            let mut rects: Vec<Rect> = Vec::new();
+            for i in 0..limit {
+                let Ok(element) = found.GetElement(i as i32) else { continue };
+                let is_password = element.CurrentIsPassword().map(|flag| flag.as_bool()).unwrap_or(false);
+                if !is_password {
+                    continue;
+                }
+                let rc = element.CurrentBoundingRectangle().unwrap_or_default();
+                let width = (rc.right - rc.left).max(0);
+                let height = (rc.bottom - rc.top).max(0);
+                if width > 0 && height > 0 {
+                    rects.push(Rect { x: rc.left, y: rc.top, width, height });
+                }
+            }
+            (rects, true)
+        }
+    }
+
     /// Bounded, secret-safe summary of the foreground window's visible, enabled interactive
     /// controls (control type + name only; password fields masked; no Value is ever read).
     pub fn list(&mut self, query: &UiaListQuery) -> Result<UiaListResult, HelperError> {
@@ -304,6 +348,10 @@ impl UiaProbe {
 
     pub fn list(&mut self, _query: &UiaListQuery) -> Result<UiaListResult, HelperError> {
         Err(HelperError::new("GUI_UNSUPPORTED", "UIA control listing requires the Windows helper"))
+    }
+
+    pub fn password_rects(&mut self) -> (Vec<Rect>, bool) {
+        (Vec::new(), false)
     }
 }
 

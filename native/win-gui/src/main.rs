@@ -290,12 +290,49 @@ fn handle_capture(request: &Value, state: &mut HelperState, started: Instant) ->
     let quality = request.get("quality").and_then(|v| v.as_u64()).unwrap_or(75).clamp(1, 100) as u8;
     let include_image = request.get("includeImage").and_then(|v| v.as_bool()).unwrap_or(true);
     let (w, h, scale, cursor) = uia::screen_info();
-    match state.capture.capture(format, quality, include_image) {
+
+    // Privacy-protected capture: `redactRects: [{x,y,w,h}]` are opaque boxes painted into the
+    // framebuffer before hashing/JPEG encoding; `redactPasswords: true` additionally boxes every
+    // foreground `IsPassword` control (bounds only; the helper never reads a password value).
+    let mut redaction_requested = false;
+    let mut redact_raw: Vec<(i32, i32, i32, i32)> = Vec::new();
+    if let Some(value) = request.get("redactRects") {
+        if !value.is_array() {
+            return error_response(HelperError::new("INVALID_ARGUMENT", "'redactRects' must be an array of {x,y,w,h} rectangles"), json!({ "session": info.to_json() }));
+        }
+        redaction_requested = true;
+        redact_raw = rect::parse_redact_rects(value);
+    }
+    let redact_passwords = request.get("redactPasswords").and_then(|v| v.as_bool()) == Some(true);
+    if redact_passwords {
+        redaction_requested = true;
+    }
+    let mut password_scan: Option<bool> = None;
+    let mut password_rects_count = 0usize;
+    if redact_passwords {
+        let (password_rects, scanned) = state.uia.password_rects();
+        password_scan = Some(scanned);
+        password_rects_count = password_rects.len();
+        for r in password_rects {
+            redact_raw.push((r.x, r.y, r.x.saturating_add(r.width), r.y.saturating_add(r.height)));
+        }
+    }
+    let redaction = if redaction_requested { Some(redact_raw.as_slice()) } else { None };
+    match state.capture.capture(format, quality, include_image, redaction) {
         Ok(result) => {
             let fg = state.uia.probe();
             let mut header = Map::new();
             header.insert("ok".into(), Value::Bool(true));
             fg.write_into(&mut header);
+            header.insert("redacted".into(), Value::Bool(result.redaction_applied));
+            header.insert("redaction".into(), json!({
+                "requested": redaction_requested,
+                "applied": result.redaction_applied,
+                "rects": rect::rects_json(&result.redaction_rects),
+                "fingerprint": result.redaction_fingerprint,
+                "passwordScan": password_scan,
+                "passwordRects": password_rects_count,
+            }));
             header.insert("width".into(), json!(result.width));
             header.insert("height".into(), json!(result.height));
             header.insert("format".into(), json!(result.format));
@@ -339,7 +376,7 @@ fn handle_find_color(request: &Value, state: &mut HelperState, started: Instant)
     // Reuse the capture path with includeImage=false: DXGI/GDI grab + frame hash/cache update,
     // no WIC encoding. A probe-consumed frame is preserved and a cached frame reused when the
     // desktop did not change, so repeated reflex scans pay only the pixel grab + scan.
-    let captured = match state.capture.capture("jpeg", 75, false) {
+    let captured = match state.capture.capture("jpeg", 75, false, None) {
         Ok(result) => result,
         Err(err) => return error_response(err, json!({ "session": info.to_json() })),
     };
@@ -456,16 +493,26 @@ fn handle_uia_list(request: &Value, state: &mut HelperState, started: Instant) -
     match state.uia.list(&query) {
         Ok(found) => {
             let scan_ms = ms(scan_started);
+            let include_bounds = query.include_bounds;
             let controls: Vec<Value> = found
                 .summary
                 .controls
                 .iter()
                 .map(|control| {
-                    json!({
+                    let mut item = json!({
                         "name": control.name,
                         "controlType": control.control_type,
                         "isPassword": control.is_password,
-                    })
+                    });
+                    if include_bounds {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("x".into(), json!(control.x));
+                            obj.insert("y".into(), json!(control.y));
+                            obj.insert("width".into(), json!(control.width));
+                            obj.insert("height".into(), json!(control.height));
+                        }
+                    }
+                    item
                 })
                 .collect();
             let mut obj = Map::new();
@@ -473,6 +520,7 @@ fn handle_uia_list(request: &Value, state: &mut HelperState, started: Instant) -
             obj.insert("windowId".into(), Value::String(found.window_id));
             obj.insert("windowTitle".into(), Value::String(found.window_title));
             obj.insert("windowMatched".into(), Value::Bool(found.window_matched));
+            obj.insert("includeBounds".into(), Value::Bool(include_bounds));
             obj.insert("controls".into(), Value::Array(controls));
             obj.insert("count".into(), json!(found.summary.controls.len()));
             obj.insert("total".into(), json!(found.summary.total));
@@ -646,7 +694,7 @@ fn run_bench(iterations: usize) -> Value {
         probe_ms.push(t.elapsed().as_secs_f64() * 1000.0);
 
         let t = Instant::now();
-        match state.capture.capture("jpeg", 75, true) {
+        match state.capture.capture("jpeg", 75, true, None) {
             Ok(result) => {
                 capture_ms.push(result.capture_ms);
                 encode_ms.push(result.encode_ms);
@@ -659,7 +707,7 @@ fn run_bench(iterations: usize) -> Value {
             }
         }
         let t = Instant::now();
-        if let Ok(result) = state.capture.capture("jpeg", 75, true) {
+        if let Ok(result) = state.capture.capture("jpeg", 75, true, None) {
             unchanged_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             if result.changed {
                 // A changed screen is a fresh capture, not the unchanged fast path.

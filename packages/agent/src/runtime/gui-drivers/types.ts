@@ -220,6 +220,8 @@ export interface GuiUiaResult {
 export interface GuiUiaListQuery {
   windowId?: string;
   maxControls?: number;
+  /** Include screen-pixel bounds per control (privacy redaction pass); default false. */
+  includeBounds?: boolean;
 }
 
 /** One entry of the secret-safe control summary: control type + name only, never a value. */
@@ -227,6 +229,8 @@ export interface GuiUiaControl {
   name: string;
   controlType: string;
   isPassword: boolean;
+  /** Screen-pixel bounds when the driver was asked for `includeBounds`. */
+  bounds?: GuiRect;
 }
 
 export interface GuiUiaListResult {

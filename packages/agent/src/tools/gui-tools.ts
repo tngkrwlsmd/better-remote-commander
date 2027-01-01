@@ -18,6 +18,7 @@ import type { ContentBlock, ToolResult } from 'brc-shared';
 import { GUI_LIMITS, scanGuiSensitivity } from 'brc-shared';
 import { checkCancelled, getCallContext } from '../context.js';
 import { maxResultFrameBytes } from '../transport/result-budget.js';
+import { guiRedactionOf, markGuiRedactedResult, observationPrivacyOf } from '../transport/gui-redaction.js';
 import { AgentError, result } from '../runtime/errors.js';
 import { GuiActionSchema } from '../runtime/gui-actions.js';
 import { parseGuiActions } from '../runtime/gui-action-parser.js';
@@ -179,7 +180,9 @@ export function observationResult(observation: GuiObservation, extra: Record<str
     observation: publicObservation(observation),
     ...(image ? { image: { included: true, mimeType: image.mimeType, width: image.width, height: image.height, encodedBytes: image.encodedBytes } } : {}),
   };
-  return finalizeGuiResult(summary, image, isError);
+  const output = finalizeGuiResult(summary, image, isError);
+  const privacy = observationPrivacyOf(observation);
+  return privacy ? markGuiRedactedResult(output, { imageRedacted: privacy.imageRedacted }) : output;
 }
 
 /** Attach per-stage timings to a GUI tool result as `_meta.guiTiming` (ms, rounded to 0.01). */
@@ -189,7 +192,9 @@ export function withGuiTiming(output: ToolResult, timing: GuiTiming): ToolResult
     if (typeof value === 'number' && Number.isFinite(value)) clean[key] = Math.round(value * 100) / 100;
   }
   if (!Object.keys(clean).length) return output;
-  return { ...output, _meta: { ...(output._meta ?? {}), guiTiming: clean } };
+  const attested = guiRedactionOf(output);
+  const timed: ToolResult = { ...output, _meta: { ...(output._meta ?? {}), guiTiming: clean } };
+  return attested ? markGuiRedactedResult(timed, attested) : timed;
 }
 
 /** Compare the freshly observed state with the caller's expected state before any input is sent. */
@@ -422,7 +427,9 @@ export async function handleGuiRun(raw: unknown): Promise<ToolResult> {
     return guiError('GUI_USER_INTERRUPTED', run.reason ?? 'The local user interrupted gui_run; held inputs were released and the run was stopped.', { ...summary, status: 'interrupted', interrupted: true });
   }
   if (run.status === 'error') return guiError('GUI_RUN_FAILED', run.reason ?? 'gui_run failed.', summary);
-  return run.timing ? withGuiTiming(finalizeGuiResult(summary, run.observation?.image, false), run.timing) : finalizeGuiResult(summary, run.observation?.image, false);
+  const runOutput = run.timing ? withGuiTiming(finalizeGuiResult(summary, run.observation?.image, false), run.timing) : finalizeGuiResult(summary, run.observation?.image, false);
+  const runPrivacy = observationPrivacyOf(run.observation);
+  return runPrivacy ? markGuiRedactedResult(runOutput, { imageRedacted: runPrivacy.imageRedacted }) : runOutput;
 }
 
 export type { GuiActionOutcome };

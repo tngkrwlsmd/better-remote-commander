@@ -103,10 +103,30 @@ async function handle(req) {
     case 'capture': {
       if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
       const includeImage = req.includeImage !== false;
+      const requestedRects = Array.isArray(req.redactRects) ? req.redactRects : [];
+      const redactionRequested = Array.isArray(req.redactRects) || req.redactPasswords === true;
+      let redactionHeader = {};
+      if (redactionRequested) {
+        const width = 1366, height = 768;
+        const clamp = (r) => {
+          const x = Math.max(0, Math.min(width, Math.round(Number(r.x) || 0)));
+          const y = Math.max(0, Math.min(height, Math.round(Number(r.y) || 0)));
+          const w = Math.max(0, Math.min(width, Math.round(Number(r.w ?? r.width) || 0)));
+          const h = Math.max(0, Math.min(height, Math.round(Number(r.h ?? r.height) || 0)));
+          return { x, y, width: Math.min(w, width - x), height: Math.min(h, height - y) };
+        };
+        const applied = requestedRects.map(clamp).filter((r) => r.width > 0 && r.height > 0);
+        if (mode === 'password' && req.redactPasswords === true) applied.push({ x: 300, y: 400, width: 200, height: 30 });
+        const appliedOk = mode !== 'no-redact';
+        redactionHeader = {
+          redacted: appliedOk,
+          redaction: { requested: true, applied: appliedOk, rects: appliedOk ? applied : [], fingerprint: 'fixture', passwordScan: true, passwordRects: mode === 'password' ? 1 : 0 },
+        };
+      }
       if (mode === 'big-frame') {
         const { width, height, payload } = await bigFrame();
         return send({
-          ok: true, ...frameHeader(), width, height, format: 'png', mimeType: 'image/png', quality: 75,
+          ok: true, ...frameHeader(), ...redactionHeader, width, height, format: 'png', mimeType: 'image/png', quality: 75,
           encodedBytes: includeImage ? payload.length : 0, screenHash: SCREEN_HASH, frameId: FRAME_ID, changed: true,
           dirtyRects: [{ x: 0, y: 0, width, height }], source: 'dxgi', cached: false, includeImage,
           hasPayload: includeImage, payloadBytes: includeImage ? payload.length : 0,
@@ -114,7 +134,7 @@ async function handle(req) {
         }, includeImage ? payload : undefined);
       }
       return send({
-        ok: true, ...frameHeader(), width: 1366, height: 768, format: 'jpeg', mimeType: 'image/png', quality: 75,
+        ok: true, ...frameHeader(), ...redactionHeader, width: 1366, height: 768, format: 'jpeg', mimeType: 'image/png', quality: 75,
         encodedBytes: includeImage ? TINY_PNG.length : 0, screenHash: SCREEN_HASH, frameId: FRAME_ID, changed: true,
         dirtyRects: [{ x: 10, y: 20, width: 30, height: 40 }], source: 'dxgi', cached: false, includeImage,
         hasPayload: includeImage, payloadBytes: includeImage ? TINY_PNG.length : 0,
@@ -202,18 +222,25 @@ async function handle(req) {
       if (!okSession) return send({ ok: false, error: { code: 'GUI_NEEDS_USER', message: SESSION_ZERO.reason }, session });
       const uiaMode = process.env.FAKE_GUI_HELPER_UIA_MODE ?? (mode === 'password' ? 'password' : 'normal');
       const windowChanged = uiaMode === 'window-changed';
-      const controls = uiaMode === 'notfound' || windowChanged
+      const includeBounds = req.includeBounds === true;
+      const baseControls = [
+        { name: '7', controlType: 'button', isPassword: false },
+        { name: '더하기', controlType: 'button', isPassword: false },
+        { name: '일치', controlType: 'button', isPassword: false },
+        ...(uiaMode === 'password' || uiaMode === 'pii' ? [{ name: 'secret123', controlType: 'edit', isPassword: true }] : []),
+        ...(uiaMode === 'pii' ? [
+          { name: 'fixture@example.org', controlType: 'button', isPassword: false },
+          { name: '김민지', controlType: 'text', isPassword: false },
+        ] : []),
+      ];
+      const controls = (uiaMode === 'notfound' || windowChanged)
         ? []
-        : [
-          { name: '7', controlType: 'button', isPassword: false },
-          { name: '더하기', controlType: 'button', isPassword: false },
-          { name: '일치', controlType: 'button', isPassword: false },
-          ...(uiaMode === 'password' ? [{ name: 'secret123', controlType: 'edit', isPassword: true }] : []),
-        ];
+        : baseControls.map((c, i) => includeBounds ? { ...c, x: 100 + i * 60, y: 200 + i * 40, width: 50, height: 30 } : c);
       const maxControls = Number.isInteger(req.maxControls) ? req.maxControls : controls.length;
       const capped = controls.slice(0, Math.max(1, maxControls));
       return send({
         ok: true, windowId: windowChanged ? '999999' : '123456', windowTitle: 'Notepad', windowMatched: !windowChanged,
+        ...(includeBounds ? { includeBounds: true } : {}),
         controls: capped, count: capped.length, total: controls.length, truncated: capped.length < controls.length,
         visited: 12, scanMs: 0.8, session, ms: 1.7,
       });

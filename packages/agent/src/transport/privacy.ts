@@ -4,7 +4,9 @@ import { open, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { canPrivacyAction, type PrivacyAction, type PrivacyStatus, type ToolResult } from 'brc-shared';
+import type { CallPrivacyGuard } from '../context.js';
 import { homeDir } from './pairing.js';
+import { isTrustedGuiRedaction, type GuiRedactionAttestation } from './gui-redaction.js';
 
 const base='https://huggingface.co/newmean-ai/pii-large/resolve/1434be9ffb6f789468acdfedde9faedaae6f297e/';
 const assets=[
@@ -94,6 +96,7 @@ export class PrivacyManager {
   private workerClosing:Promise<unknown>=Promise.resolve();
   private downloadAbort?:AbortController;
   private pending=new Map<number,{resolve:(r:ToolResult)=>void;reject:()=>void;timer:NodeJS.Timeout}>();
+  private pendingAnalyze=new Map<number,{resolve:(r:{masked:string;changed:boolean}|null)=>void;timer:NodeJS.Timeout}>();
   private seq=0;
   private generation=0;
   private ready?:Promise<void>;
@@ -167,6 +170,7 @@ export class PrivacyManager {
   private closeWorker():Promise<unknown>{
     const w=this.worker;this.worker=undefined;this.ready=undefined;
     for(const p of this.pending.values()){clearTimeout(p.timer);p.reject();}this.pending.clear();
+    for(const p of this.pendingAnalyze.values()){clearTimeout(p.timer);p.resolve(null);}this.pendingAnalyze.clear();
     if(w)this.workerClosing=Promise.all([this.workerClosing,w.terminate().catch(()=>{})]).then(()=>undefined);
     return this.workerClosing;
   }
@@ -182,9 +186,15 @@ export class PrivacyManager {
       const fail=()=>{if(!settled){settled=true;clearTimeout(timer);reject(new Error('Privacy model unavailable'));}
         if(this.worker===w)this.markWorkerFailed();};
       const timer=setTimeout(fail,90_000);
-      w.on('message',(m:{ready?:boolean;id?:number;result?:ToolResult;error?:boolean;incomplete?:boolean})=>{
+      w.on('message',(m:{ready?:boolean;kind?:string;id?:number;result?:ToolResult;error?:boolean;incomplete?:boolean;masked?:string;changed?:boolean})=>{
         if(m.ready&&!settled){settled=true;clearTimeout(timer);resolve();return;}
         if(typeof m.id!=='number')return;
+        if(m.kind==='analyze'){
+          const a=this.pendingAnalyze.get(m.id);if(!a)return;this.pendingAnalyze.delete(m.id);clearTimeout(a.timer);
+          this.restartAttempt=0;
+          a.resolve(m.error?null:{masked:typeof m.masked==='string'?m.masked:'',changed:m.changed===true});
+          return;
+        }
         const p=this.pending.get(m.id);if(!p)return;this.pending.delete(m.id);clearTimeout(p.timer);
         this.restartAttempt=0;
         if(m.error||!m.result)p.reject();else p.resolve(m.incomplete===true?protectedFailure(m.result):m.result);
@@ -193,7 +203,29 @@ export class PrivacyManager {
     });
     return this.ready;
   }
-  async protect(result:ToolResult):Promise<ToolResult>{
+  /**
+   * Local PII classification of one UIA control label (deterministic + model). Returns true when
+   * the label must be boxed, false when it is safe to keep visible, null when protection is
+   * unavailable so callers fail closed. Short labels are memoized by the worker.
+   */
+  async analyzeControl(name:string,controlType:string):Promise<boolean|null>{
+    if(!this.state.enabled||this.state.error||!this.worker)return null;
+    try{
+      await this.ready;
+      if(!this.state.enabled||this.state.error||!this.worker)return null;
+      const w=this.worker;const id=++this.seq;
+      const outcome=await new Promise<{masked:string;changed:boolean}|null>((resolve)=>{
+        const timer=setTimeout(()=>{this.pendingAnalyze.delete(id);resolve(null);},15_000);
+        this.pendingAnalyze.set(id,{resolve,timer});
+        try{w.postMessage({kind:'analyze',id,text:name,controlType});}
+        catch{clearTimeout(timer);this.pendingAnalyze.delete(id);resolve(null);}
+      });
+      return outcome?outcome.changed:null;
+    }catch{return null;}
+  }
+  /** Guard handed to the GUI pipeline for this call while Privacy Mode is enforced. */
+  guard():CallPrivacyGuard{return {analyzeControl:(name,controlType)=>this.analyzeControl(name,controlType)};}
+  async protect(result:ToolResult,options:{guiRedaction?:GuiRedactionAttestation}={}):Promise<ToolResult>{
     // Never return raw data while the model is absent, initializing, or has failed.
     if(!this.state.enabled||this.state.error||!this.worker||this.pending.size>=4)return protectedFailure();
     try{
@@ -202,11 +234,15 @@ export class PrivacyManager {
       const encoded=JSON.stringify(result);
       if(!encoded||Buffer.byteLength(encoded,'utf8')>512*1024)return protectedFailure();
       const normalized=JSON.parse(encoded) as ToolResult;
+      // Only an attestation minted by this process's GUI pipeline can let a redacted GUI image
+      // (and the GUI structural fields) through; untrusted tool output is still fail-closed.
+      const attested=isTrustedGuiRedaction(options.guiRedaction)?options.guiRedaction:undefined;
+      const gui=attested?{trusted:true,imageRedacted:attested.imageRedacted===true}:undefined;
       const id=++this.seq,w=this.worker;
       return await new Promise<ToolResult>((resolve,reject)=>{
         const timer=setTimeout(()=>{this.markWorkerFailed();},60_000);
         this.pending.set(id,{resolve,reject:()=>reject(new Error('Privacy result unavailable')),timer});
-        try{w.postMessage({id,result:normalized});}catch{clearTimeout(timer);this.pending.delete(id);reject(new Error('Privacy result unavailable'));}
+        try{w.postMessage({id,result:normalized,...(gui?{gui}:{})});}catch{clearTimeout(timer);this.pending.delete(id);reject(new Error('Privacy result unavailable'));}
       });
     }catch{return protectedFailure();}
   }
