@@ -19,7 +19,7 @@ process.env.BRC_LOG_LEVEL = 'silent';
 
 const { getAgentStatus, installAgent, updateAgent, uninstallAgent, defaultInstallDir } = await import('../dist/lifecycle.js');
 const { saveCredentials } = await import('../dist/transport/pairing.js');
-const { stopAgentProcess } = await import('../dist/service.js');
+const { stopAgentProcess, runningAgentPids } = await import('../dist/service.js');
 const { buildRelay } = await import('../../relay/dist/app.js');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -52,6 +52,7 @@ function fixtureDir(version, extra = '') {
     `const extra = ${JSON.stringify(extra)};\n` +
     `if (process.argv.includes('--version')) { console.log('brc-agent ' + version + ' (core ' + version + ')'); process.exit(0); }\n` +
     `if (process.argv.includes('--fake-agent')) { setInterval(() => {}, 1000); }\n` +
+    `if (process.argv.includes('--no-browser')) { console.log('fake-agent ' + version + ' ' + extra); setInterval(() => {}, 1000); }\n` +
     `if (process.argv.includes('--install-service')) { console.log('installed-service'); process.exit(0); }\n` +
     `console.log('fake-cli ' + version + ' ' + extra + ' ' + process.argv.slice(2).join(' '));\n`);
   const runtimeFile = path.join(dir, 'runtime', runtimeName);
@@ -431,7 +432,7 @@ test('service.ts에는 위험한 taskkill /F /IM node.exe 안내가 남아 있�
   }
 });
 
-test('컴파일된 CLI의 --install/--status/--update/--uninstall이 로컬 아카이브로 끝까지 동작한다', { timeout: 60000 }, async () => {
+test('컴파일된 CLI의 --install/--status/--update/--restart/--stop/--uninstall이 로컬 아카이브로 끝까지 동작한다', { timeout: 90000 }, async () => {
   const env = useEnv('cli-e2e');
   seedCredentials(env.home, { relayUrl: 'http://127.0.0.1:1' });
   const v1 = await archiveFor('v1', '9.1.0', 'one');
@@ -455,6 +456,18 @@ test('컴파일된 CLI의 --install/--status/--update/--uninstall이 로컬 아�
   assert.equal(updated.status, 0, updated.stdout + updated.stderr);
   assert.match(updated.stdout, /v9\.2\.0/);
   assert.equal(JSON.parse(readFileSync(path.join(env.install, 'brc-package.json'), 'utf8')).version, '9.2.0');
+
+  // --restart는 에이전트를 다시 시작하고 실행 상태를 확인한다(서비스가 없으면 새 프로세스로 시작).
+  const restarted = runCli(['--restart']);
+  assert.equal(restarted.status, 0, restarted.stdout + restarted.stderr);
+  assert.match(restarted.stdout, /BRC 에이전트를 다시 시작했습니다/);
+  await waitFor(() => runningAgentPids({ installDir: env.install, excludePid: process.pid }).length > 0, 'restarted fake agent');
+
+  // --stop은 실행 중인 에이전트만 종료한다.
+  const stopped = runCli(['--stop']);
+  assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
+  assert.match(stopped.stdout, /BRC 에이전트를 종료했습니다|실행 중인 BRC 에이전트가 없습니다/);
+  await waitFor(() => runningAgentPids({ installDir: env.install, excludePid: process.pid }).length === 0, 'agent to stop');
 
   const removed = runCli(['--uninstall', '--yes', '--force']);
   assert.equal(removed.status, 0, removed.stdout + removed.stderr);

@@ -72,9 +72,23 @@ export function protectedFailure(partial?:ToolResult):ToolResult{
     }
   };
 }
+export interface PrivacyManagerOptions {
+  /** Worker entry point (tests may supply a local fixture). */
+  workerScript?:URL;
+  /** Override model availability checks (tests only; production verifies the pinned files). */
+  hasModel?:(directory:string)=>boolean;
+  /** Initial delay before reloading a crashed privacy worker. */
+  restartBaseDelayMs?:number;
+  /** Maximum delay between privacy worker reload attempts. */
+  restartMaxDelayMs?:number;
+}
 export class PrivacyManager {
   private readonly directory:string;
   private readonly stateFile:string;
+  private readonly workerScript:URL;
+  private readonly hasModelOverride?:(directory:string)=>boolean;
+  private readonly restartBaseDelayMs:number;
+  private readonly restartMaxDelayMs:number;
   private state:PrivacyStatus={enabled:false,installed:false,busy:null,progress:0,error:false};
   private worker?:Worker;
   private workerClosing:Promise<unknown>=Promise.resolve();
@@ -85,7 +99,13 @@ export class PrivacyManager {
   private ready?:Promise<void>;
   private active=true;
   private initialized=false;
-  constructor(private readonly report:(state:PrivacyStatus)=>void,root=homeDir()){
+  private restartTimer?:NodeJS.Timeout;
+  private restartAttempt=0;
+  constructor(private readonly report:(state:PrivacyStatus)=>void,root=homeDir(),options:PrivacyManagerOptions={}){
+    this.workerScript=options.workerScript??new URL('./privacy-worker.js',import.meta.url);
+    this.hasModelOverride=options.hasModel;
+    this.restartBaseDelayMs=Math.max(1,options.restartBaseDelayMs??1000);
+    this.restartMaxDelayMs=Math.max(this.restartBaseDelayMs,options.restartMaxDelayMs??60_000);
     try{root=realpathSync.native(root);}catch{/* The agent home may be created on first use. */}
     this.directory=path.join(root,'privacy-model');
     this.stateFile=path.join(root,'privacy.json');
@@ -102,12 +122,38 @@ export class PrivacyManager {
   private hasFiles():boolean{
     try{assertDirectory(this.directory);return assets.every(a=>{const file=path.join(this.directory,a.file),s=lstatSync(file);return s.isFile()&&!s.isSymbolicLink()&&s.size===a.bytes&&createHash('sha256').update(readFileSync(file)).digest('hex')===a.hash;});}catch{return false;}
   }
+  private modelAvailable():boolean{return this.hasModelOverride?this.hasModelOverride(this.directory):this.hasFiles();}
   start(){
     if(this.initialized)return;this.initialized=true;this.active=true;
     if(!this.state.busy){try{removeAssets(path.join(path.dirname(this.directory),'.privacy-model-download'));}catch{/* Unexpected local contents are preserved. */}}
     if(this.state.enabled){this.state.error=true;void Promise.resolve().then(()=>this.load()).then(()=>{if(this.active&&this.state.enabled)this.state.error=false;this.publish();},()=>this.publish());}
   }
-  stop(){this.active=false;this.downloadAbort?.abort();this.closeWorker();this.initialized=false;}
+  stop(){this.active=false;this.downloadAbort?.abort();this.cancelRestart();this.closeWorker();this.initialized=false;}
+  private cancelRestart(){if(this.restartTimer){clearTimeout(this.restartTimer);this.restartTimer=undefined;}}
+  /** Reload a crashed privacy worker with bounded exponential backoff while protection stays enabled. */
+  private scheduleRestart(){
+    if(!this.active||!this.state.enabled||this.restartTimer)return;
+    const delay=Math.min(this.restartMaxDelayMs,this.restartBaseDelayMs*Math.pow(2,Math.min(this.restartAttempt,30)));
+    this.restartAttempt++;
+    this.restartTimer=setTimeout(()=>{this.restartTimer=undefined;void this.reloadWorker();},delay);
+    this.restartTimer.unref?.();
+  }
+  private async reloadWorker():Promise<void>{
+    if(!this.active||!this.state.enabled||this.worker)return;
+    try{
+      await this.load();
+      if(this.active&&this.state.enabled&&this.worker){this.state.error=false;this.publish();}
+    }catch{
+      if(this.active&&this.state.enabled){this.state.error=true;this.publish();this.scheduleRestart();}
+    }
+  }
+  /** Mark the worker failed: fail closed immediately, then recover in the background. */
+  private markWorkerFailed(){
+    this.state.error=true;
+    void this.closeWorker();
+    this.publish();
+    this.scheduleRestart();
+  }
   stamp():number{return this.generation;}
   needsProtection(stamp:number,wasEnabled:boolean):boolean{return wasEnabled||this.state.enabled||stamp!==this.generation;}
   isEnabled():boolean{return this.state.enabled;}
@@ -128,18 +174,19 @@ export class PrivacyManager {
     await this.workerClosing;
     if(this.ready)return this.ready;
     if(!this.active)throw Error('Privacy manager is stopped');
-    if(!this.hasFiles())return Promise.reject(Error('Model unavailable'));
-    const w=new Worker(new URL('./privacy-worker.js',import.meta.url),{workerData:{directory:this.directory},resourceLimits:{maxOldGenerationSizeMb:128}});
+    if(!this.modelAvailable())return Promise.reject(Error('Model unavailable'));
+    const w=new Worker(this.workerScript,{workerData:{directory:this.directory},resourceLimits:{maxOldGenerationSizeMb:128}});
     this.worker=w;
     this.ready=new Promise<void>((resolve,reject)=>{
       let settled=false;
       const fail=()=>{if(!settled){settled=true;clearTimeout(timer);reject(new Error('Privacy model unavailable'));}
-        if(this.worker===w){this.state.error=true;this.closeWorker();this.publish();}};
+        if(this.worker===w)this.markWorkerFailed();};
       const timer=setTimeout(fail,90_000);
       w.on('message',(m:{ready?:boolean;id?:number;result?:ToolResult;error?:boolean;incomplete?:boolean})=>{
         if(m.ready&&!settled){settled=true;clearTimeout(timer);resolve();return;}
         if(typeof m.id!=='number')return;
         const p=this.pending.get(m.id);if(!p)return;this.pending.delete(m.id);clearTimeout(p.timer);
+        this.restartAttempt=0;
         if(m.error||!m.result)p.reject();else p.resolve(m.incomplete===true?protectedFailure(m.result):m.result);
       });
       w.on('error',fail);w.on('exit',()=>{if(this.worker===w||!settled)fail();});
@@ -157,7 +204,7 @@ export class PrivacyManager {
       const normalized=JSON.parse(encoded) as ToolResult;
       const id=++this.seq,w=this.worker;
       return await new Promise<ToolResult>((resolve,reject)=>{
-        const timer=setTimeout(()=>{this.state.error=true;this.closeWorker();this.publish();},60_000);
+        const timer=setTimeout(()=>{this.markWorkerFailed();},60_000);
         this.pending.set(id,{resolve,reject:()=>reject(new Error('Privacy result unavailable')),timer});
         try{w.postMessage({id,result:normalized});}catch{clearTimeout(timer);this.pending.delete(id);reject(new Error('Privacy result unavailable'));}
       });
@@ -187,15 +234,15 @@ export class PrivacyManager {
           await rename(target,this.directory);this.state.installed=true;
         }finally{this.downloadAbort=undefined;removeAssets(target);}
       }else if(action==='enable'){
-        if(!this.hasFiles())throw Error('Model unavailable');
+        if(!this.modelAvailable())throw Error('Model unavailable');
         await this.load();if(!this.active)throw Error('Privacy manager is stopped');this.persist(true);
       }else if(action==='disable'){
-        this.persist(false);await this.closeWorker();
+        this.cancelRestart();this.persist(false);await this.closeWorker();
       }else{
-        this.persist(false);await this.closeWorker();
+        this.cancelRestart();this.persist(false);await this.closeWorker();
         removeAssets(this.directory);removeAssets(path.join(path.dirname(this.directory),'.privacy-model-download'));this.state.installed=false;
       }
-      this.state.error=false;
+      this.state.error=false;if(!this.state.enabled)this.cancelRestart();
       return true;
     }catch{this.state.error=true;this.state.installed=this.hasFiles();if(!this.state.enabled)this.closeWorker();return false;}
     finally{this.state.busy=null;this.state.progress=0;this.publish();}

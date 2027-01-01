@@ -161,6 +161,13 @@ try {
   if ($NonInteractive) { $installArgs += '--non-interactive' }
   & $srcNode $srcCli @installArgs
   $exitCode = $LASTEXITCODE
+  # 설치 직후 시스템 트레이를 콘솔 없이 시작한다(이미 실행 중이면 단일 인스턴스 뮤텍스로 중복 실행되지 않는다).
+  if ($exitCode -eq 0) {
+    $trayLauncher = Join-Path $brcHomeDir 'start-tray.vbs'
+    if (Test-Path -LiteralPath $trayLauncher -PathType Leaf) {
+      try { Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $trayLauncher + '"') -WindowStyle Hidden -ErrorAction SilentlyContinue } catch { }
+    }
+  }
 } catch {
   Write-Host $_.Exception.Message -ForegroundColor Red
   $exitCode = 1

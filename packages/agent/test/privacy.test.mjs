@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PrivacyManager } from '../dist/transport/privacy.js';
@@ -120,6 +120,44 @@ test('real pinned Newmean model: download, local inference, restart, disable, re
     await exerciseTransport(root);
     assert.equal(existsSync(path.join(root,'privacy-model')),false);
   });
+
+test('privacy worker crash fails closed and recovers automatically with bounded backoff', async t => {
+  const root=mkdtempSync(path.join(tmpdir(),'brc-privacy-crash-test-'));
+  const modelDir=path.join(root,'privacy-model');
+  mkdirSync(modelDir);
+  writeFileSync(path.join(modelDir,'crash-once.flag'),'1');
+  writeFileSync(path.join(root,'privacy.json'),JSON.stringify({enabled:true}));
+  const statuses=[];
+  const m=new PrivacyManager(s=>statuses.push(s),root,{
+    hasModel:()=>true,
+    workerScript:new URL('./fixtures/privacy-worker-crash.mjs',import.meta.url),
+    restartBaseDelayMs:20,
+    restartMaxDelayMs:80,
+  });
+  m.start();
+  t.after(()=>{m.stop();rmSync(root,{recursive:true,force:true});});
+  for(let i=0;i<300&&m.status().error;i++) await new Promise(r=>setTimeout(r,10));
+  assert.equal(m.status().enabled,true);
+  assert.equal(m.status().error,false);
+  const blocked=await m.protect(textResult('Email: fixture@example.org'));
+  assert.equal(blocked.isError,true);
+  assert.equal(blocked.structuredContent.error.code,'PRIVACY_BLOCKED');
+  assert.equal(blocked.structuredContent.redactionIncomplete,true);
+  assert.doesNotMatch(JSON.stringify(blocked),/fixture@example\.org/);
+  // While the worker is down, protection stays fail-closed.
+  const whileDown=await m.protect(textResult('Email: fixture@example.org'));
+  assert.equal(whileDown.isError,true);
+  assert.equal(whileDown.structuredContent.error.code,'PRIVACY_BLOCKED');
+  assert.doesNotMatch(JSON.stringify(whileDown),/fixture@example\.org/);
+  for(let i=0;i<400&&m.status().error;i++) await new Promise(r=>setTimeout(r,10));
+  assert.equal(m.status().error,false);
+  const recovered=await m.protect(textResult('Email: fixture@example.org'));
+  assert.equal(recovered.isError,undefined,JSON.stringify(recovered));
+  assert.doesNotMatch(JSON.stringify(recovered),/fixture@example\.org/);
+  assert.match(JSON.stringify(recovered),/\[EMAIL\]/);
+  assert.equal(statuses.some(s=>s.error===true),true);
+  assert.equal(statuses.at(-1).error,false);
+});
 
 async function exerciseTransport(root){
   const previous=process.env.BRC_HOME;process.env.BRC_HOME=root;

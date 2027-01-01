@@ -13,6 +13,9 @@ await preparePortableLinks(root, resolve('packages/agent'));
 // Windows 앱 및 기능(제어판)의 제거 항목이 실제 아이콘을 표시하도록 포터블 루트에 복사한다.
 await copyFile(resolve('packages/agent/assets/brc-agent.ico'), join(root,'brc-agent.ico'));
 await access(join(root,'brc-agent.ico'));
+// Windows 시스템 트레이(앱 정보·재시작·업데이트·종료)를 포터블 루트에서 실행한다.
+await copyFile(resolve('packages/agent/assets/brc-tray.ps1'), join(root,'brc-tray.ps1'));
+await access(join(root,'brc-tray.ps1'));
 const windows=process.platform==='win32';
 if(windows)await copyFile(resolve('scripts/restore-windows-agent-links.mjs'), join(root,'restore-windows-agent-links.mjs'));
 const runtime=join(root,'runtime');

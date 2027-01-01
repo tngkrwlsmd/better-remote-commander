@@ -11,9 +11,11 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { isTermuxRuntime } from './runtime/platform-capabilities.js';
+import { buildStartAgentVbs, startTray, stopTray, trayLauncherPath, writeTrayLauncher } from './tray.js';
 
 const NAME = 'brc-agent';
 const cliPath = () => fileURLToPath(new URL('./cli.js', import.meta.url));
+const packageRoot = () => path.resolve(path.dirname(cliPath()), '..');
 const home = () => process.env.BRC_HOME ?? path.join(os.homedir(), '.brc');
 const systemdUnitPath = () => path.join(os.homedir(), '.config', 'systemd', 'user', `${NAME}.service`);
 const launchAgentPath = () => path.join(os.homedir(), 'Library', 'LaunchAgents', `dev.brc.${NAME}.plist`);
@@ -66,11 +68,14 @@ export function installService(extraArgs: string[], keepLog = false): string {
     const vbs = path.join(home(), 'start-agent.vbs');
     writeFileSync(cmdFile, `@echo off\r\ncd /d "${home()}"\r\n"${node}" ${args.map((a) => `"${a}"`).join(' ')} ${keepLog ? `>> "${logFile}" 2>&1` : '>nul 2>&1'}\r\nexit /b %errorlevel%\r\n`);
     // Propagate the child exit code so Task Scheduler can apply its restart-on-failure policy.
-    writeFileSync(vbs, `Set sh = CreateObject("WScript.Shell")\r\nrc = sh.Run("cmd /c ""${cmdFile}""", 0, True)\r\nWScript.Quit rc\r\n`);
+    // The agent launcher also starts the tray (hidden, single-instance) on logon and restarts.
+    writeTrayLauncher(packageRoot(), home());
+    writeFileSync(vbs, buildStartAgentVbs(cmdFile, trayLauncherPath(home())));
     run('schtasks', ['/Create', '/F', '/TN', NAME, '/SC', 'ONLOGON', '/RL', 'LIMITED', '/TR', `wscript.exe "${vbs}"`]);
     const settings = "$s = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Set-ScheduledTask -TaskName 'brc-agent' -Settings $s | Out-Null";
     run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', settings]);
     run('schtasks', ['/Run', '/TN', NAME]);
+    startTray(packageRoot(), home());
     return `로그인 시 자동 시작(Windows 작업 스케줄러 "${NAME}")을 등록했습니다. ${keepLog ? `로그 파일: ${logFile}` : '진단 로그는 저장하지 않습니다(--service-log로 agent.log 보관).'}`;
   }
   if (process.platform === 'linux') {
@@ -109,10 +114,11 @@ export function installService(extraArgs: string[], keepLog = false): string {
 export function uninstallService(): string {
   refuseOnTermux();
   if (process.platform === 'win32') {
+    stopTray(packageRoot());
     const had = windowsTaskRegistered();
     try { run('schtasks', ['/End', '/TN', NAME]); } catch { /* not running */ }
     if (had) { try { run('schtasks', ['/Delete', '/F', '/TN', NAME]); } catch { /* ignore */ } }
-    for (const f of ['start-agent.vbs', 'start-agent.cmd']) { const p = path.join(home(), f); if (existsSync(p)) unlinkSync(p); }
+    for (const f of ['start-agent.vbs', 'start-agent.cmd', 'start-tray.vbs']) { const p = path.join(home(), f); if (existsSync(p)) unlinkSync(p); }
     return had ? '로그인 시 자동 시작(Windows 작업 스케줄러)을 제거했습니다.' : '등록된 로그인 시 자동 시작이 없습니다.';
   }
   if (process.platform === 'linux') {
@@ -221,6 +227,135 @@ export function stopAgentProcess(options: StopAgentOptions = {}): number[] {
         if (/(?:^|[\\/])node(?:\s|$)/.test(command) && isAgentCommand(command)) targets.push(pid);
       }
       return signalAndWait(targets);
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+export type RestartMode = 'win-task' | 'systemd' | 'launchd' | 'process';
+export interface ServiceCommand {
+  command: string;
+  args: string[];
+  /** Best-effort stop step: failure is ignored. */
+  optional?: boolean;
+}
+export interface RestartPlan {
+  mode: RestartMode;
+  stop: ServiceCommand[];
+  start: ServiceCommand[];
+  /** Fallback launch without a service manager. */
+  spawn?: ServiceCommand;
+  verifyTimeoutMs: number;
+}
+export interface RestartPlanContext {
+  cliPath: string;
+  nodePath: string;
+  installDir: string;
+  uid?: number;
+}
+
+/** Pure command builders for --restart (Windows Task Scheduler, systemd, launchd, or detached process). */
+export function buildRestartPlan(platform: NodeJS.Platform, mode: RestartMode, context: RestartPlanContext): RestartPlan {
+  const spawnCommand: ServiceCommand = { command: context.nodePath, args: [context.cliPath, '--no-browser', '--non-interactive'] };
+  if (platform === 'win32' && mode === 'win-task') {
+    return {
+      mode,
+      stop: [{ command: 'schtasks', args: ['/End', '/TN', NAME], optional: true }],
+      start: [{ command: 'schtasks', args: ['/Run', '/TN', NAME] }],
+      verifyTimeoutMs: 10000,
+    };
+  }
+  if (platform === 'linux' && mode === 'systemd') {
+    return {
+      mode,
+      stop: [{ command: 'systemctl', args: ['--user', 'stop', `${NAME}.service`], optional: true }],
+      start: [{ command: 'systemctl', args: ['--user', 'restart', `${NAME}.service`] }],
+      verifyTimeoutMs: 10000,
+    };
+  }
+  if (platform === 'darwin' && mode === 'launchd') {
+    const uid = context.uid ?? (typeof process.getuid === 'function' ? process.getuid() : 501);
+    return {
+      mode,
+      stop: [],
+      start: [{ command: 'launchctl', args: ['kickstart', '-k', `gui/${uid}/dev.brc.${NAME}`] }],
+      verifyTimeoutMs: 10000,
+    };
+  }
+  return { mode: 'process', stop: [], start: [], spawn: spawnCommand, verifyTimeoutMs: 8000 };
+}
+
+/** Read-only: return PIDs of this BRC agent's Node.js processes (never unrelated Node processes). */
+export function runningAgentPids(options: StopAgentOptions = {}): number[] {
+  const exclude = options.excludePid ?? process.pid;
+  const installDir = options.installDir ? path.resolve(options.installDir).replace(/[\\/]+$/, '') : undefined;
+  const dirLower = installDir?.toLowerCase();
+  const matches = (command: string): boolean => {
+    if (!command) return false;
+    const lower = command.toLowerCase();
+    if (lower.includes('brc-agent')) return true;
+    if (dirLower && lower.includes(dirLower)) return true;
+    return false;
+  };
+  if (process.platform === 'win32') {
+    const script = [
+      '$me = [int]$env:BRC_STOP_EXCLUDE_PID',
+      '$dir = $env:BRC_STOP_INSTALL_DIR',
+      '$pids = @()',
+      'Get-CimInstance Win32_Process -Filter "Name = \'node.exe\'" | ForEach-Object {',
+      '  $c = $_.CommandLine',
+      '  if (-not $c) { return }',
+      '  if ($_.ProcessId -eq $me) { return }',
+      '  $lc = $c.ToLowerInvariant()',
+      '  $hit = $lc.Contains(\'brc-agent\')',
+      '  if (-not $hit -and $dir) { $hit = $lc.Contains($dir.ToLowerInvariant()) }',
+      '  if ($hit) { $pids += $_.ProcessId }',
+      '}',
+      '($pids -join \',\')',
+    ].join('\n');
+    try {
+      const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+        env: { ...process.env, BRC_STOP_EXCLUDE_PID: String(exclude), BRC_STOP_INSTALL_DIR: installDir ?? '' },
+        encoding: 'utf8', timeout: 30000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      return output ? output.split(',').map((value) => Number(value)).filter((value) => Number.isInteger(value) && value > 0) : [];
+    } catch {
+      return [];
+    }
+  }
+  if (process.platform === 'linux') {
+    const pids: number[] = [];
+    let entries: string[] = [];
+    try { entries = readdirSync('/proc'); } catch { return []; }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === exclude || pid <= 1) continue;
+      try {
+        const raw = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+        if (!raw) continue;
+        const command = raw.split('\0').filter(Boolean).join(' ');
+        const comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim().toLowerCase();
+        const nodeLike = comm.startsWith('node') || /(?:^|[\\/])node(?:\s|$)/.test(command);
+        if (nodeLike && matches(command)) pids.push(pid);
+      } catch { /* process exited or permission denied */ }
+    }
+    return pids;
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const output = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', timeout: 15000 });
+      const pids: number[] = [];
+      for (const line of output.split('\n')) {
+        const m = /^\s*(\d+)\s+(.*)$/.exec(line);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        if (pid === exclude || pid <= 1) continue;
+        if (/(?:^|[\\/])node(?:\s|$)/.test(m[2]) && matches(m[2])) pids.push(pid);
+      }
+      return pids;
     } catch {
       return [];
     }

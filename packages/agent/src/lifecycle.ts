@@ -13,8 +13,10 @@ import { fileURLToPath } from 'node:url';
 import { hasPendingRemoval, homeDir, loadCredentials, pairDevice, type DeviceCredentials, type PairOptions } from './transport/pairing.js';
 import { isUnencryptedRemoteRelay, normalizeRelayUrl } from './transport/relay-url.js';
 import { synchronizeSavedRemoval } from './transport/unregister.js';
-import { serviceStatus, stopAgentProcess, uninstallService as removeLoginService } from './service.js';
+import { buildRestartPlan, runningAgentPids, serviceStatus, stopAgentProcess, uninstallService as removeLoginService, type RestartMode } from './service.js';
+import { startTray, stopTray } from './tray.js';
 import { createTerminalPrompts } from './terminal-setup.js';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 const DEFAULT_UPDATE_REPO = 'tngkrwlsmd/better-remote-commander';
 const WINDOWS_DISPLAY_NAME = 'Better Remote Commander 에이전트';
@@ -87,6 +89,28 @@ export interface UninstallAgentOptions {
 export interface UninstallResult {
   installDir: string;
   purged: boolean;
+  lines: string[];
+}
+
+export interface RestartAgentOptions {
+  installDir?: string;
+  log?: LifecycleLog;
+}
+
+export interface RestartResult {
+  installDir: string;
+  restarted: boolean;
+  lines: string[];
+}
+
+export interface StopAgentOptions {
+  installDir?: string;
+  log?: LifecycleLog;
+}
+
+export interface StopAgentResult {
+  installDir: string;
+  stopped: number[];
   lines: string[];
 }
 
@@ -551,11 +575,19 @@ export async function installAgent(options: InstallAgentOptions = {}): Promise<I
 
     const sourceIsInstallDir = isSamePath(prepared.root, installDir);
     const hadInstall = !sourceIsInstallDir && existsSync(path.join(installDir, 'brc-package.json'));
-    if (hadInstall) stopAgentProcess({ installDir, excludePid: process.pid });
+    if (!sourceIsInstallDir) {
+      if (hadInstall) stopAgentProcess({ installDir, excludePid: process.pid });
+      stopTray(installDir);
+    }
     const version = prepared.info.version;
     if (!sourceIsInstallDir) {
-      const deploy = await deployPreparedDirectory(prepared.root, installDir, version);
-      await deploy.commit();
+      try {
+        const deploy = await deployPreparedDirectory(prepared.root, installDir, version);
+        await deploy.commit();
+      } catch (error) {
+        if (hadInstall) startTray(installDir);
+        throw error;
+      }
     }
     const pathAdded = process.platform === 'win32' ? registerWindowsIntegration(installDir, version) : false;
 
@@ -570,6 +602,7 @@ export async function installAgent(options: InstallAgentOptions = {}): Promise<I
       if (result.code === 0) {
         serviceRegistered = true;
         serviceNote = '자동 시작: 등록됨 (로그인할 때 자동으로 시작)';
+        startTray(installDir);
       } else {
         serviceRegistered = serviceStatus().registered;
         serviceNote = `자동 시작: 등록하지 못했습니다. ${serviceFailureReason(result.output)}`;
@@ -711,8 +744,15 @@ export async function updateAgent(options: UpdateAgentOptions = {}): Promise<Upd
     const toVersion = prepared.info.version;
     const serviceWasRegistered = serviceStatus().registered;
     stopAgentProcess({ installDir, excludePid: process.pid });
+    stopTray(installDir);
     log(`v${fromVersion} → v${toVersion} 교체 중...`);
-    const deploy = await deployPreparedDirectory(prepared.root, installDir, toVersion);
+    let deploy: Awaited<ReturnType<typeof deployPreparedDirectory>>;
+    try {
+      deploy = await deployPreparedDirectory(prepared.root, installDir, toVersion);
+    } catch (error) {
+      startTray(installDir);
+      throw error;
+    }
     let serviceNote: string;
     let serviceRestarted = false;
     try {
@@ -726,9 +766,11 @@ export async function updateAgent(options: UpdateAgentOptions = {}): Promise<Upd
       }
     } catch (error) {
       await deploy.rollback();
+      startTray(installDir);
       throw error;
     }
     await deploy.commit();
+    startTray(installDir);
     const lines = [
       fromVersion === toVersion
         ? `BRC 에이전트 v${toVersion}을(를) 다시 설치했습니다.`
@@ -785,6 +827,7 @@ export async function uninstallAgent(options: UninstallAgentOptions = {}): Promi
   }
 
   if (installed) {
+    stopTray(installDir);
     const stopped = stopAgentProcess({ installDir, excludePid: process.pid });
     if (stopped.length) lines.push('  실행 중인 BRC 에이전트를 종료했습니다.');
     try {
@@ -819,6 +862,71 @@ export async function uninstallAgent(options: UninstallAgentOptions = {}): Promi
 
   const header = installed ? 'BRC 에이전트를 삭제했습니다.' : purged ? 'BRC 에이전트 설정을 삭제했습니다.' : 'BRC 에이전트가 설치되어 있지 않습니다.';
   return { installDir, purged, lines: [header, ...lines] };
+}
+
+function runServiceCommand(command: { command: string; args: string[] }, optional: boolean): void {
+  try {
+    execFileSync(command.command, command.args, { stdio: 'ignore', timeout: 60000, windowsHide: true });
+  } catch (error) {
+    if (!optional) throw error;
+  }
+}
+
+async function waitForRunningAgent(installDir: string, excludePid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (runningAgentPids({ installDir, excludePid }).length > 0) return true;
+    await sleep(250);
+  }
+  return runningAgentPids({ installDir, excludePid }).length > 0;
+}
+
+/** 실행 중인 에이전트를 종료한다(자동 시작 설정과 연결 정보는 유지). */
+export async function stopAgent(options: StopAgentOptions = {}): Promise<StopAgentResult> {
+  const installDir = path.resolve(options.installDir ?? defaultInstallDir()).replace(/[\\/]+$/, '');
+  const stopped = stopAgentProcess({ installDir, excludePid: process.pid });
+  const lines = [stopped.length ? 'BRC 에이전트를 종료했습니다.' : '실행 중인 BRC 에이전트가 없습니다.'];
+  return { installDir, stopped, lines };
+}
+
+/** 에이전트를 안전하게 중지한 뒤 서비스(작업 스케줄러·systemd·launchd) 또는 새 프로세스로 다시 시작하고 실행을 확인한다. */
+export async function restartAgent(options: RestartAgentOptions = {}): Promise<RestartResult> {
+  const log = options.log ?? (() => {});
+  const installDir = path.resolve(options.installDir ?? defaultInstallDir()).replace(/[\\/]+$/, '');
+  const cli = path.join(installDir, 'dist', 'cli.js');
+  if (!existsSync(path.join(installDir, 'brc-package.json')) && !existsSync(cli))
+    throw new Error(`BRC 에이전트가 설치되어 있지 않습니다(${installDir}). 먼저 설치하세요.`);
+  if (!existsSync(cli)) throw new Error('BRC 에이전트 실행 파일을 찾지 못했습니다. 다시 설치하세요.');
+  const service = serviceStatus();
+  const mode: RestartMode = service.registered && service.kind !== 'none' ? service.kind : 'process';
+  const plan = buildRestartPlan(process.platform, mode, {
+    cliPath: cli, nodePath: runtimeBinary(installDir), installDir,
+    uid: typeof process.getuid === 'function' ? process.getuid() : undefined,
+  });
+  if (plan.spawn && !loadCredentials()) throw new Error('저장된 연결 정보가 없습니다. 먼저 설치하거나 연결을 설정하세요.');
+  log('BRC 에이전트를 다시 시작하는 중...');
+  for (const command of plan.stop) runServiceCommand(command, command.optional === true);
+  stopAgentProcess({ installDir, excludePid: process.pid });
+  if (plan.spawn) {
+    try {
+      const child = spawn(plan.spawn.command, plan.spawn.args, { detached: true, stdio: 'ignore', windowsHide: true, cwd: installDir });
+      child.unref();
+      if (!child.pid) throw new Error('process did not start');
+    } catch (error) {
+      throw new Error(`BRC 에이전트를 시작하지 못했습니다. (${error instanceof Error ? error.message : String(error)})`);
+    }
+  } else {
+    for (const command of plan.start) {
+      try {
+        execFileSync(command.command, command.args, { stdio: 'ignore', timeout: 60000, windowsHide: true });
+      } catch (error) {
+        throw new Error(`BRC 에이전트를 다시 시작하지 못했습니다. (${diagnosticDetail({ error: error instanceof Error ? error : new Error(String(error)) })})`);
+      }
+    }
+  }
+  if (!(await waitForRunningAgent(installDir, process.pid, plan.verifyTimeoutMs)))
+    throw new Error('BRC 에이전트를 다시 시작했지만 실행 상태를 확인하지 못했습니다. 잠시 후 --status로 확인하세요.');
+  return { installDir, restarted: true, lines: ['BRC 에이전트를 다시 시작했습니다.'] };
 }
 
 async function readRunningVersion(): Promise<string | undefined> {
@@ -874,6 +982,11 @@ export async function runLifecycleCli(argv: string[]): Promise<number> {
   const io: LifecycleIO | undefined = prompts
     ? { ask: (prompt) => prompts.ask(prompt), write: (line) => prompts.write(line) }
     : undefined;
+  const trayResultFile = process.env.BRC_TRAY_RESULT_FILE;
+  const writeTrayResult = (text: string): void => {
+    if (!trayResultFile) return;
+    try { writeFileSync(trayResultFile, `${text}\n`, 'utf8'); } catch { /* 트레이 결과 표시는 최선 노력 */ }
+  };
   try {
     if (hasFlag('status')) {
       console.log(await getAgentStatus());
@@ -895,6 +1008,16 @@ export async function runLifecycleCli(argv: string[]): Promise<number> {
       for (const line of result.lines) console.log(line);
       return 0;
     }
+    if (hasFlag('restart')) {
+      const result = await restartAgent({ installDir: option('install-dir'), log: (line) => console.log(line) });
+      for (const line of result.lines) console.log(line);
+      return 0;
+    }
+    if (hasFlag('stop')) {
+      const result = await stopAgent({ installDir: option('install-dir'), log: (line) => console.log(line) });
+      for (const line of result.lines) console.log(line);
+      return 0;
+    }
     if (hasFlag('update')) {
       const result = await updateAgent({
         fromArchive: option('from-archive'),
@@ -904,6 +1027,7 @@ export async function runLifecycleCli(argv: string[]): Promise<number> {
         log: (line) => console.log(line),
       });
       for (const line of result.lines) console.log(line);
+      writeTrayResult(result.lines.join('\n'));
       return 0;
     }
     if (hasFlag('uninstall')) {
@@ -920,7 +1044,9 @@ export async function runLifecycleCli(argv: string[]): Promise<number> {
     }
     return 2;
   } catch (error) {
-    console.error(`오류: ${error instanceof Error ? error.message : String(error)}`);
+    const message = `오류: ${error instanceof Error ? error.message : String(error)}`;
+    console.error(message);
+    writeTrayResult(message);
     return 1;
   } finally {
     prompts?.close();
