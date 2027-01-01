@@ -64,7 +64,7 @@ async function rpc(method, params) {
 
 const tools = (await rpc('tools/list', {})).result?.tools?.map((t) => t.name) ?? [];
 const removedTools = ['list_plugin_tools', 'call_plugin_tool', 'search_mcp_registry', 'request_plugin_install'];
-step('installed plugins add no MCP tools', tools.length === 10 && removedTools.every((name) => !tools.includes(name)));
+step('installed plugins add no MCP tools', tools.length === 13 && removedTools.every((name) => !tools.includes(name)));
 for (const name of removedTools) {
   const result = await rpc('tools/call', { name, arguments: { deviceId } });
   step(`MCP rejects ${name}`, result.result?.isError === true, result.result?.content?.[0]?.text);

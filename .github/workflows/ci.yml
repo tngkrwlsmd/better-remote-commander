@@ -67,6 +67,25 @@ jobs:
         run: pnpm test:e2e
         env:
           E2E_PORT: "3555"
+      - name: Windows 네이티브 GUI 헬퍼 빌드 및 정적 CRT 검사
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:$USERPROFILE/.cargo/bin:$PATH"
+          fi
+          rustup target add x86_64-pc-windows-msvc
+          cargo test --locked --manifest-path native/win-gui/Cargo.toml
+          cargo build --release --locked --manifest-path native/win-gui/Cargo.toml --target x86_64-pc-windows-msvc
+          node scripts/check-helper-imports.mjs --self-test
+          mkdir -p packages/agent/dist/native/win32-x64
+          cp native/win-gui/target/x86_64-pc-windows-msvc/release/brc-gui-helper.exe packages/agent/dist/native/win32-x64/brc-gui-helper.exe
+          ./packages/agent/dist/native/win32-x64/brc-gui-helper.exe --version
+          node scripts/check-helper-imports.mjs packages/agent/dist/native/win32-x64/brc-gui-helper.exe
       - name: 운영체제별 에이전트 패키지 생성
         shell: bash
         run: |
@@ -93,6 +112,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Portable archive runtime failed' }
             & (Join-Path $target 'brc-agent.cmd') --version
             if ($LASTEXITCODE -ne 0) { throw 'Portable launcher failed' }
+            $helperVersion = & (Join-Path $target 'dist/native/win32-x64/brc-gui-helper.exe') --version
+            if ($LASTEXITCODE -ne 0 -or $helperVersion -notlike 'brc-gui-helper *') { throw 'Portable native GUI helper failed' }
           } finally { Remove-Item -LiteralPath $target -Recurse -Force }
       - name: Linux 배포 압축파일 안전 추출 검증
         if: runner.os == 'Linux'

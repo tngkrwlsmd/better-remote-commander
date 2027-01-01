@@ -18,9 +18,10 @@ after(async () => {
 const deviceTools = [
     'project_context', 'search', 'read_files', 'edit_files', 'git',
     'run_command', 'jobs', 'checks', 'worktrees',
+    'gui_observe', 'gui_act', 'gui_run',
 ];
 
-test('agent advertises only the nine device tools', () => {
+test('agent advertises only the twelve device tools', () => {
     assert.deepEqual(listTools().map(({ name }) => name).sort(), [...deviceTools].sort());
     for (const name of deviceTools) assert.equal(hasTool(name), true, name);
 });

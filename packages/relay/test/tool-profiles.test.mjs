@@ -9,7 +9,7 @@ import {buildRelay} from '../dist/app.js';
 import {BRC_PROTOCOL_VERSION} from 'brc-shared';
 
 const dir=mkdtempSync(path.join(os.tmpdir(),'brc-prof-'));
-const CORE=['project_context','search','read_files','edit_files','git','run_command','jobs','checks','worktrees'];
+const CORE=['project_context','search','read_files','edit_files','git','run_command','jobs','checks','worktrees','gui_observe','gui_act','gui_run'];
 const LEGACY=['read_file','write_file','batch_tools','workspace_batch','get_usage_stats','search_mcp_registry','request_plugin_install','list_skills','read_skill','request_skill_install','search_skills_catalog'];
 const ALL=[...CORE,...LEGACY,'list_devices'];
 const cleanup=[];
@@ -43,7 +43,7 @@ async function start(profile,n,agentTools=ALL){
   return {base,calls,mint,rpc,names,disconnect};
 }
 
-test('every former profile exposes the same ten names and rejects legacy tools by name',async()=>{
+test('every former profile exposes the same thirteen names and rejects legacy tools by name',async()=>{
   for(const profile of [undefined,'full','core','focused']){
     const r=await start(profile,profile??'default');
     const url=await r.mint('full');

@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BRC GUI Aim Trainer — 30 targets</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1115;
+    --panel: #181c24;
+    --line: #2a3140;
+    --text: #e6e9ef;
+    --muted: #9aa4b2;
+    --accent: #4f9cff;
+    --target: #ff4d4d;
+    --target-ring: #ffffff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Malgun Gothic", sans-serif; }
+  .wrap { max-width: 1000px; margin: 0 auto; padding: 14px 16px 32px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 18px; margin-bottom: 10px; }
+  h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: 0.2px; }
+  #status { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #status b { color: var(--text); }
+  #stage {
+    position: relative;
+    width: 960px;
+    height: 600px;
+    max-width: 100%;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+    cursor: crosshair;
+    user-select: none;
+    touch-action: manipulation;
+  }
+  #overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+    background: rgba(15, 17, 21, 0.86); z-index: 5; text-align: center; padding: 24px;
+  }
+  #overlay.hidden { display: none; }
+  #overlay p { margin: 0; color: var(--muted); font-size: 13px; max-width: 560px; line-height: 1.5; }
+  button.primary {
+    background: var(--accent); color: #06122a; border: 0; border-radius: 8px; padding: 12px 22px; font-size: 15px; font-weight: 700; cursor: pointer;
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  button.ghost {
+    background: transparent; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px; font-size: 13px; cursor: pointer;
+  }
+  button.ghost:hover { border-color: var(--accent); }
+  #target {
+    position: absolute; display: none; border-radius: 50%; padding: 0; margin: 0; border: 0; cursor: crosshair;
+    background: radial-gradient(circle at 50% 50%, #ffd7d7 0 22%, var(--target) 23% 100%);
+    box-shadow: 0 0 0 2px var(--target-ring), 0 0 18px rgba(255, 77, 77, 0.55);
+    z-index: 2;
+  }
+  #target.show { display: block; }
+  #miss-flash { position: absolute; pointer-events: none; z-index: 3; border-radius: 50%; border: 2px solid #ffb020; display: none; }
+  #miss-flash.show { display: block; }
+  #results { margin-top: 16px; display: none; }
+  #results.show { display: block; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .card .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+  .card .value { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .card .value small { font-size: 11px; color: var(--muted); font-weight: 500; }
+  details { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+  summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+  table { border-collapse: collapse; width: 100%; margin-top: 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  #json-out { background: #0b0d11; border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; margin: 8px 0 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .hint { font-size: 12px; color: var(--muted); margin: 8px 0 0; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>BRC GUI Aim Trainer</h1>
+    <div id="status">ready — <b id="status-count">0 / 30</b> targets · method: Human Benchmark / FlashCUA / Skydive E2E aim trainer (sequential targets, per-target ms)</div>
+  </header>
+
+  <div id="stage" aria-label="aim trainer playfield">
+    <div id="target" role="button" aria-label="target"></div>
+    <div id="miss-flash"></div>
+    <div id="overlay">
+      <button id="start-btn" class="primary" type="button">Start (30 targets)</button>
+      <p>One target appears at a time; the next target spawns only after the current one is clicked. Per-target time is measured from target spawn to click in milliseconds. Query options: <code>?targets=30&amp;seed=12345</code></p>
+    </div>
+  </div>
+
+  <section id="results">
+    <div class="cards">
+      <div class="card"><div class="label">Mean</div><div class="value" id="stat-mean">–</div></div>
+      <div class="card"><div class="label">Median</div><div class="value" id="stat-median">–</div></div>
+      <div class="card"><div class="label">P95</div><div class="value" id="stat-p95">–</div></div>
+      <div class="card"><div class="label">Min</div><div class="value" id="stat-min">–</div></div>
+      <div class="card"><div class="label">Max</div><div class="value" id="stat-max">–</div></div>
+      <div class="card"><div class="label">Total</div><div class="value" id="stat-total">–</div></div>
+    </div>
+    <div class="row">
+      <button id="copy-json" class="ghost" type="button">Copy JSON</button>
+      <button id="download-json" class="ghost" type="button">Download JSON</button>
+      <button id="restart-btn" class="ghost" type="button">Restart</button>
+    </div>
+    <p class="hint">p95 uses the linear-interpolation percentile (numpy default <code>linear</code>): rank = (n − 1) · 0.95. Per-target ms = click <code>performance.now()</code> − target spawn <code>performance.now()</code>. Misses (clicks outside the target) are counted separately and do not change per-target ms.</p>
+    <details open>
+      <summary>Per-target results</summary>
+      <table>
+        <thead><tr><th>#</th><th>X</th><th>Y</th><th>ms</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </details>
+    <details>
+      <summary>JSON (also logged to console)</summary>
+      <pre id="json-out"></pre>
+    </details>
+  </section>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const FIELD_W = 960;
+  const FIELD_H = 600;
+  const query = new URLSearchParams(location.search);
+  function clampInt(value, fallback, min, max) {
+    const n = Number.parseInt(value, 10);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+  }
+  const CONFIG = Object.freeze({
+    targets: clampInt(query.get('targets'), 30, 1, 200),
+    radius: clampInt(query.get('radius'), 26, 8, 80),
+    seed: query.has('seed') ? clampInt(query.get('seed'), 0, -2147483648, 2147483647) : null,
+    field: { width: FIELD_W, height: FIELD_H },
+  });
+
+  // Deterministic PRNG when ?seed= is provided; crypto/Math.random otherwise.
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function makeRandom() {
+    if (CONFIG.seed !== null) return mulberry32(CONFIG.seed);
+    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+      const buf = new Uint32Array(1);
+      return () => { window.crypto.getRandomValues(buf); return buf[0] / 4294967296; };
+    }
+    return Math.random;
+  }
+
+  const els = {
+    stage: document.getElementById('stage'),
+    target: document.getElementById('target'),
+    missFlash: document.getElementById('miss-flash'),
+    overlay: document.getElementById('overlay'),
+    startBtn: document.getElementById('start-btn'),
+    statusCount: document.getElementById('status-count'),
+    results: document.getElementById('results'),
+    rows: document.getElementById('rows'),
+    jsonOut: document.getElementById('json-out'),
+    statMean: document.getElementById('stat-mean'),
+    statMedian: document.getElementById('stat-median'),
+    statP95: document.getElementById('stat-p95'),
+    statMin: document.getElementById('stat-min'),
+    statMax: document.getElementById('stat-max'),
+    statTotal: document.getElementById('stat-total'),
+    copyBtn: document.getElementById('copy-json'),
+    downloadBtn: document.getElementById('download-json'),
+    restartBtn: document.getElementById('restart-btn'),
+  };
+  els.startBtn.textContent = `Start (${CONFIG.targets} targets)`;
+
+  /** @type {null | object} */
+  let run = null;
+  let rng = makeRandom();
+
+  function percentile(sorted, p) {
+    if (!sorted.length) return 0;
+    const rank = (sorted.length - 1) * p;
+    const lo = Math.floor(rank);
+    const hi = Math.ceil(rank);
+    if (lo === hi) return sorted[lo];
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo);
+  }
+
+  function round2(v) { return Math.round(v * 100) / 100; }
+
+  function summarize(samples) {
+    const ms = samples.map((s) => s.ms).sort((a, b) => a - b);
+    const count = ms.length;
+    const sum = ms.reduce((acc, v) => acc + v, 0);
+    return {
+      count,
+      meanMs: count ? round2(sum / count) : 0,
+      medianMs: count ? round2(percentile(ms, 0.5)) : 0,
+      p95Ms: count ? round2(percentile(ms, 0.95)) : 0,
+      minMs: count ? round2(ms[0]) : 0,
+      maxMs: count ? round2(ms[count - 1]) : 0,
+      totalMs: round2(sum),
+      percentileMethod: 'linear interpolation, rank = (n - 1) * p',
+    };
+  }
+
+  function pickPosition(previous) {
+    const r = CONFIG.radius;
+    const minX = r, maxX = FIELD_W - r, minY = r, maxY = FIELD_H - r;
+    const minDist = r * 4; // keep the next target clear of the click that just happened
+    let best = null;
+    let bestDist = -1;
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const x = Math.round(minX + rng() * (maxX - minX));
+      const y = Math.round(minY + rng() * (maxY - minY));
+      if (!previous) return { x, y };
+      const d = Math.hypot(x - previous.x, y - previous.y);
+      if (d >= minDist) return { x, y };
+      if (d > bestDist) { bestDist = d; best = { x, y }; }
+    }
+    return best;
+  }
+
+  function placeTarget(x, y) {
+    const r = CONFIG.radius;
+    els.target.style.width = `${r * 2}px`;
+    els.target.style.height = `${r * 2}px`;
+    els.target.style.left = `${x - r}px`;
+    els.target.style.top = `${y - r}px`;
+    els.target.dataset.x = String(x);
+    els.target.dataset.y = String(y);
+  }
+
+  function spawnTarget() {
+    const index = run.samples.length + 1;
+    run.current = { index, ...pickPosition(run.lastPosition) };
+    run.lastPosition = { x: run.current.x, y: run.current.y };
+    placeTarget(run.current.x, run.current.y);
+    els.target.dataset.index = String(index);
+    els.target.classList.add('show');
+    run.current.spawnAt = performance.now();
+    els.statusCount.textContent = `${run.samples.length} / ${CONFIG.targets}`;
+  }
+
+  function flashMiss(x, y) {
+    const size = 34;
+    els.missFlash.style.width = `${size}px`;
+    els.missFlash.style.height = `${size}px`;
+    els.missFlash.style.left = `${x - size / 2}px`;
+    els.missFlash.style.top = `${y - size / 2}px`;
+    els.missFlash.classList.add('show');
+    clearTimeout(flashMiss.timer);
+    flashMiss.timer = setTimeout(() => els.missFlash.classList.remove('show'), 140);
+  }
+
+  function onTargetClick(event) {
+    if (!run || !run.active || !run.current) return;
+    event.stopPropagation();
+    const clickedAt = performance.now();
+    const current = run.current;
+    const ms = clickedAt - current.spawnAt;
+    const sample = {
+      index: current.index,
+      x: current.x,
+      y: current.y,
+      radius: CONFIG.radius,
+      ms: round2(ms),
+      msExact: ms,
+    };
+    run.samples.push(sample);
+    console.log(`[aim-trainer] target ${sample.index}/${CONFIG.targets}: ${sample.ms.toFixed(2)} ms at (${sample.x}, ${sample.y})`);
+    els.target.classList.remove('show');
+    run.current = null;
+    if (run.samples.length >= CONFIG.targets) {
+      finishRun();
+    } else {
+      spawnTarget();
+    }
+  }
+
+  function onStageClick(event) {
+    if (!run || !run.active) return;
+    const rect = els.stage.getBoundingClientRect();
+    const x = Math.round(event.clientX - rect.left);
+    const y = Math.round(event.clientY - rect.top);
+    run.misses += 1;
+    flashMiss(x, y);
+  }
+
+  function resultsObject() {
+    const samples = run ? run.samples : [];
+    const stats = summarize(samples);
+    return {
+      version: 1,
+      name: 'brc-gui-aim-trainer',
+      method: 'Human Benchmark / FlashCUA / Skydive E2E — sequential click targets, per-target spawn-to-click ms',
+      config: { targets: CONFIG.targets, radius: CONFIG.radius, seed: CONFIG.seed, field: { ...CONFIG.field } },
+      startedAt: run && run.startedAtIso ? run.startedAtIso : null,
+      finishedAt: run && run.finishedAtIso ? run.finishedAtIso : null,
+      wallMs: run && run.finishedAtMs && run.startedAtMs ? round2(run.finishedAtMs - run.startedAtMs) : null,
+      misses: run ? run.misses : 0,
+      targets: samples.map((s) => ({ index: s.index, x: s.x, y: s.y, radius: s.radius, ms: s.ms, msExact: s.msExact })),
+      stats,
+    };
+  }
+
+  function renderResults() {
+    const data = resultsObject();
+    const rows = data.targets.map((t) => `<tr><td>${t.index}</td><td>${t.x}</td><td>${t.y}</td><td>${t.ms.toFixed(2)}</td></tr>`).join('');
+    els.rows.innerHTML = rows;
+    const s = data.stats;
+    els.statMean.innerHTML = `${s.meanMs.toFixed(1)} <small>ms</small>`;
+    els.statMedian.innerHTML = `${s.medianMs.toFixed(1)} <small>ms</small>`;
+    els.statP95.innerHTML = `${s.p95Ms.toFixed(1)} <small>ms</small>`;
+    els.statMin.innerHTML = `${s.minMs.toFixed(1)} <small>ms</small>`;
+    els.statMax.innerHTML = `${s.maxMs.toFixed(1)} <small>ms</small>`;
+    els.statTotal.innerHTML = `${s.totalMs.toFixed(0)} <small>ms</small>`;
+    els.jsonOut.textContent = JSON.stringify(data, null, 2);
+    els.results.classList.add('show');
+  }
+
+  function finishRun() {
+    run.active = false;
+    run.finishedAtMs = performance.now();
+    run.finishedAtIso = new Date().toISOString();
+    els.statusCount.textContent = `${run.samples.length} / ${CONFIG.targets} — finished`;
+    const data = resultsObject();
+    renderResults();
+    console.log(`[aim-trainer] summary ${JSON.stringify({ ...data.stats, misses: data.misses, wallMs: data.wallMs })}`);
+    console.log(`[aim-trainer] results ${JSON.stringify(data)}`);
+  }
+
+  function startRun() {
+    rng = makeRandom();
+    run = {
+      active: true,
+      samples: [],
+      misses: 0,
+      current: null,
+      lastPosition: null,
+      startedAtMs: performance.now(),
+      startedAtIso: new Date().toISOString(),
+      finishedAtMs: null,
+      finishedAtIso: null,
+    };
+    els.results.classList.remove('show');
+    els.rows.innerHTML = '';
+    els.overlay.classList.add('hidden');
+    els.target.classList.remove('show');
+    spawnTarget();
+  }
+
+  function resetRun() {
+    run = null;
+    els.target.classList.remove('show');
+    els.results.classList.remove('show');
+    els.overlay.classList.remove('hidden');
+    els.statusCount.textContent = `0 / ${CONFIG.targets}`;
+  }
+
+  els.target.addEventListener('click', onTargetClick);
+  els.stage.addEventListener('click', onStageClick);
+  els.startBtn.addEventListener('click', startRun);
+  els.restartBtn.addEventListener('click', resetRun);
+  els.copyBtn.addEventListener('click', async () => {
+    const text = JSON.stringify(resultsObject(), null, 2);
+    try {
+      await navigator.clipboard.writeText(text);
+      els.copyBtn.textContent = 'Copied';
+      setTimeout(() => { els.copyBtn.textContent = 'Copy JSON'; }, 1200);
+    } catch {
+      els.jsonOut.scrollIntoView({ block: 'nearest' });
+    }
+  });
+  els.downloadBtn.addEventListener('click', () => {
+    const data = resultsObject();
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `brc-aim-trainer-${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+
+  // Automation / benchmark hook (e.g. a GUI agent or E2E harness driving this page).
+  window.aimTrainer = {
+    version: 1,
+    config: CONFIG,
+    start: startRun,
+    reset: resetRun,
+    state() {
+      return {
+        active: Boolean(run && run.active),
+        finished: Boolean(run && run.finishedAtIso),
+        targetIndex: run ? run.samples.length + (run.current ? 1 : 0) : 0,
+        total: CONFIG.targets,
+        current: run && run.current ? { index: run.current.index, x: run.current.x, y: run.current.y, radius: CONFIG.radius } : null,
+        misses: run ? run.misses : 0,
+      };
+    },
+    results: resultsObject,
+    summary() { return summarize(run ? run.samples : []); },
+    percentile,
+  };
+
+  console.log('[aim-trainer] ready', JSON.stringify(CONFIG));
+})();
+</script>
+</body>
+</html>

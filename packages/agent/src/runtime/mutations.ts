@@ -74,6 +74,7 @@ export function isMutatingTool(tool: string, args: Record<string, unknown> = {})
   if (tool === 'edit_files') return args.dryRun === false;
   if (tool === 'worktrees') return args.action === 'create';
   if (tool === 'checks') return args.action === 'run';
+  if (tool === 'gui_act' || tool === 'gui_run') return true;
   return /^(?:write|delete|remove|move|copy|create|install|uninstall|deploy|apply|update|set)_/i.test(tool);
 }
 

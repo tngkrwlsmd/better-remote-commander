@@ -22,7 +22,7 @@ const page=await (await fetch(base+'/auth/links',{headers:{cookie}})).text();
 csrf=page.match(/name="csrf" value="([^"]+)"/)[1];
 const user=relay.store.getUserByName('admin');
 const token=relay.store.issueDeviceToken('pc1',user.id,'PC','linux');
-const tools=['project_context','search','read_files','edit_files','git','run_command','jobs','checks','worktrees','batch_tools'].map(name=>({name,description:name,inputSchema:{type:'object',properties:{}}}));
+const tools=['project_context','search','read_files','edit_files','git','run_command','jobs','checks','worktrees','gui_observe','gui_act','gui_run','batch_tools'].map(name=>({name,description:name,inputSchema:{type:'object',properties:{}}}));
 agent=new WebSocket(base.replace('http','ws')+'/ws',{headers:{Authorization:'Bearer '+token}});
 await new Promise(r=>agent.on('open',r));
 agent.send(JSON.stringify({type:'hello',protocol:BRC_PROTOCOL_VERSION,device:{deviceId:'pc1',name:'PC',platform:'linux',arch:'x64',hostname:'h',agentVersion:'1',coreVersion:'1'},tools}));
@@ -51,6 +51,7 @@ const readCalls=[
   ['checks',{action:'discover'}],
   ['checks',{action:'preview'}],
   ['worktrees',{action:'list'}],
+  ['gui_observe',{mode:'image'}],
 ];
 const blockedCalls=[
   ['checks',{action:'run'}],
@@ -62,6 +63,8 @@ const blockedCalls=[
   ['jobs',{action:'list'}],
   ['search',{action:'command'}],
   ['read_files',{path:'.',files:[{path:'a'}],isUrl:true}],
+  ['gui_act',{actions:[]}],
+  ['gui_run',{goal:'x',maxSteps:2,timeoutMs:5000}],
 ];
 
 test('read-only action guard fails closed on malformed input',()=>{
@@ -103,4 +106,15 @@ test('full MCP routes run checks and worktree creation',async()=>{
     const response=await rpc(url,'tools/call',{name,arguments:{action}});
     assert.equal(response.body.result.content[0].text,'ok:'+name);
   }
+});
+
+test('full MCP routes GUI input control and bounded autonomous runs only',async()=>{
+  const url=(await mint('full'))[1];
+  const act=await rpc(url,'tools/call',{name:'gui_act',arguments:{actions:[{type:'click',x:1,y:2}]}});
+  assert.equal(act.body.result.content[0].text,'ok:gui_act');
+  const noLimits=await rpc(url,'tools/call',{name:'gui_run',arguments:{goal:'x'}});
+  assert.equal(noLimits.body.result.isError,true);
+  assert.match(noLimits.body.result.content[0].text,/GUI_LIMIT_REQUIRED/);
+  const run=await rpc(url,'tools/call',{name:'gui_run',arguments:{goal:'x',maxSteps:3,timeoutMs:5000}});
+  assert.equal(run.body.result.content[0].text,'ok:gui_run');
 });

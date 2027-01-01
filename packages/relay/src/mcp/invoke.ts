@@ -13,6 +13,17 @@ export type InvokeOutcome =
 
 const argsHash = (args: unknown) => createHash('sha256').update(JSON.stringify(args ?? {})).digest('hex').slice(0, 16);
 
+/**
+ * Relay call timeout for `gui_run`: its own `timeoutMs` (up to 300s) must not be cut off by the
+ * 120s default call timeout. The relay waits `timeoutMs + 15s` (capped at 310s) so the agent can
+ * answer with its structured GUI_TIMEOUT result. Other tools keep the default timeout.
+ */
+export function guiRunCallTimeoutMs(args: Record<string, unknown>): number | undefined {
+  const timeout = args.timeoutMs;
+  if (typeof timeout !== 'number' || !Number.isInteger(timeout) || timeout < 1 || timeout > 300_000) return undefined;
+  return Math.min(310_000, timeout + 15_000);
+}
+
 export function listUserDevices(hub: DeviceHub, store: SqliteStore, userId: string) {
   const online = new Set(hub.list(userId).map((d) => d.deviceId));
   return store.listDevices(userId).map((d) => ({
@@ -65,7 +76,11 @@ export async function invokeTool(
   try {
     const model = opts.modelHint?.trim();
     const client = { name: ctx.clientId, ...(model && /^(?:gpt-|o[1-9]|claude-|gemini-|deepseek-|qwen)[a-z0-9._-]{0,63}$/i.test(model) ? { model } : {}) };
-    const result = await hub.call(deviceId, tool, args, { client, timeoutMs: opts.timeoutMs, signal: opts.signal });
+    const result = await hub.call(deviceId, tool, args, {
+      client,
+      timeoutMs: opts.timeoutMs ?? (tool === 'gui_run' ? guiRunCallTimeoutMs(args) : undefined),
+      signal: opts.signal,
+    });
     store.operationRisk.finish(observation, !result.isError);
     const ms = Date.now() - started;
     if(store.getUser(ctx.userId))store.audit({ ts: started, user_id: ctx.userId, device_id: deviceId, client: ctx.clientId, tool, args_hash: argsHash(args), ok: result.isError ? 0 : 1, ms, error: null });
